@@ -995,7 +995,7 @@ Item {
           textFormat: Text.PlainText
           width: parent.width
           wrapMode: Text.WordWrap
-          text: "The mail backend has not been built yet. Run this in a terminal (it needs Rust: omarchy install dev-env rust), then open Omamail again:"
+          text: "The mail backend is not installed yet. Run this in a terminal, then open Omamail again:"
           color: Qt.darker(Color.foreground, 1.4)
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall

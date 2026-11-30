@@ -1,0 +1,72 @@
+name: Release binaries
+
+# Builds and attests Linux release binaries for x86_64 and aarch64 from the
+# dispatched ref. Download the artifacts, verify their attestations and
+# smoke-test locally before committing share/checksums/v<version>.sha256.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-binaries-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev jq binutils
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Test and build backend
+        working-directory: backend
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+
+      - name: Stage and hash binary
+        run: |
+          version=$(jq -r .version manifest.json)
+          mkdir -p dist
+          asset="omamail-${{ matrix.arch }}-linux"
+          cp backend/target/release/omamail "dist/$asset"
+          chmod 0755 "dist/$asset"
+          got=$("dist/$asset" --version)
+          test "$got" = "omamail $version"
+          readelf -d "dist/$asset" | grep NEEDED
+          (cd dist && sha256sum "$asset" > "$asset.sha256")
+          cat "dist/$asset.sha256"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/omamail-${{ matrix.arch }}-linux
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: omamail-${{ matrix.arch }}-linux
+          path: |
+            dist/omamail-${{ matrix.arch }}-linux
+            dist/omamail-${{ matrix.arch }}-linux.sha256
+          retention-days: 14

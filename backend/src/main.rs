@@ -63,4 +63,63 @@ mod tests {
             Some(env!("CARGO_PKG_VERSION"))
         );
     }
+
+    #[test]
+    fn pinned_checksum_files_are_valid() {
+        let checksum_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../share/checksums");
+        if !checksum_dir.exists() {
+            return;
+        }
+        let mut entries: Vec<_> = std::fs::read_dir(&checksum_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("sha256"))
+            .collect();
+        entries.sort();
+
+        for path in entries {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let version = name
+                .strip_prefix('v')
+                .and_then(|rest| rest.strip_suffix(".sha256"))
+                .unwrap_or_else(|| panic!("invalid checksum filename: {name}"));
+            let parts: Vec<_> = version.split('.').collect();
+            assert!(
+                parts.len() == 3
+                    && parts
+                        .iter()
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
+                "checksum filename must use vX.Y.Z.sha256: {name}"
+            );
+
+            let content = std::fs::read_to_string(&path).unwrap();
+            assert!(!content.contains('\r'), "{name}: unexpected CR line ending");
+
+            let mut seen = std::collections::BTreeSet::new();
+            for (idx, line) in content.lines().enumerate() {
+                let (digest, asset) = line
+                    .split_once("  ")
+                    .unwrap_or_else(|| panic!("{name}:{}: expected '<sha256>  <asset>'", idx + 1));
+                assert!(
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                    "{name}:{}: invalid lowercase sha256 digest",
+                    idx + 1
+                );
+                assert!(
+                    matches!(asset, "omamail-x86_64-linux" | "omamail-aarch64-linux"),
+                    "{name}:{}: unexpected asset {asset}",
+                    idx + 1
+                );
+                assert!(seen.insert(asset), "{name}: duplicate asset {asset}");
+            }
+
+            assert!(
+                seen.contains("omamail-x86_64-linux") && seen.contains("omamail-aarch64-linux"),
+                "{name}: must list both x86_64 and aarch64 binaries"
+            );
+        }
+    }
 }

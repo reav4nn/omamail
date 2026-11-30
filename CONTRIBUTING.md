@@ -46,15 +46,17 @@ change bumps the version, following [Semantic Versioning](https://semver.org).
 
 The version lives in `manifest.json` and `backend/Cargo.toml`, and
 `backend/Cargo.lock` follows `Cargo.toml`. Bump all three in the same
-commit: `install.sh` builds with `--locked`, so a stale lockfile breaks
-installs and updates. To update the lockfile, run `cargo build` once
-without `--locked`: it rewrites only Omamail's own entry. Do not run a
-plain `cargo update`, which would also move every dependency.
+commit: `install.sh --source` and source fallbacks build with `--locked`, so a
+stale lockfile breaks source builds. To update the lockfile, run `cargo build`
+once without `--locked`: it rewrites only Omamail's own entry. Do not run a
+plain `cargo update`, which would also move every dependency. Release builds
+also pin their binary SHA-256 digests in `share/checksums/v<version>.sha256`.
 
-Before committing, run `cargo test --locked` in `backend/`. It fails when
-`manifest.json` and `Cargo.toml` disagree, and, like `install.sh`, when
-`Cargo.lock` is stale; a plain `cargo test` would quietly fix the
-lockfile on your machine only.
+Before committing, run `cargo test --locked` in `backend/` and
+`bash tests/install-script.sh` from the repository root. `cargo test --locked`
+fails when `manifest.json` and `Cargo.toml` disagree, when a checksum file is
+malformed, and, like `install.sh`, when `Cargo.lock` is stale; a plain
+`cargo test` would quietly fix the lockfile on your machine only.
 
 ## Testing
 

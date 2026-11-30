@@ -9,7 +9,7 @@
 
 **A light, keyboard-driven Gmail client for the Omarchy shell.**
 
-[![Version](https://img.shields.io/badge/version-1.3.0-blue)](manifest.json)
+[![Version](https://img.shields.io/badge/version-1.3.2-blue)](manifest.json)
 [![Platform](https://img.shields.io/badge/platform-Omarchy-1793d1)](https://omarchy.org)
 [![Backend](https://img.shields.io/badge/backend-Rust-b7410e)](backend)
 [![License](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
@@ -74,10 +74,10 @@ and uses about 7 MB of memory.
 |---|---|
 | **Desktop** | [Omarchy](https://omarchy.org) with `omarchy-shell`. The panel is built from the shell's components, so other desktops need a port. |
 | **Account** | A Gmail account with 2-Step Verification and an [app password](https://myaccount.google.com/apppasswords). |
-| **Build** | Rust 1.89 or newer with Cargo, available through Omarchy’s development tools. |
 | **Attachments** | zenity, for the attachment file picker. |
+| **Build (optional)** | Rust 1.89 or newer with Cargo, available through Omarchy’s development tools, only needed when building from source (`--source` or architectures without a release binary). |
 
-Install these prerequisites before running `install.sh`.
+Install the desktop and attachment prerequisites before running `install.sh`.
 
 ## Installation
 
@@ -86,9 +86,15 @@ omarchy plugin add https://github.com/reav4nn/omamail.git --enable
 ~/.config/omarchy/plugins/reavann.omamail/install.sh
 ```
 
-`omarchy plugin add` clones the plugin; `install.sh` builds the backend into
-`~/.local/lib/omamail/` and installs the launcher entry, the icon and the
-notification service.
+`omarchy plugin add` clones the plugin; `install.sh` downloads the prebuilt
+`x86_64` or `aarch64` release binary when its SHA-256 matches the digest in
+`share/checksums/`, falling back to a `--locked` Cargo build if needed. Pass
+`--source` to build locally, or `--prebuilt` to require a verified download. It
+installs the backend into `~/.local/lib/omamail/` along with the launcher
+entry, the icon and the notification service.
+
+Release binaries are built in CI from `main` with GitHub build provenance
+(`gh attestation verify <file> -R reav4nn/omamail`).
 
 ### Sign in
 
@@ -148,8 +154,8 @@ listing them. Click it, or run:
 ```
 
 This runs `omarchy plugin update`, which shows the diff before anything is
-installed. Read changes to `backend/` and `install.sh` before accepting:
-`install.sh` builds that code. Only then does it rebuild and restart the
+installed. Read changes to `backend/`, `share/checksums/` and `install.sh` before accepting:
+`install.sh` verifies and installs that release binary (or builds `backend/`). Only then does it update the backend and restart the
 shell. The daily check fetches into `~/.cache/omamail/update.git` and never
 touches the plugin folder. To turn it off for good:
 
@@ -164,7 +170,7 @@ changes besides enabling the plugin.
 
 | | |
 |---|---|
-| **Network** | `imap.gmail.com:993` and `smtp.gmail.com:465`, TLS only. A daily `git fetch` of this repository for the update check. |
+| **Network** | `imap.gmail.com:993` and `smtp.gmail.com:465`, TLS only. A daily `git fetch` of this repository for the update check, and downloading the checksum-verified release binary from this repository during install. |
 | **Secrets** | The app password lives only in the keyring (`secret-tool`): never in argv, a file or a log. Notifications go straight to D-Bus and codes are piped to `wl-copy`, so senders, subjects and codes never appear in process arguments. |
 | **Files** | Backend in `~/.local/lib/omamail/`, account settings in `~/.config/omamail/`, image, build and update caches in `~/.cache/omamail/`, service state and saved headers in `~/.local/state/omamail/`, attachments in `$XDG_DOWNLOAD_DIR` (or `~/Downloads`). |
 | **Desktop** | Launcher entry and icon in `~/.local/share/`; `omamail-watch.service`, `omamail-update-check.service` and `.timer` in `~/.config/systemd/user/`. |
@@ -209,15 +215,15 @@ secret-tool clear application omamail
 ```
 Panel.qml, Backend.qml, Format.js, components/   QML panel (Panel.qml is the entry point)
 backend/                                         Rust: IMAP/SMTP, MIME, sanitizer, JSON-lines server, watcher
-share/                                           launcher entry, icon, logo, systemd units
-install.sh, update.sh                            build and install; update
+share/                                           launcher entry, icon, logo, systemd units, pinned release checksums
+install.sh, update.sh                            install backend and units; update
 tools/make-preview.sh                            regenerate preview.png
 docs/images/                                     README screenshots, from the demo mailbox
 ```
 
-From a checkout elsewhere, `./install.sh` builds the backend and copies the
-plugin into `~/.config/omarchy/plugins/reavann.omamail`. Run it after each
-change, and restart the shell for QML changes (it caches compiled QML):
+From a checkout elsewhere, `./install.sh` defaults to building from local source
+and copies the plugin into `~/.config/omarchy/plugins/reavann.omamail`. Run it
+after each change, and restart the shell for QML changes (it caches compiled QML):
 
 ```bash
 cd backend && cargo test --locked && cd ..
@@ -225,10 +231,11 @@ cd backend && cargo test --locked && cd ..
 omarchy restart shell
 ```
 
-For the offline multi-account checks, run these from the repository root:
+For the offline checks, run these from the repository root:
 
 ```bash
 (cd backend && cargo test --locked && cargo test --locked --features demo && cargo build --locked)
+bash tests/install-script.sh
 node --test tests/account-panel.mjs
 python3 tests/loopback-imap.py backend/target/debug/omamail
 ```

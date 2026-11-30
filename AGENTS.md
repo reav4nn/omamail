@@ -9,11 +9,13 @@ Omamail: a Gmail client plugin for the Omarchy shell. QML panel
 ```bash
 cd backend && cargo test --locked && cargo clippy --locked   # before every commit
 cargo test --locked --features demo                          # if demo.rs or server.rs changed
-./install.sh             # build + install backend, units, and the plugin files
+bash tests/install-script.sh                                 # offline install.sh checks
+./install.sh             # install backend (source in dev checkouts), units, and plugin files
 omarchy restart shell    # reload QML
 tools/make-preview.sh    # regenerate preview.png from the `demo` build (switches themes, restores them)
+gh workflow run release-binaries.yml --ref main              # build + attest x86_64/aarch64 binaries
 git push origin main && git tag v1.2.3 && git push origin v1.2.3   # marketplace update request
-gh release create v1.2.3 --verify-tag --generate-notes --latest    # GitHub release, after every tag
+gh release create v1.2.3 --verify-tag --generate-notes --latest ... # GitHub release + binaries
 ```
 
 The tag must equal `manifest.json`'s version and point at main's HEAD (the
@@ -37,10 +39,15 @@ there: `omarchy plugin update` may `git reset --hard` it.
 - **Bump the version with every change on `main`** (semver), in
   `manifest.json`, `backend/Cargo.toml` and `backend/Cargo.lock` together.
   See CONTRIBUTING.md, "Versioning".
-- **Every version tag gets a GitHub Release.** Right after pushing
-  `vX.Y.Z`, run `gh release create vX.Y.Z --verify-tag --generate-notes
-  --latest` and check that it shows on the Releases page. A tag without a
-  release is an unfinished release.
+- **Every version tag gets a GitHub Release with attested binaries.**
+  Push the version bump to `main`, run `gh workflow run release-binaries.yml --ref main`,
+  download both artifacts, verify `gh attestation verify <file> -R reav4nn/omamail`
+  on each, test the `x86_64` binary locally (`--version`, `tests/loopback-imap.py`),
+  and commit `share/checksums/vX.Y.Z.sha256` to `main` before tagging. Right after
+  pushing `vX.Y.Z` on `main`'s HEAD, run `gh release create vX.Y.Z --verify-tag
+  --generate-notes --latest` attaching `omamail-x86_64-linux`,
+  `omamail-aarch64-linux`, and `share/checksums/vX.Y.Z.sha256`, and check that it
+  shows on the Releases page. A tag without a release is an unfinished release.
 - **A release is finished only when the marketplace has published it.**
   After tagging, open the `[Verify]: Omamail vX.Y.Z` issue in
   `omacom/omarchy-plugin-marketplace` and read every bot comment
@@ -48,8 +55,9 @@ there: `omarchy plugin update` may `git reset --hard` it.
   fix as a new patch release (bump, tag, `gh release create`): failed
   checks, and capabilities the baseline flags only because of wording
   (a README sentence saying the plugin needs no root was flagged as
-  `privilege`). Capabilities that
-  are real (`installer`, `service-management` for the user units) stay;
+  `privilege`). Capabilities that are real (`installer`, `service-management`
+  for the user units, `remote-build` for the pinned release binary download
+  from this repository) stay;
   explain them on the issue if a maintainer asks. Keep checking the issue
   until the update is published and the GitHub Release exists, and don't
   report the work as done before then. If only a maintainer's approval is
