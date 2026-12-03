@@ -13,11 +13,11 @@ Item {
   required property var app
   property bool opened: false
 
-  readonly property string repo: "https://github.com/hajizadaravan/omamail"
+  readonly property string repo: "https://github.com/reav4nn/omamail"
   readonly property var rows: [
     { label: "Version", value: root.app.version.length > 0 ? root.app.version : "unknown" },
     { label: "Author", value: "Ravan Hajizada" },
-    { label: "Source", value: "github.com/hajizadaravan/omamail", link: root.repo },
+    { label: "Source", value: "github.com/reav4nn/omamail", link: root.repo },
     { label: "Issues", value: "Report a bug or ask for a feature", link: root.repo + "/issues" },
     { label: "Plugin", value: root.app.pluginId },
     { label: "License", value: "MIT" },
@@ -57,9 +57,12 @@ Item {
         spacing: Style.space(14)
 
         Row {
+          id: titleRow
+          width: parent.width
           spacing: Style.space(14)
 
           Image {
+            id: logo
             width: Style.space(48)
             height: width
             source: Qt.resolvedUrl("../share/omamail.svg")
@@ -69,6 +72,7 @@ Item {
 
           Column {
             anchors.verticalCenter: parent.verticalCenter
+            width: titleRow.width - logo.width - titleRow.spacing
             spacing: Style.space(2)
 
             Text {
@@ -82,18 +86,14 @@ Item {
 
             Text {
               textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.WordWrap
               text: "A light, keyboard-driven Gmail client for the Omarchy shell."
               color: Qt.darker(Color.foreground, 1.4)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
             }
           }
-        }
-
-        Rectangle {
-          width: parent.width
-          height: 1
-          color: Util.alpha(Color.foreground, 0.12)
         }
 
         Column {
