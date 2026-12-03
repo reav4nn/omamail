@@ -826,7 +826,11 @@ impl Mailbox {
             if marks.len() != messages.len() {
                 return Ok(None);
             }
-            if mb.uidnext == 0 || mb.uidnext > hi + 1 {
+            // Much new mail since: the full fetch reads fewer headers.
+            if mb.uidnext == 0 || mb.uidnext.saturating_sub(hi + 1) > limit {
+                return Ok(None);
+            }
+            if mb.uidnext > hi + 1 {
                 // `N:*` also answers with the highest UID when it is below N.
                 let fetches = mb.session()?.uid_fetch(format!("{}:*", hi + 1), HEADER_FETCH)?;
                 messages.extend(fetches.iter().filter_map(summary).filter(|m| m.uid > hi));

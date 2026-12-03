@@ -127,7 +127,7 @@ pub fn clean_html_with(
 /// blocks, cells become inline runs, and the empty shells left behind by
 /// blocked images and spacer cells are dropped.
 fn tidy(html: &str, unsubscribe: &[String]) -> String {
-    let html = html.replace(GAP, "");
+    let html = html.replace([GAP, LEAF], "");
     collapse_spaces(&mark_footer(&trim_links(&rhythm(&place_gaps(&flatten(&html)))), unsubscribe))
 }
 
@@ -146,6 +146,8 @@ const SECTION_TEXT: usize = 120;
 const ROW_TEXT: usize = 240;
 /// A link or label this short after a card mark joins the card above.
 const SHORT_PIECE: usize = 18;
+/// Markup a short cell may hold and still be checked for a label.
+const CELL_SCAN: usize = 4096;
 /// Short cells whose text is all capitals are labels ("APP", "NEW").
 const LABEL_MAX: usize = 24;
 
@@ -182,6 +184,9 @@ struct Open {
     nbsp: bool,
     /// A table that holds a table with visible content.
     inner: bool,
+    /// Visible text inside, counted as it passes (see `text_len`), so
+    /// closing an element never rescans what it holds.
+    text: usize,
 }
 
 /// One pass with a stack, linear in the input: flattens tables (marking each
@@ -237,7 +242,7 @@ fn flatten(html: &str) -> String {
             if source == "pre" {
                 pre += 1;
             }
-            stack.push(Open { source, name, start, content: false, nbsp: false, inner: false });
+            stack.push(Open { source, name, start, content: false, nbsp: false, inner: false, text: 0 });
             continue;
         }
         // ammonia's output is balanced; anything unexpected passes through.
@@ -256,7 +261,7 @@ fn flatten(html: &str) -> String {
         let kept = match &open.name {
             None => {
                 if open.content && source == "table" {
-                    out.push(if is_card(&out[open.start..], open.inner) { GAP } else { LEAF });
+                    out.push(if is_card(open.text, open.inner) { GAP } else { LEAF });
                     if let Some(outer) = stack.iter_mut().rev().find(|o| o.source == "table") {
                         outer.inner = true;
                     }
@@ -264,13 +269,14 @@ fn flatten(html: &str) -> String {
                 open.content
             }
             Some(name) if open.content || !EMPTYABLE.contains(&name.as_str()) => {
-                if cell && open.content {
+                // Only a short cell can be a label: longer ones are not scanned.
+                if cell && open.content && open.text <= LABEL_MAX * 2 && out.len() - open.start <= CELL_SCAN {
                     inline_short_cell(&mut out, open.start);
                 }
                 out.push_str(&format!("</{name}>"));
                 // A row with a paragraph's worth of text is a section of the
                 // layout, spaced like a card.
-                if source == "tr" && open.content && text_len(&out[open.start..]) >= ROW_TEXT {
+                if source == "tr" && open.content && open.text >= ROW_TEXT {
                     out.push(GAP);
                 }
                 if cell {
@@ -293,8 +299,11 @@ fn flatten(html: &str) -> String {
                 false
             }
         };
-        if kept && let Some(parent) = stack.last_mut() {
-            parent.content = true;
+        if let Some(parent) = stack.last_mut() {
+            parent.text += open.text;
+            if kept {
+                parent.content = true;
+            }
         }
     }
     out
@@ -303,6 +312,7 @@ fn flatten(html: &str) -> String {
 /// Inside `<pre>` whitespace is content (indentation in highlighted code).
 fn note_text(text: &str, in_pre: bool, stack: &mut [Open]) {
     let Some(top) = stack.last_mut() else { return };
+    top.text += text_len(text);
     let visible = text.replace("&nbsp;", "").chars().any(|c| !c.is_whitespace() && c != '\u{a0}');
     if visible || (in_pre && !text.is_empty()) {
         top.content = true;
@@ -470,8 +480,7 @@ fn has_content_before_next_gap(rest: &str) -> bool {
 /// A table that reads as a card or section of its own: one holding other
 /// tables with some text in them, or a single table with a paragraph's
 /// worth. A name, a headline or a button alone is a piece of a card.
-fn is_card(table: &str, inner: bool) -> bool {
-    let len = text_len(table);
+fn is_card(len: usize, inner: bool) -> bool {
     (inner && len >= CARD_TEXT) || len >= SECTION_TEXT
 }
 
@@ -1401,6 +1410,20 @@ mod tests {
         assert!(!plain.contains("foot"), "{plain}");
         let listed = clean_html_with(&html, &HashMap::new(), None, &["https://m.shop.az/u?id=7&t=x".to_string()]).html;
         assert!(listed.contains(r#"<span class="foot">Sizə yazırıq"#), "{listed}");
+    }
+
+    #[test]
+    fn deep_nesting_stays_fast() {
+        let depth = 3000;
+        let html = format!(
+            "{}{}{}",
+            "<table><tr><td>".repeat(depth),
+            "word ".repeat(100_000),
+            "</td></tr></table>".repeat(depth)
+        );
+        let started = std::time::Instant::now();
+        let _ = clean(&html);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
     }
 
     #[test]

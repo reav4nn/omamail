@@ -22,6 +22,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,8 @@ const LINGER: Duration = Duration::from_secs(10 * 60);
 const START_WAIT: Duration = Duration::from_secs(5);
 const HELLO_WAIT: Duration = Duration::from_secs(3);
 const HELLO: &str = "omamail-attach";
+/// How long a leaving backend waits for a message being sent.
+const SEND_WAIT: Duration = Duration::from_secs(60);
 
 fn my_uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
@@ -203,7 +206,17 @@ pub fn linger() {
     }
     liveness::start();
     let out = Out::new(None);
-    let tx = start_worker(out.clone());
+    let sending = Arc::new(AtomicBool::new(false));
+    let tx = start_worker(out.clone(), Arc::clone(&sending), true);
+    let leave = |path: &Path| {
+        // A message on its way out is finished first.
+        let deadline = Instant::now() + SEND_WAIT;
+        while sending.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_file(path);
+        std::process::exit(0);
+    };
     let mut client = 0u64;
     let mut current: Option<UnixStream> = None;
     // When the last window left; None while one is attached.
@@ -225,8 +238,8 @@ pub fn linger() {
                 if hello["version"] != VERSION {
                     // An updated window: make way for its backend.
                     let _ = writeln!(stream, "{}", json!({"ok": false}));
-                    let _ = std::fs::remove_file(&path);
-                    std::process::exit(0);
+                    drop(stream);
+                    leave(&path);
                 }
                 let _ = stream.set_read_timeout(None);
                 let Ok(writer) = stream.try_clone() else { continue };
@@ -250,8 +263,7 @@ pub fn linger() {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 let gone = alone.lock().ok().and_then(|a| *a).is_some_and(|t| t.elapsed() >= LINGER);
                 if gone {
-                    let _ = std::fs::remove_file(&path);
-                    std::process::exit(0);
+                    leave(&path);
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }

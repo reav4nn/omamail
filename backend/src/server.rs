@@ -861,7 +861,10 @@ fn next_request(queue: &mut VecDeque<Value>, dropped: &mut Vec<Value>) -> Option
 
 /// The worker that owns the accounts and the IMAP connection, fed by the
 /// returned sender. It holds the panel lock for as long as it lives.
-fn start_worker(out: Out) -> mpsc::Sender<Value> {
+/// `sending` is set while a message is on its way out. With `exit_on_fail`
+/// a worker that cannot open the accounts answers the first request and
+/// ends the process, so the next window starts a fresh one.
+fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> mpsc::Sender<Value> {
     let (tx, rx) = mpsc::channel::<Value>();
     let worker_out = out;
     std::thread::spawn(move || {
@@ -875,12 +878,20 @@ fn start_worker(out: Out) -> mpsc::Sender<Value> {
                 (Some(panel), Accounts::load()?)
             };
             Ok((panel, Server { out: worker_out.clone(), session: None, accounts, boot, epoch: 0,
-                credential_error: String::new(), sending: Arc::default(), images: vec![],
+                credential_error: String::new(), sending, images: vec![],
                 raw_cache: VecDeque::new(), deferred_seen: None, undo: None, undo_seq: 0 }))
         });
         let (_panel, mut server) = match init {
             Ok(s) => s,
-            Err(e) => { for req in rx { worker_out.for_client(client_of(&req)).emit(&json!({"id":req["id"],"ok":false,"error":format!("Could not open accounts: {e}")})); } return; }
+            Err(e) => {
+                for req in rx {
+                    worker_out.for_client(client_of(&req)).emit(&json!({"id":req["id"],"ok":false,"error":format!("Could not open accounts: {e}")}));
+                    if exit_on_fail {
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
         };
         if !cfg!(feature="demo") { server.restore(); }
         #[cfg(feature="demo")]
@@ -926,7 +937,7 @@ pub use linger::{attach, linger};
 pub fn run() {
     if !cfg!(feature="demo") { liveness::start(); }
     let out = Out::new(Some(Box::new(std::io::stdout())));
-    let tx = start_worker(out.clone());
+    let tx = start_worker(out.clone(), Arc::default(), false);
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
