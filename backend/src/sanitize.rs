@@ -116,7 +116,7 @@ pub fn clean_html(
 /// blocked images and spacer cells are dropped.
 fn tidy(html: &str) -> String {
     let html = html.replace(GAP, "");
-    collapse_spaces(&trim_links(&rhythm(&place_gaps(&flatten(&html)))))
+    collapse_spaces(&mark_footer(&trim_links(&rhythm(&place_gaps(&flatten(&html))))))
 }
 
 /// Marks the end of a table that held other tables: a visual card or
@@ -150,6 +150,9 @@ fn mapped(name: &str) -> Option<Option<&'static str>> {
         "tr" => Some("div"),
         "td" => Some("span"),
         "th" => Some("b"),
+        // Every mail reads left-aligned in one column; centred blocks are
+        // the sender's layout, not part of the message.
+        "center" => Some("div"),
         // Qt sizes headings by level and ignores CSS for them, and mail h1s
         // are poster-sized; two smaller levels read calmer.
         "h1" | "h2" => Some("h3"),
@@ -614,6 +617,111 @@ fn rhythm(html: &str) -> String {
             }
         }
         i = end;
+    }
+    out
+}
+
+/// Words that mark the small print at the end of bulk mail, matched in
+/// lower-cased text and link addresses. A few languages the mailbox sees.
+const FOOTER_SIGNS: &[&str] = &[
+    "©", "&copy;", "unsubscribe", "emailunsub", "optout", "opt-out", "opt out", "notificationsettings",
+    "notification settings", "email preferences", "mypreferences", "all rights reserved",
+    "you are receiving", "you received this", "this email was sent", "this email was intended",
+    "abonelikten", "tüm hakları", "abunəlikdən", "bütün hüquqlar", "отписаться", "все права защищены",
+];
+/// The small print starts no earlier than this share of the visible text.
+const FOOTER_FROM: f32 = 0.55;
+
+/// Bulk mail ends in small print: the address, the legal line, links to
+/// unsubscribe and to settings. It is set small and quiet, so the message
+/// ends where its content ends. The small print starts at the blank before
+/// the first sign of it in the last part of the mail.
+fn mark_footer(html: &str) -> String {
+    let total = text_len(html);
+    if total == 0 {
+        return html.to_string();
+    }
+    let mut seen = 0usize;
+    let mut cut = None;
+    let mut rest = 0usize;
+    while rest < html.len() {
+        let end = if html[rest..].starts_with('<') {
+            html[rest..].find('>').map_or(html.len(), |e| rest + e + 1)
+        } else {
+            html[rest..].find('<').map_or(html.len(), |e| rest + e)
+        };
+        // Lowered per token: some letters change length ("İ").
+        let token = html[rest..end].to_lowercase();
+        let is_text = !token.starts_with('<');
+        let marked = (is_text || token.starts_with("<a ")) && FOOTER_SIGNS.iter().any(|w| token.contains(w));
+        if marked && seen as f32 >= total as f32 * FOOTER_FROM {
+            cut = Some(rest);
+            break;
+        }
+        if is_text {
+            seen += text_len(&html[rest..end]);
+        }
+        rest = end;
+    }
+    let Some(sign) = cut else { return html.to_string() };
+    // Back to the blank that opens this part, if it is not too far up.
+    let start = html[..sign]
+        .rfind(GAP_BLOCK)
+        .filter(|&g| text_len(&html[..g]) as f32 >= total as f32 * (FOOTER_FROM - 0.15))
+        .or_else(|| ["<div>", "<p>"].iter().filter_map(|t| html[..sign].rfind(t)).max())
+        .unwrap_or(sign);
+    let mut out = String::with_capacity(html.len() + 512);
+    out.push_str(&html[..start]);
+    let mut rest = &html[start..];
+    let mut pre = 0usize;
+    let mut after_break = false;
+    while !rest.is_empty() {
+        if rest.starts_with('<') {
+            let end = rest.find('>').map_or(rest.len(), |e| e + 1);
+            let tag = &rest[..end];
+            match tag_name(tag) {
+                "pre" if tag.starts_with("</") => pre = pre.saturating_sub(1),
+                "pre" => pre += 1,
+                _ => {}
+            }
+            let was_break = std::mem::replace(&mut after_break, tag == "<br>");
+            if tag == "<br>" && was_break {
+                // One line break at a time in the small print.
+            } else if matches!(tag, "<p>" | "<div>") {
+                // Tighter lines and paragraphs than the message itself.
+                out.push_str(&tag.replace('>', " class=\"footblock\">"));
+            } else if let Some(attrs) = tag.strip_prefix("<a ") {
+                out.push_str("<a class=\"foot\" ");
+                out.push_str(attrs);
+            } else if tag == "<p class=\"gap\">" {
+                // Blanks in the small print are as small as its text.
+                out.push_str("<p class=\"footgap\">");
+            } else if matches!(tag, "<b>" | "<strong>" | "<h3>" | "<h4>") {
+                // Nothing in the small print asks for attention.
+                out.push_str("<span>");
+            } else if matches!(tag, "</b>" | "</strong>") {
+                out.push_str("</span>");
+            } else if matches!(tag, "</h3>" | "</h4>") {
+                out.push_str("</span><br>");
+            } else {
+                out.push_str(tag);
+            }
+            rest = &rest[end..];
+            continue;
+        }
+        let end = rest.find('<').unwrap_or(rest.len());
+        let text = &rest[..end];
+        if text_len(text) > 0 {
+            after_break = false;
+        }
+        if pre == 0 && text_len(text) > 0 {
+            out.push_str("<span class=\"foot\">");
+            out.push_str(text);
+            out.push_str("</span>");
+        } else {
+            out.push_str(text);
+        }
+        rest = &rest[end..];
     }
     out
 }
@@ -1222,6 +1330,45 @@ mod tests {
         assert!(!out.contains("<div>APP"), "{out}");
         let mixed = clean("<table><tr><td><div>Hello</div><div>there</div></td></tr></table>").html;
         assert!(!mixed.contains("label") && mixed.contains("Hello</span> <span>there"), "{mixed}");
+    }
+
+    #[test]
+    fn small_print_at_the_end_is_marked_quiet() {
+        let body = "<p>Your order has shipped and will arrive on Friday. Track it from your account \
+                    page at any time, and reply to this message if anything looks wrong.</p>";
+        let html = format!(
+            "{body}<table><tr><td><table><tr><td>Thanks for shopping with us today</td></tr></table></td></tr></table>\
+             <table><tr><td><p>You received this because you have an account.</p>\
+             <p><a href=\"https://a.az/u\">Unsubscribe</a> · © 2026 Shop</p></td></tr></table>"
+        );
+        let out = clean(&html).html;
+        assert!(out.contains(r#"<span class="foot">You received this"#), "{out}");
+        assert!(out.contains(r#"<a class="foot" href="https://a.az/u">"#), "{out}");
+        let footer = &out[out.find("You received").unwrap()..];
+        assert!(!footer.contains("<b>") && !footer.contains(GAP_BLOCK), "{footer}");
+        assert!(!out[..out.find("Thanks").unwrap()].contains("foot"), "{out}");
+    }
+
+    #[test]
+    fn early_signs_do_not_make_the_message_small_print() {
+        let out = clean(
+            "<p>© notice up top. Then the whole letter follows, long enough that the sign sits in the \
+             first half of the text and must not turn the message into small print.</p>",
+        )
+        .html;
+        assert!(!out.contains("foot"), "{out}");
+    }
+
+    #[test]
+    fn small_print_is_found_after_letters_that_change_length() {
+        let body = "İSTEK LİSTENİZDEKİ OYUN İNDİRİMDE. ".repeat(6);
+        let out = clean(&format!("<p>{body}</p><p>Abonelikten çık · © Valve</p>")).html;
+        assert!(out.contains(r#"<span class="foot">Abonelikten"#), "{out}");
+    }
+
+    #[test]
+    fn centred_blocks_read_left_aligned() {
+        assert_eq!(clean("<center>Hi there</center>").html.trim(), "<div>Hi there</div>");
     }
 
     #[test]

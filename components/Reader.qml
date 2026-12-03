@@ -13,6 +13,15 @@ Item {
   readonly property var mail: app.view
   readonly property color muted: Qt.darker(Color.foreground, 1.4)
   readonly property color skeleton: Util.alpha(Color.foreground, 0.09)
+
+  // Reading mode: every mail in one type system, whatever its sender
+  // designed. Text in a proportional face (the theme's face is for code
+  // and the window around the mail), three sizes, left-aligned, and the
+  // small print at the end set small and quiet.
+  readonly property string readingFamily: Qt.fontFamilies().indexOf("Noto Sans") >= 0 ? "Noto Sans" : "Sans Serif"
+  readonly property int readingSize: Math.round(Style.font.body * 1.25)
+  readonly property int titleSize: Math.round(Style.font.body * 1.67)
+  readonly property int smallSize: Math.max(11, Style.font.body - 1)
   readonly property var preview: app.preview
   // The placeholder waits a moment, so a body already in memory never
   // flashes it.
@@ -49,12 +58,22 @@ Item {
   readonly property string css: "<style>"
     + "a { color: " + Fmt.cssColor(linkColor) + "; text-decoration: none; }"
     + " a.u { text-decoration: underline; }"
-    + " p { margin-top: 0px; margin-bottom: 8px; line-height: 140%; }"
-    + " div, li { line-height: 140%; }"
-    // The one blank the sanitizer leaves between cards and sections.
-    + " p.gap { margin: 0px; font-size: 6px; line-height: 100%; }"
+    + " p { margin-top: 0px; margin-bottom: 10px; line-height: 150%; }"
+    + " div, li { line-height: 150%; }"
+    + " h3 { font-size: " + Math.round(readingSize * 1.3) + "px; margin-top: 4px; margin-bottom: 10px; }"
+    + " h4 { font-size: " + readingSize + "px; margin-top: 2px; margin-bottom: 6px; }"
+    // The one blank the sanitizer leaves between cards and sections: a
+    // line of body text tall.
+    + " p.gap { margin: 0px; font-size: " + readingSize + "px; line-height: 100%; }"
     // Short capitalised cells ("APP", "NEW"): labels, not text.
-    + " .label { color: " + Fmt.cssColor(muted) + "; font-size: small; }"
+    + " .label { color: " + Fmt.cssColor(muted) + "; font-size: " + smallSize + "px; }"
+    // Small print: address, legal line, unsubscribe and settings links.
+    + " .foot { color: " + Fmt.cssColor(muted) + "; font-size: " + smallSize + "px; }"
+    + " .footblock { margin-top: 0px; margin-bottom: 4px; line-height: 135%; }"
+    + " p.footgap { margin: 0px; font-size: " + Math.round(smallSize / 2) + "px; line-height: 100%; }"
+    + " a.foot { color: " + Fmt.cssColor(Qt.tint(muted, Util.alpha(Color.accent, 0.35))) + "; }"
+    // Code keeps the theme's monospace face.
+    + " pre, code, kbd, samp, tt { font-family: '" + Style.font.family + "'; }"
     + " .quote { color: " + Fmt.cssColor(muted) + "; }"
     + " blockquote { color: " + Fmt.cssColor(muted) + "; }</style>"
 
@@ -94,8 +113,8 @@ Item {
       elide: Text.ElideRight
       text: root.preview ? (root.preview.subject || "(no subject)") : ""
       color: Color.foreground
-      font.family: Style.font.family
-      font.pixelSize: Style.font.heading
+      font.family: root.readingFamily
+      font.pixelSize: root.titleSize
       font.bold: true
     }
 
@@ -191,8 +210,8 @@ Item {
       elide: Text.ElideRight
       text: root.mail ? (root.mail.subject || "(no subject)") : ""
       color: Color.foreground
-      font.family: Style.font.family
-      font.pixelSize: Style.font.heading
+      font.family: root.readingFamily
+      font.pixelSize: root.titleSize
       font.bold: true
     }
 
@@ -333,7 +352,7 @@ Item {
     TextEdit {
       id: content
       transform: Translate { id: bodyShift }
-      width: Math.min(body.width - Style.space(10), bodyMetrics.averageCharacterWidth * 80)
+      width: Math.min(body.width - Style.space(10), bodyMetrics.averageCharacterWidth * 76)
       readOnly: true
       selectByMouse: true
       textFormat: TextEdit.RichText
@@ -341,8 +360,8 @@ Item {
       color: Color.foreground
       selectionColor: Style.selectionFill
       selectedTextColor: Color.foreground
-      font.family: Style.font.family
-      font.pixelSize: Style.font.body
+      font.family: root.readingFamily
+      font.pixelSize: root.readingSize
       text: root.mail ? root.css + root.mail.html : ""
       onTextChanged: body.contentY = 0
       onLinkActivated: function(link) { root.app.openLink(link) }
