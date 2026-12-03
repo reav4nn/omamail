@@ -145,6 +145,9 @@ if [[ -z $bin_path ]]; then
 fi
 
 install -Dm755 "$bin_path" "$HOME/.local/lib/omamail/omamail"
+# A backend kept signed in from before runs the old build: stop it so the
+# next window starts the new one.
+pkill -u "$(id -u)" -xf "$HOME/.local/lib/omamail/omamail serve --linger" 2>/dev/null || true
 
 if (( is_dev_checkout )); then
   mkdir -p "$plugins_dir"

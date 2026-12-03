@@ -1,0 +1,313 @@
+//! The backend outlives the window for a while, so opening Omamail again
+//! finds Gmail already signed in and the last bodies in memory.
+//!
+//! The window runs `omamail attach`, which connects to a socket in the
+//! user's runtime directory and copies its stdin and stdout over it,
+//! starting `omamail serve --linger` first when nothing answers. That
+//! backend serves one window at a time (a newer one replaces the old) and
+//! exits ten minutes after the last window closed, or at once when a
+//! window from another version attaches, so an update takes effect.
+//!
+//! The socket lives in a 0700 directory owned by the user, and every peer
+//! is checked to be the same user (SO_PEERCRED), so mail never crosses to
+//! another account on the machine.
+
+use super::{CLIENT, Out, VERSION, start_worker};
+use crate::liveness;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long the backend stays signed in after the window closes.
+const LINGER: Duration = Duration::from_secs(10 * 60);
+/// How long `attach` waits for a backend it started.
+const START_WAIT: Duration = Duration::from_secs(5);
+const HELLO_WAIT: Duration = Duration::from_secs(3);
+const HELLO: &str = "omamail-attach";
+
+fn my_uid() -> u32 {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    unsafe { libc::getuid() }
+}
+
+/// `$XDG_RUNTIME_DIR/omamail/panel.sock`, once the directory is known to be
+/// the user's own and private. None means: do not linger, serve in-process.
+fn socket_path() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("omamail");
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    if !meta.is_dir() || meta.uid() != my_uid() || meta.mode() & 0o077 != 0 {
+        return None;
+    }
+    Some(dir.join("panel.sock"))
+}
+
+/// The process on the other end runs as this user.
+fn peer_is_me(stream: &UnixStream) -> bool {
+    let mut cred = libc::ucred { pid: 0, uid: u32::MAX, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the fd is a live socket owned by `stream`; `cred` and `len`
+    // are valid for writes of the sizes given.
+    let rc = unsafe {
+        libc::getsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(stream),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    rc == 0 && cred.uid == my_uid()
+}
+
+/// One line, read a byte at a time so nothing after it is consumed.
+fn read_line(stream: &mut UnixStream, limit: usize) -> Option<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while line.len() < limit {
+        match stream.read(&mut byte) {
+            Ok(1) if byte[0] == b'\n' => return String::from_utf8(line).ok(),
+            Ok(1) => line.push(byte[0]),
+            _ => return None,
+        }
+    }
+    None
+}
+
+// ------------------------------------------------------------------ attach
+
+/// `omamail attach`: the window's end. Exits when the window or the
+/// backend goes away.
+pub fn attach() {
+    let stream = if cfg!(feature = "demo") { None } else { socket_path().and_then(|p| connect_or_start(&p)) };
+    let Some(stream) = stream else {
+        // No private runtime directory (or the demo build): serve here.
+        return super::run();
+    };
+    let Ok(mut from_backend) = stream.try_clone() else { return super::run() };
+    std::thread::spawn(move || {
+        pump(&mut from_backend, &mut std::io::stdout());
+        // The backend went away: the window restarts us.
+        std::process::exit(1);
+    });
+    let mut to_backend = stream;
+    pump(&mut std::io::stdin(), &mut to_backend);
+    let _ = to_backend.shutdown(Shutdown::Both);
+}
+
+/// Copies until either end closes. Plain reads and writes: io::copy would
+/// splice between the pipe and the socket, which can sit on data a line
+/// at a time conversation needs passed on at once.
+fn pump(from: &mut impl Read, to: &mut impl Write) {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                if to.write_all(&buf[..n]).and_then(|_| to.flush()).is_err() {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
+fn connect_or_start(path: &Path) -> Option<UnixStream> {
+    for _ in 0..2 {
+        match UnixStream::connect(path) {
+            Ok(stream) if peer_is_me(&stream) => {
+                if let Some(stream) = hello(stream) {
+                    return Some(stream);
+                }
+                // Another version: it is leaving; wait for the socket to go.
+                wait_until(|| !path.exists());
+            }
+            Ok(_) => return None,
+            Err(_) => {}
+        }
+        start_backend()?;
+        if let Some(stream) = wait_for(path) {
+            return Some(stream);
+        }
+    }
+    None
+}
+
+fn hello(mut stream: UnixStream) -> Option<UnixStream> {
+    stream.set_read_timeout(Some(HELLO_WAIT)).ok()?;
+    writeln!(stream, "{}", json!({"hello": HELLO, "version": VERSION})).ok()?;
+    let reply: Value = serde_json::from_str(&read_line(&mut stream, 256)?).ok()?;
+    stream.set_read_timeout(None).ok()?;
+    (reply["ok"] == true).then_some(stream)
+}
+
+fn start_backend() -> Option<()> {
+    let exe = std::env::current_exe().ok()?;
+    Command::new(exe)
+        .args(["serve", "--linger"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Its own process group: closing the window must not end it.
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    Some(())
+}
+
+fn wait_for(path: &Path) -> Option<UnixStream> {
+    let deadline = Instant::now() + START_WAIT;
+    while Instant::now() < deadline {
+        if let Ok(stream) = UnixStream::connect(path) {
+            if !peer_is_me(&stream) {
+                return None;
+            }
+            if let Some(stream) = hello(stream) {
+                return Some(stream);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    None
+}
+
+fn wait_until(done: impl Fn() -> bool) {
+    let deadline = Instant::now() + START_WAIT;
+    while !done() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+// ----------------------------------------------------------------- backend
+
+/// `omamail serve --linger`, started by `attach`.
+pub fn linger() {
+    let Some(path) = socket_path() else { return };
+    let Some(listener) = bind(&path) else { return };
+    if listener.set_nonblocking(true).is_err() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    liveness::start();
+    let out = Out::new(None);
+    let tx = start_worker(out.clone());
+    let mut client = 0u64;
+    let mut current: Option<UnixStream> = None;
+    // When the last window left; None while one is attached.
+    let alone = Arc::new(Mutex::new(Some(Instant::now())));
+    loop {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                if stream.set_nonblocking(false).is_err() || !peer_is_me(&stream) {
+                    continue;
+                }
+                let _ = stream.set_read_timeout(Some(HELLO_WAIT));
+                let Some(hello) = read_line(&mut stream, 256).and_then(|l| serde_json::from_str::<Value>(&l).ok())
+                else {
+                    continue;
+                };
+                if hello["hello"] != HELLO {
+                    continue;
+                }
+                if hello["version"] != VERSION {
+                    // An updated window: make way for its backend.
+                    let _ = writeln!(stream, "{}", json!({"ok": false}));
+                    let _ = std::fs::remove_file(&path);
+                    std::process::exit(0);
+                }
+                let _ = stream.set_read_timeout(None);
+                let Ok(writer) = stream.try_clone() else { continue };
+                if writeln!(stream, "{}", json!({"ok": true})).is_err() {
+                    continue;
+                }
+                client += 1;
+                if let Some(old) = current.take() {
+                    let _ = old.shutdown(Shutdown::Both);
+                }
+                out.attach(client, Box::new(writer));
+                if let Ok(mut a) = alone.lock() {
+                    *a = None;
+                }
+                if let Ok(reader) = stream.try_clone() {
+                    let (tx, out, alone, id) = (tx.clone(), out.clone(), Arc::clone(&alone), client);
+                    std::thread::spawn(move || serve_window(reader, id, tx, out, alone));
+                }
+                current = Some(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let gone = alone.lock().ok().and_then(|a| *a).is_some_and(|t| t.elapsed() >= LINGER);
+                if gone {
+                    let _ = std::fs::remove_file(&path);
+                    std::process::exit(0);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// Binds the socket. A path left by a backend that died is removed; one
+/// that still answers belongs to a running backend, and this one leaves.
+fn bind(path: &Path) -> Option<UnixListener> {
+    match UnixListener::bind(path) {
+        Ok(l) => Some(l),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            if UnixStream::connect(path).is_ok() {
+                return None;
+            }
+            std::fs::remove_file(path).ok()?;
+            UnixListener::bind(path).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Reads one window's requests until it closes, then starts the linger
+/// clock if no newer window took its place.
+fn serve_window(
+    stream: UnixStream,
+    client: u64,
+    tx: std::sync::mpsc::Sender<Value>,
+    out: Out,
+    alone: Arc<Mutex<Option<Instant>>>,
+) {
+    let replies = out.for_client(client);
+    for line in BufReader::new(stream).lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(&line) {
+            Ok(mut req) => {
+                if let Some(obj) = req.as_object_mut() {
+                    obj.insert(CLIENT.into(), json!(client));
+                }
+                if tx.send(req).is_err() {
+                    break;
+                }
+            }
+            Err(e) => replies.emit(&json!({"id": null, "ok": false, "code": "error", "error": format!("bad request: {e}")})),
+        }
+    }
+    out.detach(client);
+    let Ok(sink) = out.sink.lock() else { return };
+    if sink.client == client
+        && let Ok(mut a) = alone.lock()
+    {
+        *a = Some(Instant::now());
+    }
+}

@@ -60,7 +60,7 @@ Item {
 
   Process {
     id: proc
-    command: [root.binary, "serve"]
+    command: [root.binary, "attach"]
     running: root.binary !== ""
     stdinEnabled: true
 

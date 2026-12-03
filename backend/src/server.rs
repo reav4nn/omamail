@@ -9,6 +9,7 @@
 //! connection; a second connection sits in IDLE on INBOX to push changes.
 
 mod account_commands;
+mod linger;
 #[cfg(feature = "demo")]
 mod demo_commands;
 
@@ -37,17 +38,70 @@ const PREFETCH_MAX: usize = 2;
 /// Shown in the window's About card.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Where replies and events go: stdout, or the window attached to the
+/// lingering backend (see linger.rs). Each window is a new client; a reply
+/// is written only while the client that asked is still the one attached,
+/// so a reply meant for a closed window never reaches the next one.
+struct Sink {
+    writer: Option<Box<dyn Write + Send>>,
+    client: u64,
+}
+
 #[derive(Clone)]
-struct Out(Arc<Mutex<std::io::Stdout>>);
+struct Out {
+    sink: Arc<Mutex<Sink>>,
+    /// None: events, for whichever window is attached.
+    client: Option<u64>,
+}
 
 impl Out {
+    fn new(writer: Option<Box<dyn Write + Send>>) -> Self {
+        Out { sink: Arc::new(Mutex::new(Sink { writer, client: 0 })), client: None }
+    }
+
     fn emit(&self, value: &Value) {
-        if let Ok(mut out) = self.0.lock() {
-            let _ = writeln!(out, "{value}");
-            let _ = out.flush();
+        let Ok(mut sink) = self.sink.lock() else { return };
+        if self.client.is_some_and(|c| c != sink.client) {
+            return;
+        }
+        if let Some(w) = sink.writer.as_mut()
+            && writeln!(w, "{value}").and_then(|_| w.flush()).is_err()
+        {
+            sink.writer = None;
+        }
+    }
+
+    fn for_client(&self, client: u64) -> Out {
+        Out { sink: Arc::clone(&self.sink), client: Some(client) }
+    }
+
+    fn events(&self) -> Out {
+        Out { sink: Arc::clone(&self.sink), client: None }
+    }
+
+    fn attach(&self, client: u64, writer: Box<dyn Write + Send>) {
+        if let Ok(mut sink) = self.sink.lock() {
+            sink.client = client;
+            sink.writer = Some(writer);
+        }
+    }
+
+    fn detach(&self, client: u64) {
+        if let Ok(mut sink) = self.sink.lock()
+            && sink.client == client
+        {
+            sink.writer = None;
         }
     }
 }
+
+/// The window a request came from (see `Out`); stdio has only one.
+fn client_of(req: &Value) -> u64 {
+    req.get(CLIENT).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// Set on each request by the backend itself, never taken from the window.
+const CLIENT: &str = "_client";
 
 struct Failure {
     code: &'static str,
@@ -169,7 +223,7 @@ impl Server {
         spawn_idle(
             account.clone(),
             password.clone(),
-            self.out.clone(),
+            self.out.events(),
             Arc::clone(&idle_stop),
             self.token(),
         );
@@ -805,11 +859,11 @@ fn next_request(queue: &mut VecDeque<Value>, dropped: &mut Vec<Value>) -> Option
     queue.remove(pick)
 }
 
-pub fn run() {
-    if !cfg!(feature="demo") { liveness::start(); }
-    let out = Out(Arc::new(Mutex::new(std::io::stdout())));
+/// The worker that owns the accounts and the IMAP connection, fed by the
+/// returned sender. It holds the panel lock for as long as it lives.
+fn start_worker(out: Out) -> mpsc::Sender<Value> {
     let (tx, rx) = mpsc::channel::<Value>();
-    let worker_out = out.clone();
+    let worker_out = out;
     std::thread::spawn(move || {
         let boot = accounts::nonce();
         let init = boot.and_then(|boot| {
@@ -826,7 +880,7 @@ pub fn run() {
         });
         let (_panel, mut server) = match init {
             Ok(s) => s,
-            Err(e) => { for req in rx { worker_out.emit(&json!({"id":req["id"],"ok":false,"error":format!("Could not open accounts: {e}")})); } return; }
+            Err(e) => { for req in rx { worker_out.for_client(client_of(&req)).emit(&json!({"id":req["id"],"ok":false,"error":format!("Could not open accounts: {e}")})); } return; }
         };
         if !cfg!(feature="demo") { server.restore(); }
         #[cfg(feature="demo")]
@@ -843,10 +897,13 @@ pub fn run() {
             let mut dropped = Vec::new();
             let next = next_request(&mut queue, &mut dropped);
             for req in dropped {
-                worker_out.emit(&json!({"id": req.get("id").cloned().unwrap_or(Value::Null), "ok": true, "data": []}));
+                worker_out
+                    .for_client(client_of(&req))
+                    .emit(&json!({"id": req.get("id").cloned().unwrap_or(Value::Null), "ok": true, "data": []}));
             }
             let Some(req) = next else { continue };
             let id = req.get("id").cloned().unwrap_or(Value::Null);
+            server.out = worker_out.for_client(client_of(&req));
             server.announce_connect(&req);
             let Some(reply) = server.handle(&req) else {
                 server.flush_deferred();
@@ -856,18 +913,30 @@ pub fn run() {
                 Ok(data) => json!({"id": id, "ok": true, "data": data}),
                 Err(f) => json!({"id": id, "ok": false, "code": f.code, "error": f.message}),
             };
-            worker_out.emit(&value);
+            server.out.emit(&value);
             server.flush_deferred();
         }
     });
+    tx
+}
 
+pub use linger::{attach, linger};
+
+/// `omamail serve`: one window on stdin and stdout, ending with it.
+pub fn run() {
+    if !cfg!(feature="demo") { liveness::start(); }
+    let out = Out::new(Some(Box::new(std::io::stdout())));
+    let tx = start_worker(out.clone());
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
         match serde_json::from_str::<Value>(&line) {
-            Ok(req) => {
+            Ok(mut req) => {
+                if let Some(obj) = req.as_object_mut() {
+                    obj.remove(CLIENT);
+                }
                 if tx.send(req).is_err() {
                     break;
                 }
@@ -888,6 +957,36 @@ mod tests {
 
     fn queue_of(list: &[&str]) -> VecDeque<Value> {
         list.iter().enumerate().map(|(i, c)| json!({"id": i, "cmd": c})).collect()
+    }
+
+    #[derive(Clone, Default)]
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn replies_reach_only_the_window_that_asked() {
+        let out = Out::new(None);
+        let (first, second) = (Shared::default(), Shared::default());
+        out.attach(1, Box::new(first.clone()));
+        let old = out.for_client(1);
+        out.attach(2, Box::new(second.clone()));
+        old.emit(&json!({"id": 1, "for": "closed window"}));
+        out.for_client(2).emit(&json!({"id": 1, "for": "this window"}));
+        out.events().emit(&json!({"event": "changed"}));
+        let text = String::from_utf8(second.0.lock().unwrap().clone()).unwrap();
+        assert!(!text.contains("closed window") && text.contains("this window") && text.contains("changed"), "{text}");
+        assert!(first.0.lock().unwrap().is_empty());
+        out.detach(2);
+        out.for_client(2).emit(&json!({"id": 2}));
+        assert!(!String::from_utf8(second.0.lock().unwrap().clone()).unwrap().contains("\"id\":2"));
     }
 
     #[test]

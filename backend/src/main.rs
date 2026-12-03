@@ -32,7 +32,9 @@ fn main() {
             eprintln!("omamail: the demo build only serves the window");
             std::process::exit(2);
         }
+        Some("serve") if std::env::args().nth(2).as_deref() == Some("--linger") => server::linger(),
         Some("serve") => server::run(),
+        Some("attach") => server::attach(),
         Some("watch") => std::process::exit(watch::run()),
         Some("update-check") => std::process::exit(update::check()),
         Some(cmd @ ("copy" | "open")) => std::process::exit(watch::click(cmd, &std::env::args().skip(2).collect::<Vec<_>>())),
@@ -41,6 +43,7 @@ fn main() {
             eprintln!(
                 "usage: omamail serve   # backend for the Omamail window (JSON lines on stdio)"
             );
+            eprintln!("       omamail attach  # the same, through a backend kept signed in between windows");
             eprintln!("       omamail watch   # new-mail notifications (run as a user service)");
             eprintln!(
                 "       omamail update-check   # notify when the plugin has updates (run by a user timer)"
