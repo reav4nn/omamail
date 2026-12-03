@@ -1,6 +1,6 @@
 use crate::images;
 use crate::mailbox::{Person, display_text, is_format_char, people};
-use crate::sanitize::{clean_html, text_to_html};
+use crate::sanitize::{clean_html_with, text_to_html};
 use mail_parser::{Encoding, Message, MessageParser, MessagePart, MimeHeaders, PartType};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -131,6 +131,20 @@ fn content_id(part: &MessagePart) -> Option<String> {
     part.content_id().map(|id| id.trim().trim_matches(['<', '>']).to_string())
 }
 
+/// The web addresses in List-Unsubscribe: `<https://…>, <mailto:…>`.
+fn list_unsubscribe(msg: &Message) -> Vec<String> {
+    msg.header_raw("List-Unsubscribe")
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|part| part.trim().strip_prefix('<')?.split_once('>').map(|(url, _)| url.trim()))
+                .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+                .map(|url| url.replace(['\r', '\n', ' ', '\t'], ""))
+                .take(4)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(any(test, feature="demo"))]
 pub fn render(raw: &[u8], uid: u32, load_images: bool) -> View {
     render_for(raw, uid, load_images, None)
@@ -160,10 +174,11 @@ pub fn render_for(raw: &[u8], uid: u32, load_images: bool, account: Option<&str>
     let (html, remote_images, images_loaded, shown) = match html_part.and_then(|p| p.text_contents()) {
         Some(source) => {
             let inline = account.map(|id| extract_inline_images(&msg, source, id)).unwrap_or_default();
-            let first = clean_html(source, &inline, None);
+            let unsubscribe = list_unsubscribe(&msg);
+            let first = clean_html_with(source, &inline, None, &unsubscribe);
             if let Some(id) = account && load_images && !first.remote_images.is_empty() {
                 let fetched = images::fetch_all(id, &first.remote_images);
-                let second = clean_html(source, &inline, Some(&fetched));
+                let second = clean_html_with(source, &inline, Some(&fetched), &unsubscribe);
                 (second.html, first.remote_images.len(), true, second.inline_shown)
             } else {
                 (first.html, first.remote_images.len(), false, first.inline_shown)
@@ -406,6 +421,13 @@ Content-Transfer-Encoding: base64\r\n\
 \r\n\
 JVBERi0=\r\n\
 --b--\r\n";
+
+    #[test]
+    fn list_unsubscribe_keeps_web_addresses_only() {
+        let raw = b"From: a@b.az\r\nList-Unsubscribe: <mailto:u@b.az?subject=x>,\r\n <https://b.az/u?a=1&b=2>\r\nSubject: x\r\n\r\nhi";
+        let msg = parse(raw).unwrap();
+        assert_eq!(list_unsubscribe(&msg), vec!["https://b.az/u?a=1&b=2".to_string()]);
+    }
 
     #[test]
     fn renders_sanitized_view() {

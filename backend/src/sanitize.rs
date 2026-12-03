@@ -38,10 +38,22 @@ pub struct Clean {
 
 /// `inline`: `cid:` reference (without the scheme) → file of the extracted part.
 /// `remote`: remote URL → downloaded copy; `None` blocks all remote images.
+#[cfg(test)]
 pub fn clean_html(
     html: &str,
     inline: &HashMap<String, PathBuf>,
     remote: Option<&HashMap<String, PathBuf>>,
+) -> Clean {
+    clean_html_with(html, inline, remote, &[])
+}
+
+/// `unsubscribe`: the http(s) addresses of the mail's List-Unsubscribe
+/// header. A link to one of them marks where the small print starts.
+pub fn clean_html_with(
+    html: &str,
+    inline: &HashMap<String, PathBuf>,
+    remote: Option<&HashMap<String, PathBuf>>,
+    unsubscribe: &[String],
 ) -> Clean {
     let candidates: Arc<Mutex<Vec<String>>> = Arc::default();
     let by_cid = Arc::new(inline.clone());
@@ -99,7 +111,7 @@ pub fn clean_html(
     let cleaned = builder.clean(html).to_string();
     let candidates = candidates.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default();
     let (fitted, remote_images) = fit_images(&remove_hidden(&cleaned), &candidates, remote);
-    let html = tidy(&fitted);
+    let html = tidy(&fitted, unsubscribe);
     // Hidden elements and images that could not be sized are gone by now.
     // Parts with equal bytes share a file, so the cid must also have been used.
     let shown = image_sources(&html);
@@ -114,9 +126,9 @@ pub fn clean_html(
 /// blocks float apart. Mail reads better as a plain flow: rows become
 /// blocks, cells become inline runs, and the empty shells left behind by
 /// blocked images and spacer cells are dropped.
-fn tidy(html: &str) -> String {
+fn tidy(html: &str, unsubscribe: &[String]) -> String {
     let html = html.replace(GAP, "");
-    collapse_spaces(&mark_footer(&trim_links(&rhythm(&place_gaps(&flatten(&html))))))
+    collapse_spaces(&mark_footer(&trim_links(&rhythm(&place_gaps(&flatten(&html)))), unsubscribe))
 }
 
 /// Marks the end of a table that held other tables: a visual card or
@@ -636,7 +648,7 @@ const FOOTER_FROM: f32 = 0.55;
 /// unsubscribe and to settings. It is set small and quiet, so the message
 /// ends where its content ends. The small print starts at the blank before
 /// the first sign of it in the last part of the mail.
-fn mark_footer(html: &str) -> String {
+fn mark_footer(html: &str, unsubscribe: &[String]) -> String {
     let total = text_len(html);
     if total == 0 {
         return html.to_string();
@@ -654,7 +666,15 @@ fn mark_footer(html: &str) -> String {
         let token = html[rest..end].to_lowercase();
         let is_text = !token.starts_with('<');
         let marked = (is_text || token.starts_with("<a ")) && FOOTER_SIGNS.iter().any(|w| token.contains(w));
-        if marked && seen as f32 >= total as f32 * FOOTER_FROM {
+        // The sender's own unsubscribe link says so in any language, and
+        // may sit a little higher than the words do.
+        let listed = token.starts_with("<a ")
+            && attr(&html[rest..end], "href").is_some_and(|href| {
+                let href = href.replace("&amp;", "&");
+                unsubscribe.contains(&href)
+            });
+        let from = if listed { FOOTER_FROM - 0.15 } else { FOOTER_FROM };
+        if (marked || listed) && seen as f32 >= total as f32 * from {
             cut = Some(rest);
             break;
         }
@@ -665,10 +685,14 @@ fn mark_footer(html: &str) -> String {
     }
     let Some(sign) = cut else { return html.to_string() };
     // Back to the blank that opens this part, if it is not too far up.
+    // Back to the blank that opens this part, else to the block that holds
+    // it, as long as that does not reach up into the message.
+    let floor = |at: &usize| text_len(&html[..*at]) as f32 >= total as f32 * (FOOTER_FROM - 0.25);
     let start = html[..sign]
         .rfind(GAP_BLOCK)
-        .filter(|&g| text_len(&html[..g]) as f32 >= total as f32 * (FOOTER_FROM - 0.15))
-        .or_else(|| ["<div>", "<p>"].iter().filter_map(|t| html[..sign].rfind(t)).max())
+        .filter(floor)
+        .or_else(|| html[..sign].rfind("<div>").filter(floor))
+        .or_else(|| html[..sign].rfind("<p>"))
         .unwrap_or(sign);
     let mut out = String::with_capacity(html.len() + 512);
     out.push_str(&html[..start]);
@@ -1249,7 +1273,7 @@ mod tests {
         let depth = 5000;
         let html = "<div><span>".repeat(depth) + " " + &"</span></div>".repeat(depth) + "<p>end</p>";
         let started = std::time::Instant::now();
-        let out = tidy(&html);
+        let out = tidy(&html, &[]);
         assert!(started.elapsed().as_millis() < 500, "took {:?}", started.elapsed());
         assert!(out.contains("<p>end</p>") && !out.contains("<span>"), "{}", &out[..out.len().min(200)]);
     }
@@ -1364,6 +1388,19 @@ mod tests {
         let body = "İSTEK LİSTENİZDEKİ OYUN İNDİRİMDE. ".repeat(6);
         let out = clean(&format!("<p>{body}</p><p>Abonelikten çık · © Valve</p>")).html;
         assert!(out.contains(r#"<span class="foot">Abonelikten"#), "{out}");
+    }
+
+    #[test]
+    fn the_listed_unsubscribe_link_marks_small_print_in_any_language() {
+        let body = "Yeni məhsullarımız artıq mağazada. Bu həftə bütün sifarişlərə pulsuz çatdırılma var. ".repeat(3);
+        let html = format!(
+            "<p>{body}</p><table><tr><td><p>Sizə yazırıq, çünki qeydiyyatdan keçmisiniz.</p>\
+             <p><a href=\"https://m.shop.az/u?id=7&amp;t=x\">Siyahıdan çıx</a></p></td></tr></table>"
+        );
+        let plain = clean(&html).html;
+        assert!(!plain.contains("foot"), "{plain}");
+        let listed = clean_html_with(&html, &HashMap::new(), None, &["https://m.shop.az/u?id=7&t=x".to_string()]).html;
+        assert!(listed.contains(r#"<span class="foot">Sizə yazırıq"#), "{listed}");
     }
 
     #[test]
