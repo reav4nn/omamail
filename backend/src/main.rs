@@ -14,6 +14,7 @@ mod send;
 mod server;
 #[cfg(test)]
 mod test_support;
+mod tls;
 mod update;
 mod utf7;
 mod watch;
@@ -24,6 +25,7 @@ fn main() {
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
     }
+    tls::install_default_provider();
     match std::env::args().nth(1).as_deref() {
         // The demo build (screenshots) must never act on the real account.
         Some("watch" | "update-check" | "copy" | "open") if cfg!(feature = "demo") => {

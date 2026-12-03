@@ -3,7 +3,8 @@ use crate::liveness;
 use crate::utf7;
 use imap::types::{Fetch, Flag, NameAttribute, UnsolicitedResponse};
 use mail_parser::{Address, MessageParser};
-use native_tls::{TlsConnector, TlsStream};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -34,7 +35,7 @@ const ROLE_ORDER: [&str; 7] = ["inbox", "flagged", "sent", "drafts", "all", "jun
 /// clears the timeout only when IDLE ends, right before reading the DONE
 /// reply, and the connection is not reused after IDLE: a short timeout there
 /// bounds that one read.
-pub struct Stream(TlsStream<TcpStream>);
+pub struct Stream(StreamOwned<ClientConnection, TcpStream>);
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -400,7 +401,7 @@ pub struct Mailbox {
     /// The address that worked last time, tried first: where IPv6 is
     /// configured but goes nowhere, every reconnect would wait for it.
     preferred: Option<SocketAddr>,
-    tls: Option<TlsConnector>,
+    tls: Option<Arc<ClientConfig>>,
     capabilities_known: bool,
 }
 
@@ -504,19 +505,28 @@ impl Mailbox {
     }
 
     /// TLS, greeting, LOGIN and (once) CAPABILITY over a fresh connection.
-    fn open_session(&mut self, host: &str, tcp: TcpStream) -> MailResult<Session> {
+    fn open_session(&mut self, host: &str, mut tcp: TcpStream) -> MailResult<Session> {
         let tls = match &self.tls {
-            Some(tls) => tls.clone(),
+            Some(tls) => Arc::clone(tls),
             None => {
                 // Loads the system CA bundle: once per process is enough.
-                let tls = TlsConnector::new().map_err(|e| MailError::Network(e.to_string()))?;
-                self.tls = Some(tls.clone());
+                let tls = crate::tls::mail_client_config()
+                    .map_err(|e| MailError::Network(e.to_string()))?;
+                self.tls = Some(Arc::clone(&tls));
                 tls
             }
         };
-        let stream = tls
-            .connect(host, tcp)
+        let server_name = ServerName::try_from(host)
+            .map_err(|e| MailError::Network(format!("Invalid host name {host}: {e}")))?
+            .to_owned();
+        let mut conn =
+            ClientConnection::new(tls, server_name).map_err(|e| MailError::Network(e.to_string()))?;
+        conn.complete_io(&mut tcp)
             .map_err(|e| MailError::Network(e.to_string()))?;
+        if conn.is_handshaking() {
+            return Err(MailError::Network("TLS handshake timed out".into()));
+        }
+        let stream = StreamOwned::new(conn, tcp);
         let mut client = imap::Client::new(Stream(stream));
         client.read_greeting()?;
         let mut session = client

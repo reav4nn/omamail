@@ -2,6 +2,7 @@ use crate::config::Account;
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Tls, TlsParameters, TlsVersion};
 use lettre::{Message, SmtpTransport, Transport};
 use serde::Deserialize;
 use std::path::Path;
@@ -78,9 +79,14 @@ pub fn send(
 ) -> Result<(), String> {
     let message = build_message(account, out, forwarded)?;
     // Gmail stores a copy in Sent by itself, so nothing is appended over IMAP.
-    let transport = SmtpTransport::relay(&account.smtp_host)
-        .map_err(|e| e.to_string())?
+    crate::tls::install_default_provider();
+    let tls = TlsParameters::builder(account.smtp_host.clone())
+        .set_min_tls_version(TlsVersion::Tlsv13)
+        .build_rustls()
+        .map_err(|e| e.to_string())?;
+    let transport = SmtpTransport::builder_dangerous(&account.smtp_host)
         .port(account.smtp_port)
+        .tls(Tls::Wrapper(tls))
         .credentials(Credentials::new(account.email.clone(), password.to_string()))
         .timeout(Some(Duration::from_secs(60)))
         .build();
@@ -208,5 +214,18 @@ mod tests {
     fn header_fields_reject_line_breaks() {
         assert!(single_line("Hi\r\nBcc: x@y.az", "Subject").is_err());
         assert_eq!(single_line(" ok ", "Subject").unwrap(), "ok");
+    }
+
+    #[test]
+    fn smtp_tls_parameters_require_tls13_and_mail_provider() {
+        crate::tls::install_default_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default().expect("default provider");
+        assert_eq!(provider.cipher_suites.len(), 2);
+        assert!(
+            TlsParameters::builder("smtp.gmail.com".into())
+                .set_min_tls_version(TlsVersion::Tlsv13)
+                .build_rustls()
+                .is_ok()
+        );
     }
 }

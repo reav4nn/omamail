@@ -96,7 +96,7 @@ if [[ $mode != source ]]; then
   if [[ -n $expected_sha ]] && (( have_download_tools )); then
     tmp_dir="$(mktemp -d)"
     echo "Downloading Omamail v${version} (${arch})..."
-    if curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 120 \
+    if curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.3 --max-time 120 \
       -o "$tmp_dir/$asset" \
       "https://github.com/reav4nn/omamail/releases/download/v${version}/${asset}"; then
       actual_sha="$(sha256sum "$tmp_dir/$asset" | awk '{ print $1 }')"

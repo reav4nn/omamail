@@ -27,7 +27,8 @@ pub fn fetch_all(account: &str, urls: &[String]) -> HashMap<String, PathBuf> {
     let urls: Vec<&String> = urls.iter().take(MAX_IMAGES).collect();
     let Ok(dir) = crate::config::private_cache(&format!("accounts/{account}/images")) else { return HashMap::new() };
     let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::NativeTls)
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(crate::tls::image_provider())
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
     let config = ureq::Agent::config_builder()

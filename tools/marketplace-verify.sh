@@ -40,7 +40,7 @@ if [[ $commit != "$head" ]]; then
 fi
 
 # The API, not raw.githubusercontent.com: that one is cached for minutes.
-registry=$(curl -fsSL -H 'Accept: application/vnd.github.raw' "https://api.github.com/repos/$marketplace/contents/registry.json")
+registry=$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.3 -H 'Accept: application/vnd.github.raw' "https://api.github.com/repos/$marketplace/contents/registry.json")
 listing=$(jq -c --arg id "$plugin_id" \
   '[.sources[] | select(.plugins? and (.plugins | has($id)))][0] // empty' <<<"$registry")
 if [[ -z $listing ]]; then

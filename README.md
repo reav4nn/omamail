@@ -9,7 +9,7 @@
 
 **A light, keyboard-driven Gmail client for the Omarchy shell.**
 
-[![Version](https://img.shields.io/badge/version-1.3.2-blue)](manifest.json)
+[![Version](https://img.shields.io/badge/version-1.3.3-blue)](manifest.json)
 [![Platform](https://img.shields.io/badge/platform-Omarchy-1793d1)](https://omarchy.org)
 [![Backend](https://img.shields.io/badge/backend-Rust-b7410e)](backend)
 [![License](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
@@ -23,7 +23,7 @@
 Omamail puts your Gmail inbox one key away on the Omarchy desktop. It is a
 mail panel built from the shell's own components, so it looks like part of
 your desktop in every theme, with desktop notifications for new mail and
-verification codes you copy with one click. The Rust backend is about 3 MB
+verification codes you copy with one click. The Rust backend is about 5 MB
 and uses about 7 MB of memory.
 
 ## Contents
@@ -62,7 +62,7 @@ and uses about 7 MB of memory.
   you), so the list is there when the window opens and settles when Gmail
   replies. Starring or moving a saved row waits until that reply confirms
   the mailbox. Removing an account deletes its file.
-- **Light.** A ~3 MB Rust backend using about 7 MB of RAM. Closing the
+- **Light.** A ~5 MB Rust backend using about 7 MB of RAM. Closing the
   window ends it; only the notification service keeps running.
 - **Careful with mail.** HTML is sanitized, remote images load only when
   you ask, and attachments never overwrite a file or run as a program. See

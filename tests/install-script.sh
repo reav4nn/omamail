@@ -136,7 +136,7 @@ while ((\$# > 0)); do
   case "\$1" in
     --proto) [[ \${2:-} == "=https" ]] && saw_proto=1; shift 2 ;;
     --proto-redir) [[ \${2:-} == "=https" ]] && saw_redir=1; shift 2 ;;
-    --tlsv1.2) saw_tls=1; shift ;;
+    --tlsv1.3) saw_tls=1; shift ;;
     -o) out="\${2:-}"; shift 2 ;;
     https://*) url="\$1"; shift ;;
     *) shift ;;
