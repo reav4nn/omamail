@@ -62,8 +62,17 @@ and uses about 7 MB of memory.
   you), so the list is there when the window opens and settles when Gmail
   replies. Starring or moving a saved row waits until that reply confirms
   the mailbox. Removing an account deletes its file.
-- **Light.** A ~5 MB Rust backend using about 7 MB of RAM. Closing the
-  window ends it; only the notification service keeps running.
+- **Quick to open again.** After you close the window the backend stays
+  signed in for ten minutes, so opening it again skips the Gmail login and
+  the last mails you read open at once. Only the headers of new mail are
+  fetched; the rest of the list comes from the saved copy.
+- **Easy to read.** Mail is set in a proportional face at a comfortable
+  size and line height, newsletters keep an even rhythm between their
+  sections, and the small print at the bottom (address, legal line,
+  unsubscribe links) is set small and quiet.
+- **Light.** A ~5 MB Rust backend using about 7 MB of RAM. Ten minutes
+  after the window closes it ends; only the notification service keeps
+  running.
 - **Careful with mail.** HTML is sanitized, remote images load only when
   you ask, and attachments never overwrite a file or run as a program. See
   [Privacy and safety](#privacy-and-safety).
@@ -172,7 +181,7 @@ changes besides enabling the plugin.
 |---|---|
 | **Network** | `imap.gmail.com:993` and `smtp.gmail.com:465`, TLS only. A daily `git fetch` of this repository for the update check, and downloading the checksum-verified release binary from this repository during install. |
 | **Secrets** | The app password lives only in the keyring (`secret-tool`): never in argv, a file or a log. Notifications go straight to D-Bus and codes are piped to `wl-copy`, so senders, subjects and codes never appear in process arguments. |
-| **Files** | Backend in `~/.local/lib/omamail/`, account settings in `~/.config/omamail/`, image, build and update caches in `~/.cache/omamail/`, service state and saved headers in `~/.local/state/omamail/`, attachments in `$XDG_DOWNLOAD_DIR` (or `~/Downloads`). |
+| **Files** | Backend in `~/.local/lib/omamail/`, account settings in `~/.config/omamail/`, image, build and update caches in `~/.cache/omamail/`, service state and saved headers in `~/.local/state/omamail/`, the window's socket in `$XDG_RUNTIME_DIR/omamail/` (only you can open it), attachments in `$XDG_DOWNLOAD_DIR` (or `~/Downloads`). |
 | **Desktop** | Launcher entry and icon in `~/.local/share/`; `omamail-watch.service`, `omamail-update-check.service` and `.timer` in `~/.config/systemd/user/`. |
 
 How mail is handled:
@@ -202,6 +211,7 @@ How mail is handled:
 
 ```bash
 systemctl --user disable --now omamail-watch.service omamail-update-check.timer
+pkill -u "$(id -u)" -xf "$HOME/.local/lib/omamail/omamail serve --linger"
 omarchy plugin remove reavann.omamail
 rm -rf ~/.local/lib/omamail ~/.config/omamail ~/.cache/omamail ~/.local/state/omamail
 rm ~/.config/systemd/user/omamail-watch.service ~/.config/systemd/user/omamail-update-check.{service,timer} \
