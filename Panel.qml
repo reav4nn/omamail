@@ -5,6 +5,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Format.js" as Fmt
 import "components"
@@ -1030,7 +1031,7 @@ Item {
   FloatingWindow {
     id: window
     title: "Omamail"
-    color: Color.background
+    color: Commons.Color.background
     implicitWidth: 1180
     implicitHeight: 760
     minimumSize: Qt.size(820, 520)
@@ -1066,7 +1067,7 @@ Item {
         anchors.centerIn: parent
         visible: mailApp.phase === "loading"
         text: "Omamail"
-        color: Qt.darker(Color.foreground, 1.6)
+        color: Qt.darker(Commons.Color.foreground, 1.6)
         font.family: Style.font.family
         font.pixelSize: Style.font.display
       }
@@ -1080,7 +1081,7 @@ Item {
         Text {
           textFormat: Text.PlainText
           text: "One more step"
-          color: Color.foreground
+          color: Commons.Color.foreground
           font.family: Style.font.family
           font.pixelSize: Style.font.display
           font.bold: true
@@ -1090,7 +1091,7 @@ Item {
           width: parent.width
           wrapMode: Text.WordWrap
           text: "The mail backend is not installed yet. Run this in a terminal, then open Omamail again:"
-          color: Qt.darker(Color.foreground, 1.4)
+          color: Qt.darker(Commons.Color.foreground, 1.4)
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall
         }
@@ -1138,7 +1139,7 @@ Item {
           anchors.top: parent.top
           anchors.bottom: parent.bottom
           width: 1
-          color: Util.alpha(Color.foreground, 0.12)
+          color: Util.alpha(Commons.Color.foreground, 0.12)
         }
 
         Loader {
@@ -1157,7 +1158,7 @@ Item {
           anchors.top: parent.top
           anchors.bottom: parent.bottom
           width: 1
-          color: Util.alpha(Color.foreground, 0.12)
+          color: Util.alpha(Commons.Color.foreground, 0.12)
         }
 
         Loader {
@@ -1186,13 +1187,13 @@ Item {
         anchors.bottom: parent.bottom
         height: mailApp.phase === "mail" ? Style.space(24) : 0
         visible: mailApp.phase === "mail"
-        color: Util.alpha(Color.foreground, 0.03)
+        color: Util.alpha(Commons.Color.foreground, 0.03)
 
         Rectangle {
           anchors.top: parent.top
           width: parent.width
           height: 1
-          color: Util.alpha(Color.foreground, 0.12)
+          color: Util.alpha(Commons.Color.foreground, 0.12)
         }
 
         Text {
@@ -1201,7 +1202,7 @@ Item {
           anchors.left: parent.left
           anchors.leftMargin: Style.space(12)
           anchors.verticalCenter: parent.verticalCenter
-          color: Qt.darker(Color.foreground, 1.6)
+          color: Qt.darker(Commons.Color.foreground, 1.6)
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
           text: mailApp.draft
@@ -1218,7 +1219,7 @@ Item {
           anchors.verticalCenter: parent.verticalCenter
           horizontalAlignment: Text.AlignRight
           elide: Text.ElideMiddle
-          color: mailApp.hoveredLink.length > 0 ? Color.accent : Color.foreground
+          color: mailApp.hoveredLink.length > 0 ? Commons.Color.accent : Commons.Color.foreground
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
           text: mailApp.hoveredLink.length > 0 ? mailApp.hoveredLink : mailApp.status

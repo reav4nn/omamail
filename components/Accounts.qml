@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Item {
@@ -16,7 +17,7 @@ Item {
 
     Text {
       text: "Gmail accounts"
-      color: Color.foreground
+      color: Commons.Color.foreground
       font.family: Style.font.family
       font.pixelSize: Style.font.display
     }
@@ -58,7 +59,7 @@ Item {
       text: root.app.busy ? "Updating accounts…" : root.app.signInError
       textFormat: Text.PlainText
       wrapMode: Text.WordWrap
-      color: root.app.busy ? Color.foreground : Color.urgent
+      color: root.app.busy ? Commons.Color.foreground : Commons.Color.urgent
       font.family: Style.font.family
       font.pixelSize: Style.font.bodySmall
     }

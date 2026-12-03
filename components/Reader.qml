@@ -3,6 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../Format.js" as Fmt
 
@@ -11,8 +12,8 @@ Item {
 
   required property var app
   readonly property var mail: app.view
-  readonly property color muted: Qt.darker(Color.foreground, 1.4)
-  readonly property color skeleton: Util.alpha(Color.foreground, 0.09)
+  readonly property color muted: Qt.darker(Commons.Color.foreground, 1.4)
+  readonly property color skeleton: Util.alpha(Commons.Color.foreground, 0.09)
 
   // Reading mode: every mail in one type system, whatever its sender
   // designed. Text in a proportional face (the theme's face is for code
@@ -54,7 +55,7 @@ Item {
   // accent tint instead of full accent + underline; the hover cursor and
   // the URL in the status bar show what is clickable. Links found in plain
   // text mail (class "u") keep an underline, since nothing else marks them.
-  readonly property color linkColor: Qt.tint(Color.foreground, Util.alpha(Color.accent, 0.55))
+  readonly property color linkColor: Qt.tint(Commons.Color.foreground, Util.alpha(Commons.Color.accent, 0.55))
   readonly property string css: "<style>"
     + "a { color: " + Fmt.cssColor(linkColor) + "; text-decoration: none; }"
     + " a.u { text-decoration: underline; }"
@@ -71,7 +72,7 @@ Item {
     + " .foot { color: " + Fmt.cssColor(muted) + "; font-size: " + smallSize + "px; }"
     + " .footblock { margin-top: 0px; margin-bottom: 4px; line-height: 135%; }"
     + " p.footgap { margin: 0px; font-size: " + Math.round(smallSize / 2) + "px; line-height: 100%; }"
-    + " a.foot { color: " + Fmt.cssColor(Qt.tint(muted, Util.alpha(Color.accent, 0.35))) + "; }"
+    + " a.foot { color: " + Fmt.cssColor(Qt.tint(muted, Util.alpha(Commons.Color.accent, 0.35))) + "; }"
     // Code keeps the theme's monospace face.
     + " pre, code, kbd, samp, tt { font-family: '" + Style.font.family + "'; }"
     + " .quote { color: " + Fmt.cssColor(muted) + "; }"
@@ -86,7 +87,7 @@ Item {
     wrapMode: Text.WordWrap
     text: root.app.viewError.length > 0 ? root.app.viewError
       : "Select a message"
-    color: root.app.viewError.length > 0 ? Color.urgent : root.muted
+    color: root.app.viewError.length > 0 ? Commons.Color.urgent : root.muted
     font.family: Style.font.family
     font.pixelSize: Style.font.body
   }
@@ -112,7 +113,7 @@ Item {
       maximumLineCount: 3
       elide: Text.ElideRight
       text: root.preview ? (root.preview.subject || "(no subject)") : ""
-      color: Color.foreground
+      color: Commons.Color.foreground
       font.family: root.readingFamily
       font.pixelSize: root.titleSize
       font.bold: true
@@ -132,7 +133,7 @@ Item {
         elide: Text.ElideRight
         text: root.preview ? (root.preview.fromName || "(no sender)")
           + (root.preview.fromEmail && root.preview.fromEmail !== root.preview.fromName ? " <" + root.preview.fromEmail + ">" : "") : ""
-        color: Color.foreground
+        color: Commons.Color.foreground
         font.family: Style.font.family
         font.pixelSize: Style.font.body
       }
@@ -209,7 +210,7 @@ Item {
       maximumLineCount: 3
       elide: Text.ElideRight
       text: root.mail ? (root.mail.subject || "(no subject)") : ""
-      color: Color.foreground
+      color: Commons.Color.foreground
       font.family: root.readingFamily
       font.pixelSize: root.titleSize
       font.bold: true
@@ -227,7 +228,7 @@ Item {
         anchors.rightMargin: Style.space(10)
         elide: Text.ElideRight
         text: root.mail ? Fmt.fullPeople(root.mail.from) : ""
-        color: Color.foreground
+        color: Commons.Color.foreground
         font.family: Style.font.family
         font.pixelSize: Style.font.body
       }
@@ -287,7 +288,7 @@ Item {
       }
       Button {
         iconText: root.app.currentFlagged ? Fmt.icons.flagged : Fmt.icons.starOff
-        foreground: root.app.currentFlagged ? Color.accent : Color.foreground
+        foreground: root.app.currentFlagged ? Commons.Color.accent : Commons.Color.foreground
         tooltipText: "Star (s)"
         onClicked: root.app.toggleStar()
       }
@@ -297,9 +298,9 @@ Item {
       visible: root.mail !== null && root.mail.remote_images > 0 && !root.mail.images_loaded
       width: parent.width
       implicitHeight: bannerRow.implicitHeight + Style.space(8)
-      color: Util.alpha(Color.foreground, 0.04)
+      color: Util.alpha(Commons.Color.foreground, 0.04)
       radius: Style.cornerRadius
-      borderSpec: Border.flat(Util.alpha(Color.foreground, 0.12), 1)
+      borderSpec: Border.flat(Util.alpha(Commons.Color.foreground, 0.12), 1)
 
       Row {
         id: bannerRow
@@ -319,7 +320,7 @@ Item {
         Button {
           text: "Load images"
           tooltipText: "i"
-          foreground: Color.accent
+          foreground: Commons.Color.accent
           fontSize: Style.font.caption
           onClicked: root.app.loadImages()
         }
@@ -357,9 +358,9 @@ Item {
       selectByMouse: true
       textFormat: TextEdit.RichText
       wrapMode: TextEdit.Wrap
-      color: Color.foreground
+      color: Commons.Color.foreground
       selectionColor: Style.selectionFill
-      selectedTextColor: Color.foreground
+      selectedTextColor: Commons.Color.foreground
       font.family: root.readingFamily
       font.pixelSize: root.readingSize
       text: root.mail ? root.css + root.mail.html : ""
@@ -391,9 +392,9 @@ Item {
         required property var modelData
         implicitWidth: chipRow.implicitWidth + Style.space(12)
         implicitHeight: chipRow.implicitHeight + Style.space(4)
-        color: Util.alpha(Color.foreground, 0.04)
+        color: Util.alpha(Commons.Color.foreground, 0.04)
         radius: Style.cornerRadius
-        borderSpec: Border.flat(Util.alpha(Color.foreground, 0.15), 1)
+        borderSpec: Border.flat(Util.alpha(Commons.Color.foreground, 0.15), 1)
 
         Row {
           id: chipRow
@@ -404,7 +405,7 @@ Item {
             textFormat: Text.PlainText
             anchors.verticalCenter: parent.verticalCenter
             text: Fmt.icons.attachment + " " + chip.modelData.name + "  " + Fmt.size(chip.modelData.size)
-            color: Color.foreground
+            color: Commons.Color.foreground
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
             elide: Text.ElideMiddle

@@ -3,6 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../Format.js" as Fmt
 
@@ -22,7 +23,7 @@ Item {
     Text {
       textFormat: Text.PlainText
       text: "Omamail"
-      color: Color.foreground
+      color: Commons.Color.foreground
       font.family: Style.font.family
       font.pixelSize: Style.font.heading
       font.bold: true
@@ -81,7 +82,7 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         width: Style.space(18)
         text: Fmt.folderIcon(row.modelData.role)
-        color: row.selected ? Color.accent : Qt.darker(Color.foreground, 1.2)
+        color: row.selected ? Commons.Color.accent : Qt.darker(Commons.Color.foreground, 1.2)
         font.family: Style.font.family
         font.pixelSize: Style.font.icon
       }
@@ -95,7 +96,7 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         text: row.modelData.name
         elide: Text.ElideRight
-        color: Color.foreground
+        color: Commons.Color.foreground
         font.family: Style.font.family
         font.pixelSize: Style.font.body
         font.bold: row.selected
@@ -109,7 +110,7 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         visible: row.modelData.unread > 0
         text: row.modelData.unread
-        color: Color.accent
+        color: Commons.Color.accent
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
         font.bold: true

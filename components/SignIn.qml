@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Item {
@@ -30,7 +31,7 @@ Item {
     Text {
       textFormat: Text.PlainText
       text: "Omamail"
-      color: Color.foreground
+      color: Commons.Color.foreground
       font.family: Style.font.family
       font.pixelSize: Style.font.display
       font.bold: true
@@ -40,7 +41,7 @@ Item {
       textFormat: Text.PlainText
       width: parent.width
       wrapMode: Text.WordWrap
-      color: Qt.darker(Color.foreground, 1.4)
+      color: Qt.darker(Commons.Color.foreground, 1.4)
       font.family: Style.font.family
       font.pixelSize: Style.font.bodySmall
       text: "Sign in with your Gmail address and an app password. Google requires 2-Step Verification for app passwords. The password is stored in your system keyring, never in a file."
@@ -67,7 +68,7 @@ Item {
       width: parent.width
       visible: root.app.signInError.length > 0
       wrapMode: Text.WordWrap
-      color: Color.urgent
+      color: Commons.Color.urgent
       font.family: Style.font.family
       font.pixelSize: Style.font.bodySmall
       text: root.app.signInError
@@ -91,7 +92,7 @@ Item {
 
       Button {
         text: "Create an app password " + "\u{f03cc}"
-        foreground: Color.accent
+        foreground: Commons.Color.accent
         tooltipText: "myaccount.google.com/apppasswords"
         onClicked: Qt.openUrlExternally("https://myaccount.google.com/apppasswords")
       }

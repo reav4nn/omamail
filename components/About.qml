@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../Format.js" as Fmt
 
@@ -30,7 +31,7 @@ Item {
 
   Rectangle {
     anchors.fill: parent
-    color: Util.alpha(Color.background, 0.7)
+    color: Util.alpha(Commons.Color.background, 0.7)
 
     MouseArea { anchors.fill: parent; onClicked: root.closed() }
 
@@ -39,8 +40,8 @@ Item {
       width: Math.min(parent.width - Style.space(32), Style.space(440))
       height: card.contentTopInset + card.contentBottomInset + content.implicitHeight
       anchors.centerIn: parent
-      color: Color.background
-      borderSpec: Border.flat(Color.accent, Style.normalBorderWidth)
+      color: Commons.Color.background
+      borderSpec: Border.flat(Commons.Color.accent, Style.normalBorderWidth)
       padding: Style.space(20)
       radius: Style.cornerRadius
 
@@ -78,7 +79,7 @@ Item {
             Text {
               textFormat: Text.PlainText
               text: "Omamail"
-              color: Color.foreground
+              color: Commons.Color.foreground
               font.family: Style.font.family
               font.pixelSize: Style.font.display
               font.bold: true
@@ -89,7 +90,7 @@ Item {
               width: parent.width
               wrapMode: Text.WordWrap
               text: "A light, keyboard-driven Gmail client for the Omarchy shell."
-              color: Qt.darker(Color.foreground, 1.4)
+              color: Qt.darker(Commons.Color.foreground, 1.4)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
             }
@@ -114,7 +115,7 @@ Item {
                 textFormat: Text.PlainText
                 width: Style.space(70)
                 text: row.modelData.label
-                color: Qt.darker(Color.foreground, 1.6)
+                color: Qt.darker(Commons.Color.foreground, 1.6)
                 font.family: Style.font.family
                 font.pixelSize: Style.font.bodySmall
               }
@@ -124,7 +125,7 @@ Item {
                 width: parent.width - Style.space(82)
                 text: row.modelData.value
                 elide: Text.ElideMiddle
-                color: row.modelData.link ? Color.accent : Color.foreground
+                color: row.modelData.link ? Commons.Color.accent : Commons.Color.foreground
                 font.family: Style.font.family
                 font.pixelSize: Style.font.bodySmall
                 font.underline: link.containsMouse
@@ -152,7 +153,7 @@ Item {
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
             text: "Esc to close"
-            color: Qt.darker(Color.foreground, 1.6)
+            color: Qt.darker(Commons.Color.foreground, 1.6)
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
           }

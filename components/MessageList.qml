@@ -3,6 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../Format.js" as Fmt
 
@@ -13,8 +14,8 @@ Item {
   property alias searchField: search
   property alias view: list
 
-  readonly property color muted: Qt.darker(Color.foreground, 1.4)
-  readonly property color skeleton: Util.alpha(Color.foreground, 0.09)
+  readonly property color muted: Qt.darker(Commons.Color.foreground, 1.4)
+  readonly property color skeleton: Util.alpha(Commons.Color.foreground, 0.09)
   readonly property string syncText: app.syncStage === "connecting" ? "Connecting to Gmail…"
     : app.syncStage === "checking" ? "Checking for new mail…"
     : app.syncStage === "searching" ? "Searching…"
@@ -57,7 +58,7 @@ Item {
     text: root.syncText
     opacity: root.syncText.length > 0 ? 1 : 0
     Behavior on opacity { NumberAnimation { duration: 220 } }
-    color: root.app.syncNote.length > 0 && root.app.syncStage === "" && root.app.freshAbove >= 0 ? Color.accent : root.muted
+    color: root.app.syncNote.length > 0 && root.app.syncStage === "" && root.app.freshAbove >= 0 ? Commons.Color.accent : root.muted
     font.family: Style.font.family
     font.pixelSize: Style.font.caption
   }
@@ -101,7 +102,7 @@ Item {
       width: syncBar.width * 0.28
       height: parent.height
       radius: 1
-      color: Color.accent
+      color: Commons.Color.accent
       NumberAnimation on x {
         running: syncBar.opacity > 0
         loops: Animation.Infinite
@@ -158,7 +159,7 @@ Item {
         id: freshTint
         anchors.fill: parent
         radius: parent.radius
-        color: Util.alpha(Color.accent, 0.16)
+        color: Util.alpha(Commons.Color.accent, 0.16)
         opacity: 0
         SequentialAnimation {
           id: freshFade
@@ -177,7 +178,7 @@ Item {
         width: Style.space(6)
         height: width
         radius: width / 2
-        color: Color.accent
+        color: Commons.Color.accent
         visible: !row.seen
       }
 
@@ -189,7 +190,7 @@ Item {
         anchors.top: parent.top
         anchors.topMargin: Style.space(8)
         text: Fmt.shortDate(row.timestamp)
-        color: row.seen ? root.muted : Color.accent
+        color: row.seen ? root.muted : Commons.Color.accent
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
       }
@@ -204,7 +205,7 @@ Item {
         anchors.topMargin: Style.space(7)
         text: row.fromName.length > 0 ? row.fromName : "(no sender)"
         elide: Text.ElideRight
-        color: Color.foreground
+        color: Commons.Color.foreground
         font.family: Style.font.family
         font.pixelSize: Style.font.body
         font.bold: !row.seen
@@ -218,7 +219,7 @@ Item {
         anchors.bottom: parent.bottom
         anchors.bottomMargin: Style.space(8)
         text: (row.attachment ? Fmt.icons.attachment : "") + (row.flagged ? " " + Fmt.icons.flagged : "")
-        color: row.flagged ? Color.accent : root.muted
+        color: row.flagged ? Commons.Color.accent : root.muted
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall
       }
@@ -233,7 +234,7 @@ Item {
         anchors.bottomMargin: Style.space(8)
         text: row.subject.length > 0 ? row.subject : "(no subject)"
         elide: Text.ElideRight
-        color: row.seen ? root.muted : Color.foreground
+        color: row.seen ? root.muted : Commons.Color.foreground
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall
       }
@@ -273,7 +274,7 @@ Item {
     anchors.centerIn: list
     visible: !root.app.loadingList && list.count === 0 && !root.showSkeleton
     text: root.app.listError.length > 0 ? root.app.listError : (root.app.query.length > 0 ? "No matches" : "No messages")
-    color: root.app.listError.length > 0 ? Color.urgent : root.muted
+    color: root.app.listError.length > 0 ? Commons.Color.urgent : root.muted
     width: list.width - Style.space(24)
     horizontalAlignment: Text.AlignHCenter
     wrapMode: Text.WordWrap

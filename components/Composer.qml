@@ -4,6 +4,7 @@ import QtQuick
 import QtQuick.Controls
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../Format.js" as Fmt
 
@@ -17,7 +18,7 @@ Item {
   property var files: []
   property bool includeOriginals: true
   property bool showCopies: root.draft.cc.length > 0
-  readonly property color muted: Qt.darker(Color.foreground, 1.4)
+  readonly property color muted: Qt.darker(Commons.Color.foreground, 1.4)
   readonly property bool dirty: toField.text !== root.draft.to || ccField.text !== root.draft.cc
     || bccField.text.length > 0 || subjectField.text !== root.draft.subject
     || bodyArea.text !== root.draft.body || files.length > 0
@@ -100,7 +101,7 @@ Item {
     Text {
       textFormat: Text.PlainText
       text: root.draft.forward_uid > 0 ? "Forward" : (root.draft.in_reply_to.length > 0 ? "Reply" : "New message")
-      color: Color.foreground
+      color: Commons.Color.foreground
       font.family: Style.font.family
       font.pixelSize: Style.font.heading
       font.bold: true
@@ -111,7 +112,7 @@ Item {
       elide: Text.ElideMiddle
       textFormat: Text.PlainText
       text: "From: " + root.draft.from
-      color: Color.foreground
+      color: Commons.Color.foreground
       font.family: Style.font.family
       font.pixelSize: Style.font.bodySmall
     }
@@ -177,17 +178,17 @@ Item {
       text: root.draft.body
       wrapMode: TextArea.Wrap
       textFormat: TextEdit.PlainText
-      color: Color.foreground
+      color: Commons.Color.foreground
       selectionColor: Style.selectionFill
-      selectedTextColor: Color.foreground
+      selectedTextColor: Commons.Color.foreground
       placeholderText: "Write your message…"
       placeholderTextColor: root.muted
       font.family: Style.font.family
       font.pixelSize: Style.font.body
       padding: Style.space(10)
       background: BorderSurface {
-        color: Style.controlFill(bodyArea.activeFocus, bodyArea.hovered, Color.foreground, Color.accent)
-        borderSpec: Border.controlSpec(bodyArea.activeFocus ? "focus" : (bodyArea.hovered ? "hover-cursor" : "normal"), Color.foreground, Color.accent)
+        color: Style.controlFill(bodyArea.activeFocus, bodyArea.hovered, Commons.Color.foreground, Commons.Color.accent)
+        borderSpec: Border.controlSpec(bodyArea.activeFocus ? "focus" : (bodyArea.hovered ? "hover-cursor" : "normal"), Commons.Color.foreground, Commons.Color.accent)
         radius: Style.cornerRadius
       }
     }
@@ -233,7 +234,7 @@ Item {
       visible: root.app.sendError.length > 0
       wrapMode: Text.WordWrap
       text: root.app.sendError
-      color: Color.urgent
+      color: Commons.Color.urgent
       font.family: Style.font.family
       font.pixelSize: Style.font.bodySmall
     }
@@ -245,7 +246,7 @@ Item {
         bordered: true
         iconText: Fmt.icons.sent
         text: root.app.sending ? "Sending…" : "Send"
-        foreground: Color.accent
+        foreground: Commons.Color.accent
         tooltipText: "Ctrl+Enter"
         onClicked: root.send()
       }
