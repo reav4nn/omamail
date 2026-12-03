@@ -81,6 +81,7 @@ Item {
   property Backend backend: Backend {
     binary: mailApp.backendReady ? mailApp.backendPath : ""
     onChanged: function(folder) { mailApp.onServerChange(folder) }
+    onStage: function(name) { if (mailApp.loadingList || mailApp.loadingView) mailApp.syncStage = name }
     onReady: mailApp.start()
     onFailed: function(message) {
       mailApp.busy = false
@@ -125,6 +126,13 @@ Item {
   // are visible before that, but changing them (star, move) waits until confirmed.
   property bool listLive: false
   property bool refreshPending: false
+  // What the list is waiting on ("connecting", "checking", "searching"),
+  // and what the last check found ("3 new", "Up to date") for a moment.
+  property string syncStage: ""
+  property string syncNote: ""
+  // Rows with a UID above this arrived with the last check and are
+  // highlighted for a moment; -1 when none are.
+  property int freshAbove: -1
 
   property var view: null
   property string viewFolder: ""
@@ -135,6 +143,12 @@ Item {
   property string viewError: ""
   property int viewToken: 0
   property bool currentFlagged: false
+  // The row being opened, so the reader can show its subject and sender
+  // while the body is on its way.
+  property var preview: null
+  // Bodies the backend holds in memory ("folder:uidvalidity:uid"), newest
+  // last: these open without the selection delay.
+  property var warm: []
 
   property var draft: null
   property bool sending: false
@@ -192,6 +206,7 @@ Item {
     ++listToken; dropView(); viewFolder = ""; viewValidity = 0; currentFlagged = false
     messages.clear(); folders = []; folder = "INBOX"; setQuery("")
     loadingList = false; loadingMore = false; listError = ""; listValidity = 0; listLive = false
+    syncStage = ""; syncNote = ""; freshAbove = -1; preview = null; warm = []
     total = 0; selectedUid = -1; cursor = -1; refreshPending = false
     undoId = 0; pendingSelectUid = -1; pendingSelectFolder = ""; pendingSelectValidity = 0
     status = ""; hoveredLink = ""; aboutOpen = false; confirming = false; confirmAction = null
@@ -415,6 +430,7 @@ Item {
     if (!quiet) listError = ""
     loadingList = true
     var searching = query.length > 0
+    if (syncStage !== "connecting") syncStage = searching ? "searching" : "checking"
     if (reset && !searching) {
       backend.request("cached", { folder: folder }, function(ok, data) {
         if (token !== listToken || fromServer) return
@@ -431,6 +447,7 @@ Item {
       if (token !== listToken) return
       fromServer = true
       loadingList = false
+      syncStage = ""
       runPendingRefresh()
       if (!ok) {
         if (quiet) return
@@ -447,6 +464,7 @@ Item {
       var oldest = uidRange(rows).lo
       var overlaps = rows.length > 0 && messages.count > 0 && oldest <= uidRange(loadedRows()).hi
       var sameMailbox = shownValidity !== 0 && data.uidvalidity === shownValidity
+      var shownHi = messages.count > 0 && sameMailbox && !searching ? uidRange(loadedRows()).hi : -1
       if (!searching && !reset && confirmed && overlaps && sameMailbox) {
         for (var j = 0; j < messages.count; j++) {
           if (messages.get(j).uid < oldest) rows.push(rowAt(j))
@@ -457,6 +475,7 @@ Item {
       if (data.uidvalidity) listValidity = data.uidvalidity
       listLive = true
       syncCursor()
+      if (!searching) noteArrivals(rows, shownHi, quiet)
       if (pendingSelectUid >= 0 && !searching) {
         // Only in the mailbox the UID came from: a rebuilt one reuses UIDs.
         var restored = pendingSelectFolder === folder && data.uidvalidity === pendingSelectValidity
@@ -467,10 +486,25 @@ Item {
     })
   }
 
+  // Says what the check found. A background check speaks only when mail
+  // arrived; a check the user waited for always answers.
+  function noteArrivals(rows, shownHi, quiet) {
+    var fresh = 0
+    if (shownHi >= 0) for (var i = 0; i < rows.length; i++) if (rows[i].uid > shownHi) fresh++
+    if (fresh > 0) {
+      syncNote = fresh === 1 ? "1 new" : fresh + " new"
+      freshAbove = shownHi
+    } else if (!quiet) {
+      syncNote = "Up to date"
+    } else return
+    noteTimer.restart()
+  }
+
   function loadMore() {
     if (!listLive || loadingList || query.length > 0 || messages.count === 0 || messages.count >= total) return
     loadingList = true
     loadingMore = true
+    syncStage = ""
     var token = ++listToken
     var before = uidRange(loadedRows()).lo
     backend.request("list", { folder: folder, before_uid: before }, function(ok, data, code) {
@@ -539,7 +573,10 @@ Item {
     if (index < 0 || index >= messages.count) return
     cursor = index
     selectedUid = messages.get(index).uid
-    openTimer.restart()
+    // A body already in memory opens at once; others wait a moment, so
+    // skimming with j/k does not fetch every message passed.
+    if (isWarm(folder, selectedUid, listValidity)) openCurrent(false)
+    else openTimer.restart()
   }
 
   function moveCursor(step) {
@@ -600,29 +637,77 @@ Item {
     loadingView = true
     viewError = ""
     var validity = expected || generationFor(path, uid)
+    var before = rowFor(path, uid)
     if (!images) {
       view = null
       viewValidity = 0
+      preview = before >= 0 ? { subject: messages.get(before).subject, fromName: messages.get(before).fromName,
+        fromEmail: messages.get(before).fromEmail, timestamp: messages.get(before).timestamp } : null
     }
-    var before = rowFor(path, uid)
     // A saved row may say "seen" for mail marked unread since.
     var mark = before < 0 || !listLive || !messages.get(before).seen
     backend.request("open", { folder: path, uid: uid, images: images, mark: mark, uidvalidity: validity }, function(ok, data, code) {
       if (token !== viewToken) return
       loadingView = false
+      syncStage = loadingList ? (syncStage === "connecting" ? "checking" : syncStage) : ""
       if (!ok) {
+        preview = null
         viewError = data
         return handleError(data, code)
       }
       view = data
       viewFolder = path
       viewValidity = data.uidvalidity || validity
+      preview = null
+      if (!images) {
+        markWarm(path, viewValidity, [uid])
+        prefetchAround(path, uid, viewValidity)
+      }
       var index = rowFor(path, uid)
       currentFlagged = index >= 0 ? messages.get(index).flagged : false
       if (!images && index >= 0 && !messages.get(index).seen) {
         messages.setProperty(index, "seen", true)
         adjustUnread(path, -1)
       }
+    })
+  }
+
+  function warmKey(path, validity, uid) {
+    return path + ":" + validity + ":" + uid
+  }
+
+  function isWarm(path, uid, validity) {
+    return validity > 0 && warm.indexOf(warmKey(path, validity, uid)) >= 0
+  }
+
+  // Mirrors the backend's body cache, which keeps the last six.
+  function markWarm(path, validity, uids) {
+    if (!validity) return
+    var next = warm.slice()
+    for (var i = 0; i < uids.length; i++) {
+      var key = warmKey(path, validity, uids[i])
+      var at = next.indexOf(key)
+      if (at >= 0) next.splice(at, 1)
+      next.push(key)
+    }
+    warm = next.slice(Math.max(0, next.length - 6))
+  }
+
+  // Reads the next and the previous message ahead, so j and k show them
+  // at once. Only for a list the server has confirmed.
+  function prefetchAround(path, uid, validity) {
+    var index = rowFor(path, uid)
+    if (index < 0 || !listLive || !validity || validity !== listValidity) return
+    var uids = []
+    var around = [index + 1, index - 1]
+    for (var i = 0; i < around.length; i++) {
+      var n = around[i]
+      if (n >= 0 && n < messages.count && !isWarm(path, messages.get(n).uid, validity)) uids.push(messages.get(n).uid)
+    }
+    if (uids.length === 0) return
+    var session = backend.session
+    backend.request("prefetch", { folder: path, uids: uids, uidvalidity: validity }, function(ok, data) {
+      if (ok && session === backend.session && data && data.length) markWarm(path, validity, data)
     })
   }
 
@@ -907,6 +992,15 @@ Item {
     id: openTimer
     interval: 180
     onTriggered: mailApp.openCurrent(false)
+  }
+
+  Timer {
+    id: noteTimer
+    interval: 3500
+    onTriggered: {
+      mailApp.syncNote = ""
+      mailApp.freshAbove = -1
+    }
   }
 
   Timer {

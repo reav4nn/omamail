@@ -551,6 +551,12 @@ impl Mailbox {
         Ok(session)
     }
 
+    /// Whether a logged-in connection is open. The next command on a closed
+    /// one first pays for TCP, TLS and LOGIN.
+    pub fn is_connected(&self) -> bool {
+        self.session.is_some()
+    }
+
     pub fn close(&mut self) {
         if let Some(mut s) = self.session.take() {
             // A polite LOGOUT, but not a long wait on a dead connection.

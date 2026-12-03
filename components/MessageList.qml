@@ -14,6 +14,21 @@ Item {
   property alias view: list
 
   readonly property color muted: Qt.darker(Color.foreground, 1.4)
+  readonly property color skeleton: Util.alpha(Color.foreground, 0.09)
+  readonly property string syncText: app.syncStage === "connecting" ? "Connecting to Gmail…"
+    : app.syncStage === "checking" ? "Checking for new mail…"
+    : app.syncStage === "searching" ? "Searching…"
+    : app.syncNote
+  // Skeleton rows wait a moment, so a quick reply never flashes them.
+  property bool skeletonDue: false
+  readonly property bool showSkeleton: skeletonDue && app.loadingList && !app.loadingMore && list.count === 0
+
+  Timer {
+    interval: 120
+    running: root.app.loadingList && list.count === 0
+    onRunningChanged: if (!running) root.skeletonDue = false
+    onTriggered: root.skeletonDue = true
+  }
 
   TextField {
     id: search
@@ -35,13 +50,27 @@ Item {
 
   Text {
     textFormat: Text.PlainText
+    id: syncLabel
+    anchors.baseline: heading.baseline
+    anchors.right: parent.right
+    anchors.rightMargin: Style.space(12)
+    text: root.syncText
+    opacity: root.syncText.length > 0 ? 1 : 0
+    Behavior on opacity { NumberAnimation { duration: 220 } }
+    color: root.app.syncNote.length > 0 && root.app.syncStage === "" && root.app.freshAbove >= 0 ? Color.accent : root.muted
+    font.family: Style.font.family
+    font.pixelSize: Style.font.caption
+  }
+
+  Text {
+    textFormat: Text.PlainText
     id: heading
     anchors.top: search.bottom
     anchors.topMargin: Style.space(8)
     anchors.left: parent.left
     anchors.leftMargin: Style.space(12)
-    anchors.right: parent.right
-    anchors.rightMargin: Style.space(12)
+    anchors.right: syncLabel.left
+    anchors.rightMargin: Style.space(8)
     elide: Text.ElideRight
     color: root.muted
     font.family: Style.font.family
@@ -51,10 +80,43 @@ Item {
       : root.app.folderName + " · " + root.app.total
   }
 
+  // A short accent segment that runs along under the heading while the
+  // list is talking to Gmail.
+  Item {
+    id: syncBar
+    anchors.top: heading.bottom
+    anchors.topMargin: Style.space(5)
+    anchors.left: parent.left
+    anchors.right: parent.right
+    anchors.leftMargin: Style.space(12)
+    anchors.rightMargin: Style.space(12)
+    height: 2
+    clip: true
+    readonly property bool active: root.app.loadingList && !root.app.loadingMore
+    opacity: active ? 1 : 0
+    Behavior on opacity { NumberAnimation { duration: 260 } }
+
+    Rectangle {
+      id: runner
+      width: syncBar.width * 0.28
+      height: parent.height
+      radius: 1
+      color: Color.accent
+      NumberAnimation on x {
+        running: syncBar.opacity > 0
+        loops: Animation.Infinite
+        from: -runner.width
+        to: syncBar.width
+        duration: 1100
+        easing.type: Easing.InOutQuad
+      }
+    }
+  }
+
   ListView {
     id: list
-    anchors.top: heading.bottom
-    anchors.topMargin: Style.space(6)
+    anchors.top: syncBar.bottom
+    anchors.topMargin: Style.space(4)
     anchors.left: parent.left
     anchors.right: parent.right
     anchors.bottom: parent.bottom
@@ -86,6 +148,25 @@ Item {
       height: Style.space(52)
       selected: index === root.app.cursor
       onClicked: root.app.select(index)
+
+      // Mail that came in with the last check lights up, then settles.
+      readonly property bool fresh: root.app.freshAbove >= 0 && uid > root.app.freshAbove
+      onFreshChanged: if (fresh) freshFade.restart()
+      Component.onCompleted: if (fresh) freshFade.restart()
+
+      Rectangle {
+        id: freshTint
+        anchors.fill: parent
+        radius: parent.radius
+        color: Util.alpha(Color.accent, 0.16)
+        opacity: 0
+        SequentialAnimation {
+          id: freshFade
+          NumberAnimation { target: freshTint; property: "opacity"; to: 1; duration: 180 }
+          PauseAnimation { duration: 900 }
+          NumberAnimation { target: freshTint; property: "opacity"; to: 0; duration: 1400; easing.type: Easing.OutCubic }
+        }
+      }
 
       Rectangle {
         id: dot
@@ -158,28 +239,39 @@ Item {
       }
     }
 
-    footer: Item {
-      // A list already on screen updates without a "Loading…" row. The
-      // footer stays for the empty list and for an older page.
-      readonly property bool showLoading: (root.app.loadingList && list.count === 0) || root.app.loadingMore
+    // An older page loading: two placeholder rows where it will appear.
+    footer: Column {
       width: ListView.view ? ListView.view.width : 0
-      height: showLoading ? Style.space(36) : 0
-      Text {
-        textFormat: Text.PlainText
-        anchors.centerIn: parent
-        visible: parent.showLoading
-        text: "Loading…"
-        color: root.muted
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
+      height: root.app.loadingMore ? implicitHeight : 0
+      visible: root.app.loadingMore
+      spacing: 1
+      Repeater {
+        model: 2
+        SkeletonRow { required property int index; width: parent.width; order: index; tone: root.skeleton }
       }
+    }
+  }
+
+  // The empty list while the first page loads: rows at the real pitch,
+  // with bars where the sender, date and subject will be.
+  Column {
+    anchors.top: list.top
+    anchors.left: list.left
+    anchors.right: list.right
+    spacing: 1
+    visible: opacity > 0
+    opacity: root.showSkeleton ? 1 : 0
+    Behavior on opacity { NumberAnimation { duration: 180 } }
+    Repeater {
+      model: Math.max(1, Math.ceil(list.height / Style.space(53)))
+      SkeletonRow { required property int index; width: parent.width; order: index; tone: root.skeleton }
     }
   }
 
   Text {
     textFormat: Text.PlainText
     anchors.centerIn: list
-    visible: !root.app.loadingList && list.count === 0
+    visible: !root.app.loadingList && list.count === 0 && !root.showSkeleton
     text: root.app.listError.length > 0 ? root.app.listError : (root.app.query.length > 0 ? "No matches" : "No messages")
     color: root.app.listError.length > 0 ? Color.urgent : root.muted
     width: list.width - Style.space(24)

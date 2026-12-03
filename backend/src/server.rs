@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 const PAGE_SIZE: u32 = crate::listcache::LIMIT as u32;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(9 * 60);
 const RAW_CACHE: usize = 6;
+/// Bodies read ahead per request: the next and the previous message.
+const PREFETCH_MAX: usize = 2;
 /// Shown in the window's About card.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -141,6 +143,9 @@ struct Server {
     /// under. A rebuilt mailbox reuses UIDs, so a hit under another
     /// generation would show the wrong message.
     raw_cache: VecDeque<((String, u32, u32), Vec<u8>)>,
+    /// A body served from `raw_cache` that still has to be marked read. The
+    /// mark goes out after the reply, so a cached open shows at once.
+    deferred_seen: Option<(String, u32, u32)>,
     /// The last move, which `undo` can put back. Only the last one: the
     /// window offers it for a few seconds, like Gmail.
     undo: Option<Undo>,
@@ -182,6 +187,7 @@ impl Server {
             s.mailbox.close();
         }
         self.raw_cache.clear();
+        self.deferred_seen = None;
         self.undo = None;
     }
 
@@ -223,14 +229,9 @@ impl Server {
                     // The UI asks for this when its row is unread or only
                     // saved. The body is in memory, so a failed mark (offline)
                     // must not fail the open; the next list shows the flag.
+                    // It is sent right after the reply (`flush_deferred`).
                     if mark_seen {
-                        let _ = self.session()?.mailbox.set_flag(
-                            folder,
-                            &[uid],
-                            "seen",
-                            true,
-                            expected_validity,
-                        );
+                        self.deferred_seen = Some((folder.to_string(), uid, expected_validity));
                     }
                     return Ok(raw);
                 }
@@ -255,6 +256,58 @@ impl Server {
             self.raw_cache.push_back((key, raw.clone()));
         }
         Ok(raw)
+    }
+
+    fn flush_deferred(&mut self) {
+        let Some((folder, uid, validity)) = self.deferred_seen.take() else {
+            return;
+        };
+        if let Ok(s) = self.session() {
+            let _ = s.mailbox.set_flag(&folder, &[uid], "seen", true, validity);
+        }
+    }
+
+    fn is_cached(&self, folder: &str, uid: u32, validity: u32) -> bool {
+        self.raw_cache
+            .iter()
+            .any(|((f, u, v), _)| f == folder && *u == uid && *v == validity)
+    }
+
+    /// Reads the bodies the reader is likely to open next into `raw_cache`,
+    /// without marking them read. Replies with the UIDs now in memory; a
+    /// failure here is not worth a message, the open will report it.
+    fn prefetch(&mut self, req: &Value) -> Reply {
+        let folder = str_arg(req, "folder")?.to_string();
+        let validity = optional_u32(req, "uidvalidity");
+        // Only a known generation is cached (see `raw`).
+        if validity == 0 {
+            return Ok(json!([]));
+        }
+        let mut warm = Vec::new();
+        for uid in uids_arg(req)?.into_iter().take(PREFETCH_MAX) {
+            if self.is_cached(&folder, uid, validity)
+                || self.raw(&folder, uid, false, validity).is_ok()
+            {
+                warm.push(uid);
+            }
+        }
+        Ok(json!(warm))
+    }
+
+    /// Tells the window the next request has to sign in first, so it can
+    /// say "Connecting" instead of a bare wait.
+    fn announce_connect(&mut self, req: &Value) {
+        let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or_default();
+        if !matches!(cmd, "list" | "search" | "folders" | "open") || cfg!(feature = "demo") {
+            return;
+        }
+        if req["session"].as_str() != Some(&self.token()) {
+            return;
+        }
+        let Some(s) = self.session.as_ref() else { return };
+        if !s.mailbox.is_connected() {
+            self.out.emit(&json!({"event": "stage", "stage": "connecting", "session": self.token()}));
+        }
     }
 
     /// None when the reply is sent later by another thread (see `send`).
@@ -328,6 +381,7 @@ impl Server {
                     observed,
                 ))
             }
+            "prefetch" => self.prefetch(req),
             "flag" => {
                 let folder = str_arg(req, "folder")?.to_string();
                 let flag = str_arg(req, "flag")?.to_string();
@@ -698,6 +752,46 @@ fn spawn_idle(account: Account, password: String, out: Out, stop: Arc<liveness::
     });
 }
 
+fn cmd_of(req: &Value) -> &str {
+    req.get("cmd").and_then(Value::as_str).unwrap_or_default()
+}
+
+/// Requests that only read. A request may run ahead of these, never ahead
+/// of one that changes the mailbox or the account.
+fn reads_only(req: &Value) -> bool {
+    matches!(cmd_of(req), "status" | "cached" | "list" | "search" | "folders" | "unread" | "prefetch")
+}
+
+/// Picks the next request to run. Requests run one at a time on one IMAP
+/// connection, so a message the user clicked would otherwise wait behind
+/// the folder counts and list pages queued when the window opened. An
+/// `open` goes first when only reads are ahead of it, and a read-ahead
+/// (`prefetch`) waits for everything else; a newer one replaces it.
+/// Read-aheads replaced by a newer one are put in `dropped`, to be answered
+/// with nothing warmed.
+fn next_request(queue: &mut VecDeque<Value>, dropped: &mut Vec<Value>) -> Option<Value> {
+    let prefetches: Vec<usize> = (0..queue.len()).filter(|&i| cmd_of(&queue[i]) == "prefetch").collect();
+    if let Some((_, older)) = prefetches.split_last() {
+        for &i in older.iter().rev() {
+            dropped.extend(queue.remove(i));
+        }
+    }
+    let mut pick = None;
+    for (i, req) in queue.iter().enumerate() {
+        if cmd_of(req) == "open" {
+            pick = Some(i);
+            break;
+        }
+        if !reads_only(req) {
+            break;
+        }
+    }
+    let pick = pick
+        .or_else(|| queue.iter().position(|r| cmd_of(r) != "prefetch"))
+        .unwrap_or(0);
+    queue.remove(pick)
+}
+
 pub fn run() {
     if !cfg!(feature="demo") { liveness::start(); }
     let out = Out(Arc::new(Mutex::new(std::io::stdout())));
@@ -715,7 +809,7 @@ pub fn run() {
             };
             Ok((panel, Server { out: worker_out.clone(), session: None, accounts, boot, epoch: 0,
                 credential_error: String::new(), sending: Arc::default(), images: vec![],
-                raw_cache: VecDeque::new(), undo: None, undo_seq: 0 }))
+                raw_cache: VecDeque::new(), deferred_seen: None, undo: None, undo_seq: 0 }))
         });
         let (_panel, mut server) = match init {
             Ok(s) => s,
@@ -724,9 +818,25 @@ pub fn run() {
         if !cfg!(feature="demo") { server.restore(); }
         #[cfg(feature="demo")]
         server.init_demo();
-        for req in rx {
+        let mut queue: VecDeque<Value> = VecDeque::new();
+        loop {
+            if queue.is_empty() {
+                match rx.recv() {
+                    Ok(req) => queue.push_back(req),
+                    Err(_) => break,
+                }
+            }
+            queue.extend(rx.try_iter());
+            let mut dropped = Vec::new();
+            let next = next_request(&mut queue, &mut dropped);
+            for req in dropped {
+                worker_out.emit(&json!({"id": req.get("id").cloned().unwrap_or(Value::Null), "ok": true, "data": []}));
+            }
+            let Some(req) = next else { continue };
             let id = req.get("id").cloned().unwrap_or(Value::Null);
+            server.announce_connect(&req);
             let Some(reply) = server.handle(&req) else {
+                server.flush_deferred();
                 continue;
             };
             let value = match reply {
@@ -734,6 +844,7 @@ pub fn run() {
                 Err(f) => json!({"id": id, "ok": false, "code": f.code, "error": f.message}),
             };
             worker_out.emit(&value);
+            server.flush_deferred();
         }
     });
 
@@ -757,6 +868,43 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cmds(queue: &VecDeque<Value>) -> Vec<String> {
+        queue.iter().map(|r| cmd_of(r).to_string()).collect()
+    }
+
+    fn queue_of(list: &[&str]) -> VecDeque<Value> {
+        list.iter().enumerate().map(|(i, c)| json!({"id": i, "cmd": c})).collect()
+    }
+
+    #[test]
+    fn open_runs_ahead_of_queued_reads() {
+        let mut q = queue_of(&["list", "folders", "open"]);
+        let mut dropped = vec![];
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped).unwrap()), "open");
+        assert_eq!(cmds(&q), ["list", "folders"]);
+    }
+
+    #[test]
+    fn open_never_passes_a_change() {
+        let mut q = queue_of(&["folders", "move", "open"]);
+        let mut dropped = vec![];
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped).unwrap()), "folders");
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped).unwrap()), "move");
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped).unwrap()), "open");
+    }
+
+    #[test]
+    fn read_ahead_waits_and_only_the_newest_is_kept() {
+        let mut q = queue_of(&["prefetch", "unread", "prefetch"]);
+        let mut dropped = vec![];
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped).unwrap()), "unread");
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0]["id"], 0);
+        let last = next_request(&mut q, &mut dropped).unwrap();
+        assert_eq!(last["id"], 2);
+        assert!(q.is_empty());
+    }
 
     #[test]
     fn only_viewable_types_open() {

@@ -303,6 +303,8 @@ pub fn dispatch(req: &Value, email: &str) -> Result<Value, String> {
                 .ok_or_else(|| "No such message".into())
         }
         "flag" | "move" | "undo" => Ok(Value::Null),
+        // Demo bodies are built in memory: nothing to read ahead.
+        "prefetch" => Ok(json!([])),
         "login" | "logout" | "send" | "attachment" => Err("Not available in the demo build".into()),
         _ => Err("Unsupported demo command".into()),
     }

@@ -15,6 +15,8 @@ Item {
   signal ready()
 
   signal changed(string folder)
+  // The next reply waits on a fresh sign-in to Gmail.
+  signal stage(string name)
   signal failed(string message)
 
   function request(cmd, args, callback) {
@@ -43,6 +45,10 @@ Item {
     }
     if (msg.event === "changed") {
       if (root.session && msg.session === root.session) root.changed(msg.folder || "INBOX")
+      return
+    }
+    if (msg.event === "stage") {
+      if (root.session && msg.session === root.session) root.stage(msg.stage || "")
       return
     }
     var cb = callbacks[msg.id]
