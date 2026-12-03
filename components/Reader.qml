@@ -12,6 +12,28 @@ Item {
   required property var app
   readonly property var mail: app.view
   readonly property color muted: Qt.darker(Color.foreground, 1.4)
+  readonly property color skeleton: Util.alpha(Color.foreground, 0.09)
+  readonly property var preview: app.preview
+  // The placeholder waits a moment, so a body already in memory never
+  // flashes it.
+  property bool placeholderDue: false
+  readonly property bool showPlaceholder: placeholderDue && app.loadingView && mail === null
+
+  Timer {
+    interval: 90
+    running: root.app.loadingView && root.mail === null
+    onRunningChanged: if (!running) root.placeholderDue = false
+    onTriggered: root.placeholderDue = true
+  }
+
+  // A message that arrives fades in and rises a few pixels into place.
+  onMailChanged: if (mail !== null) arrive.restart()
+  ParallelAnimation {
+    id: arrive
+    NumberAnimation { target: header; property: "opacity"; from: 0.35; to: 1; duration: 200; easing.type: Easing.OutCubic }
+    NumberAnimation { target: body; property: "opacity"; from: 0; to: 1; duration: 260; easing.type: Easing.OutCubic }
+    NumberAnimation { target: bodyShift; property: "y"; from: Style.space(6); to: 0; duration: 260; easing.type: Easing.OutCubic }
+  }
 
   function scrollBy(dy) {
     body.contentY = Math.max(0, Math.min(body.contentHeight - body.height, body.contentY + dy))
@@ -27,23 +49,129 @@ Item {
   readonly property string css: "<style>"
     + "a { color: " + Fmt.cssColor(linkColor) + "; text-decoration: none; }"
     + " a.u { text-decoration: underline; }"
-    + " p { margin-top: 0px; margin-bottom: 8px; }"
+    + " p { margin-top: 0px; margin-bottom: 8px; line-height: 140%; }"
+    + " div, li { line-height: 140%; }"
+    // The one blank the sanitizer leaves between cards and sections.
+    + " p.gap { margin: 0px; font-size: 6px; line-height: 100%; }"
+    // Short capitalised cells ("APP", "NEW"): labels, not text.
+    + " .label { color: " + Fmt.cssColor(muted) + "; font-size: small; }"
     + " .quote { color: " + Fmt.cssColor(muted) + "; }"
     + " blockquote { color: " + Fmt.cssColor(muted) + "; }</style>"
 
   Text {
     textFormat: Text.PlainText
     anchors.centerIn: parent
-    visible: root.mail === null
+    visible: root.mail === null && !root.app.loadingView
     width: parent.width - Style.space(40)
     horizontalAlignment: Text.AlignHCenter
     wrapMode: Text.WordWrap
-    text: root.app.loadingView ? "Loading…"
-      : root.app.viewError.length > 0 ? root.app.viewError
+    text: root.app.viewError.length > 0 ? root.app.viewError
       : "Select a message"
     color: root.app.viewError.length > 0 ? Color.urgent : root.muted
     font.family: Style.font.family
     font.pixelSize: Style.font.body
+  }
+
+  // While the body loads: the subject and sender from the list row, in
+  // place, and bars where the recipients, actions and text will be.
+  Column {
+    id: placeholder
+    visible: opacity > 0
+    opacity: root.showPlaceholder ? 1 : 0
+    Behavior on opacity { NumberAnimation { duration: 160 } }
+    anchors.top: parent.top
+    anchors.left: parent.left
+    anchors.right: parent.right
+    anchors.margins: Style.space(16)
+    spacing: Style.space(6)
+
+    Text {
+      textFormat: Text.PlainText
+      visible: root.preview !== null
+      width: parent.width
+      wrapMode: Text.WordWrap
+      maximumLineCount: 3
+      elide: Text.ElideRight
+      text: root.preview ? (root.preview.subject || "(no subject)") : ""
+      color: Color.foreground
+      font.family: Style.font.family
+      font.pixelSize: Style.font.heading
+      font.bold: true
+    }
+
+    Item {
+      visible: root.preview !== null
+      width: parent.width
+      height: previewFrom.implicitHeight
+
+      Text {
+        textFormat: Text.PlainText
+        id: previewFrom
+        anchors.left: parent.left
+        anchors.right: previewDate.left
+        anchors.rightMargin: Style.space(10)
+        elide: Text.ElideRight
+        text: root.preview ? (root.preview.fromName || "(no sender)")
+          + (root.preview.fromEmail && root.preview.fromEmail !== root.preview.fromName ? " <" + root.preview.fromEmail + ">" : "") : ""
+        color: Color.foreground
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        id: previewDate
+        anchors.right: parent.right
+        text: root.preview ? Fmt.longDate(root.preview.timestamp) : ""
+        color: root.muted
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+      }
+    }
+
+    Column {
+      width: parent.width
+      spacing: Style.space(12)
+
+      SequentialAnimation on opacity {
+        loops: Animation.Infinite
+        running: placeholder.visible
+        NumberAnimation { from: 1; to: 0.45; duration: 650; easing.type: Easing.InOutSine }
+        NumberAnimation { from: 0.45; to: 1; duration: 650; easing.type: Easing.InOutSine }
+      }
+
+      // Without a row (opened from a notification) the subject and sender
+      // are bars too.
+      Rectangle { visible: root.preview === null; width: parent.width * 0.6; height: Style.space(18); radius: height / 2; color: root.skeleton }
+      Rectangle { visible: root.preview === null; width: parent.width * 0.4; height: Style.space(11); radius: height / 2; color: root.skeleton }
+      Rectangle { width: parent.width * 0.32; height: Style.space(9); radius: height / 2; color: root.skeleton }
+
+      Row {
+        spacing: Style.space(8)
+        Repeater {
+          model: [64, 44, 70]
+          Rectangle { required property int modelData; width: Style.space(modelData); height: Style.space(22); radius: Style.cornerRadius; color: root.skeleton }
+        }
+      }
+
+      Item { width: 1; height: Style.space(6) }
+
+      Repeater {
+        model: [0.96, 0.9, 0.98, 0.58, -1, 0.94, 0.86, 0.92, 0.4]
+        Item {
+          required property real modelData
+          width: placeholder.width
+          height: modelData < 0 ? Style.space(4) : Style.space(10)
+          Rectangle {
+            visible: parent.modelData > 0
+            width: parent.width * parent.modelData
+            height: parent.height
+            radius: height / 2
+            color: root.skeleton
+          }
+        }
+      }
+    }
   }
 
   Column {
@@ -198,9 +326,14 @@ Item {
     boundsBehavior: Flickable.StopAtBounds
     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
+    // Lines stop at a readable length instead of running across a wide
+    // window; the column stays on the left, under the header.
+    FontMetrics { id: bodyMetrics; font: content.font }
+
     TextEdit {
       id: content
-      width: body.width - Style.space(10)
+      transform: Translate { id: bodyShift }
+      width: Math.min(body.width - Style.space(10), bodyMetrics.averageCharacterWidth * 80)
       readOnly: true
       selectByMouse: true
       textFormat: TextEdit.RichText

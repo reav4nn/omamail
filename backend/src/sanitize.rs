@@ -116,11 +116,26 @@ pub fn clean_html(
 /// blocked images and spacer cells are dropped.
 fn tidy(html: &str) -> String {
     let html = html.replace(GAP, "");
-    collapse_spaces(&trim_links(&place_gaps(&flatten(&html))))
+    collapse_spaces(&trim_links(&rhythm(&place_gaps(&flatten(&html)))))
 }
 
-/// Marks the end of a table, i.e. of a visual card in the original layout.
+/// Marks the end of a table that held other tables: a visual card or
+/// section in the original layout, which gets a blank line after it.
 const GAP: char = '\u{1}';
+/// Marks the end of a table with no table inside: one piece of a card
+/// (a name, a headline, a button). It separates, but adds no space.
+const LEAF: char = '\u{2}';
+/// The one blank between blocks; the reader's stylesheet sets its height.
+const GAP_BLOCK: &str = "<p class=\"gap\">&nbsp;</p>";
+/// Text a table needs to count as a card (see `is_card`).
+const CARD_TEXT: usize = 24;
+const SECTION_TEXT: usize = 120;
+/// A table row this long is a section; list items in rows stay below it.
+const ROW_TEXT: usize = 240;
+/// A link or label this short after a card mark joins the card above.
+const SHORT_PIECE: usize = 18;
+/// Short cells whose text is all capitals are labels ("APP", "NEW").
+const LABEL_MAX: usize = 24;
 
 const EMPTYABLE: &[&str] = &[
     "a", "b", "big", "blockquote", "center", "div", "em", "h3", "h4", "i", "li", "ol", "p", "small", "span",
@@ -150,6 +165,8 @@ struct Open {
     start: usize,
     content: bool,
     nbsp: bool,
+    /// A table that holds a table with visible content.
+    inner: bool,
 }
 
 /// One pass with a stack, linear in the input: flattens tables (marking each
@@ -205,7 +222,7 @@ fn flatten(html: &str) -> String {
             if source == "pre" {
                 pre += 1;
             }
-            stack.push(Open { source, name, start, content: false, nbsp: false });
+            stack.push(Open { source, name, start, content: false, nbsp: false, inner: false });
             continue;
         }
         // ammonia's output is balanced; anything unexpected passes through.
@@ -224,12 +241,23 @@ fn flatten(html: &str) -> String {
         let kept = match &open.name {
             None => {
                 if open.content && source == "table" {
-                    out.push(GAP);
+                    out.push(if is_card(&out[open.start..], open.inner) { GAP } else { LEAF });
+                    if let Some(outer) = stack.iter_mut().rev().find(|o| o.source == "table") {
+                        outer.inner = true;
+                    }
                 }
                 open.content
             }
             Some(name) if open.content || !EMPTYABLE.contains(&name.as_str()) => {
+                if cell && open.content {
+                    inline_short_cell(&mut out, open.start);
+                }
                 out.push_str(&format!("</{name}>"));
+                // A row with a paragraph's worth of text is a section of the
+                // layout, spaced like a card.
+                if source == "tr" && open.content && text_len(&out[open.start..]) >= ROW_TEXT {
+                    out.push(GAP);
+                }
                 if cell {
                     out.push(' ');
                 }
@@ -279,13 +307,22 @@ fn in_nbsp(text: &str, i: usize) -> bool {
 fn place_gaps(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut seen_content = false;
+    let mut card = false;
     let mut rest = html;
     while let Some(c) = rest.chars().next() {
         match c {
-            GAP => {
+            GAP | LEAF => {
+                card |= c == GAP;
                 let after = &rest[c.len_utf8()..];
+                // A short piece after the mark (a "View" or "Read more"
+                // link) belongs to the block above: the blank goes after it.
                 if seen_content && has_content_before_next_gap(after) {
-                    out.push_str("<br>");
+                    if starts_section(after) || (card && !short_piece(after)) {
+                        out.push_str("<br>");
+                        card = false;
+                    } else if !short_piece(after) {
+                        card = false;
+                    }
                 }
                 rest = after;
             }
@@ -313,6 +350,82 @@ fn place_gaps(html: &str) -> String {
     out
 }
 
+/// The visible text up to the next gap mark is a button's worth or less,
+/// and a card ends right after it: the last link of that card.
+fn short_piece(rest: &str) -> bool {
+    let Some(end) = rest.find([GAP, LEAF]) else { return false };
+    let piece = &rest[..end];
+    if text_len(piece) > SHORT_PIECE || !all_link(piece) {
+        return false;
+    }
+    // Marks with nothing visible between them end together.
+    let mut tail = &rest[end..];
+    loop {
+        if tail.starts_with(GAP) {
+            return true;
+        }
+        tail = &tail[LEAF.len_utf8()..];
+        match tail.find([GAP, LEAF]) {
+            Some(n) if text_len(&tail[..n]) == 0 => tail = &tail[n..],
+            _ => return false,
+        }
+    }
+}
+
+/// The piece up to the next gap mark opens a section: its first text is
+/// not a link, and it has a title and a line under it in their own
+/// paragraphs ("Job changes" over "6 people changed jobs last week").
+fn starts_section(rest: &str) -> bool {
+    let end = rest.find([GAP, LEAF]).unwrap_or(rest.len());
+    let piece = &rest[..end];
+    let blocks = piece.matches("<p>").count() + piece.matches("<h3>").count() + piece.matches("<h4>").count();
+    if blocks < 2 {
+        return false;
+    }
+    let first_text = piece
+        .split('<')
+        .enumerate()
+        .find(|(i, part)| {
+            let text = if *i == 0 { part } else { part.split_once('>').map_or("", |(_, t)| t) };
+            text_len(text) > 0
+        })
+        .map(|(i, _)| i);
+    let Some(first) = first_text else { return false };
+    let before: String = piece.split('<').take(first + 1).collect::<Vec<_>>().join("<");
+    before.matches("<a ").count() + before.matches("<a>").count() <= before.matches("</a>").count()
+}
+
+/// Every visible character is inside a link: a button, not a heading.
+fn all_link(html: &str) -> bool {
+    let mut depth = 0usize;
+    let mut linked = false;
+    let mut rest = html;
+    while !rest.is_empty() {
+        if rest.starts_with('<') {
+            let end = rest.find('>').map_or(rest.len(), |e| e + 1);
+            let tag = &rest[..end];
+            if tag_name(tag) == "a" {
+                if tag.starts_with("</") {
+                    depth = depth.saturating_sub(1);
+                } else {
+                    depth += 1;
+                }
+            }
+            rest = &rest[end..];
+            continue;
+        }
+        let end = rest.find('<').unwrap_or(rest.len());
+        if text_len(&rest[..end]) > 0 {
+            if depth == 0 {
+                return false;
+            }
+            linked = true;
+        }
+        rest = &rest[end..];
+    }
+    linked
+}
+
 fn has_content_before_next_gap(rest: &str) -> bool {
     let mut in_tag = false;
     let mut tag_start = 0;
@@ -327,7 +440,7 @@ fn has_content_before_next_gap(rest: &str) -> bool {
             continue;
         }
         match c {
-            GAP => return false,
+            GAP | LEAF => return false,
             '<' => {
                 in_tag = true;
                 tag_start = i;
@@ -337,6 +450,172 @@ fn has_content_before_next_gap(rest: &str) -> bool {
         }
     }
     false
+}
+
+/// A table that reads as a card or section of its own: one holding other
+/// tables with some text in them, or a single table with a paragraph's
+/// worth. A name, a headline or a button alone is a piece of a card.
+fn is_card(table: &str, inner: bool) -> bool {
+    let len = text_len(table);
+    (inner && len >= CARD_TEXT) || len >= SECTION_TEXT
+}
+
+/// Visible characters, with each run of whitespace counted once.
+fn text_len(html: &str) -> usize {
+    visible_text(html).split_whitespace().map(|w| w.chars().count() + 1).sum()
+}
+
+/// A cell's content is laid out in a row in the mail, but its divs would
+/// stack it here: "APP" over "CLI" over the feature they label. A short
+/// cell is set inline instead, and one in capitals is marked as a label.
+fn inline_short_cell(out: &mut String, start: usize) {
+    let cell = &out[start..];
+    // A cell holding a table is layout, not a label.
+    if (!cell.contains("<div>") && !cell.contains("<p>")) || cell.contains([GAP, LEAF]) {
+        return;
+    }
+    let text = visible_text(cell);
+    let text = text.trim();
+    if text.chars().count() > LABEL_MAX || cell.contains("<img") {
+        return;
+    }
+    let mut inline = cell
+        .replace("<div>", "<span>")
+        .replace("</div>", "</span> ")
+        .replace("<p>", "<span>")
+        .replace("</p>", "</span> ");
+    let letters: Vec<char> = text.chars().filter(|c| c.is_alphabetic()).collect();
+    if letters.len() >= 2 && letters.iter().all(|c| c.is_uppercase()) {
+        inline = format!("<span class=\"label\">{inline}</span>");
+    }
+    out.truncate(start);
+    out.push_str(&inline);
+}
+
+fn visible_text(html: &str) -> String {
+    let mut text = String::new();
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            c if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    text.replace("&nbsp;", " ").replace("&amp;", "&")
+}
+
+/// Tag name of `<x ...>` or `</x>`.
+fn tag_name(tag: &str) -> &str {
+    let name = tag.trim_start_matches(['<', '/']);
+    let end = name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(name.len());
+    &name[..end]
+}
+
+/// Inline wrappers that show nothing by themselves.
+const INLINE_QUIET: &[&str] = &["span", "b", "i", "u", "em", "strong", "small", "big"];
+const BLOCKS: &[&str] = &["div", "p", "center", "h3", "h4", "ul", "ol", "li", "blockquote", "dl", "dt", "dd"];
+
+/// Vertical rhythm. Mail spaces its blocks with stacks of `<br>`, empty
+/// rows and spacer cells, and once tables are gone those stack up into
+/// screens of nothing. Every run of blank lines that sits between blocks
+/// becomes one blank of a fixed height; at the very start or end of the
+/// mail it goes away. Line breaks inside running text stay, at most two
+/// in a row.
+fn rhythm(html: &str) -> String {
+    #[derive(PartialEq)]
+    enum Kind {
+        Break,
+        Block,
+        Quiet,
+        Content,
+    }
+    let mut tokens: Vec<(&str, Kind)> = Vec::new();
+    let mut pre = 0usize;
+    let mut rest = html;
+    while !rest.is_empty() {
+        let (token, after) = if rest.starts_with('<') {
+            let end = rest.find('>').map_or(rest.len(), |e| e + 1);
+            rest.split_at(end)
+        } else {
+            let end = rest.find('<').unwrap_or(rest.len());
+            rest.split_at(end)
+        };
+        rest = after;
+        let kind = if token.starts_with('<') {
+            let name = tag_name(token);
+            if name == "pre" {
+                if token.starts_with("</") {
+                    pre = pre.saturating_sub(1);
+                } else {
+                    pre += 1;
+                }
+            }
+            if pre > 0 {
+                Kind::Content
+            } else if name == "br" {
+                Kind::Break
+            } else if BLOCKS.contains(&name) && !token.contains(' ') {
+                Kind::Block
+            } else if INLINE_QUIET.contains(&name) && !token.contains(' ') {
+                Kind::Quiet
+            } else {
+                Kind::Content
+            }
+        } else if pre == 0 && token.replace("&nbsp;", "").trim().is_empty() {
+            Kind::Quiet
+        } else {
+            Kind::Content
+        };
+        tokens.push((token, kind));
+    }
+
+    let mut out = String::with_capacity(html.len());
+    let mut seen_content = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].1 == Kind::Content {
+            seen_content = true;
+            out.push_str(tokens[i].0);
+            i += 1;
+            continue;
+        }
+        let end = tokens[i..].iter().position(|t| t.1 == Kind::Content).map_or(tokens.len(), |n| i + n);
+        let run = &tokens[i..end];
+        let between_blocks = run.iter().any(|t| t.1 == Kind::Block);
+        let at_edge = !seen_content || end == tokens.len();
+        let mut gap_placed = false;
+        let mut kept_breaks = 0;
+        for (token, kind) in run {
+            match kind {
+                Kind::Break if between_blocks || at_edge => {
+                    if !gap_placed && !at_edge {
+                        out.push_str(GAP_BLOCK);
+                    }
+                    gap_placed = true;
+                }
+                Kind::Break => {
+                    if kept_breaks < 2 {
+                        out.push_str(token);
+                    }
+                    kept_breaks += 1;
+                }
+                // Whitespace-only text keeps words apart; nbsp-only runs
+                // between blocks were blank lines.
+                Kind::Quiet if !token.starts_with('<') => {
+                    if token.contains("&nbsp;") && between_blocks {
+                        out.push(' ');
+                    } else {
+                        out.push_str(token);
+                    }
+                }
+                _ => out.push_str(token),
+            }
+        }
+        i = end;
+    }
+    out
 }
 
 /// Runs of ASCII whitespace in text collapse to one space; they only made
@@ -831,9 +1110,9 @@ mod tests {
     #[test]
     fn outlook_blank_lines_stay() {
         let out = clean("<p>Hi,</p><p>&nbsp;</p><p>Body</p>").html;
-        assert!(out.contains("<p>Hi,</p><br><p>Body</p>"), "{out}");
+        assert!(out.contains(&format!("<p>Hi,</p>{GAP_BLOCK}<p>Body</p>")), "{out}");
         let wrapped = clean(r#"<p>Hi,</p><p class="MsoNormal"><span style="x"><o:p>&nbsp;</o:p></span></p><p>x</p>"#).html;
-        assert!(wrapped.contains("<p>Hi,</p><br><p>x</p>"), "{wrapped}");
+        assert!(wrapped.contains(&format!("<p>Hi,</p>{GAP_BLOCK}<p>x</p>")), "{wrapped}");
         let in_cell = clean("<table><tr><td><p>A</p><p>&nbsp;</p></td></tr></table>").html;
         assert!(!in_cell.contains("<br>"), "{in_cell}");
     }
@@ -846,13 +1125,15 @@ mod tests {
 
     #[test]
     fn spacer_tables_do_not_add_blank_lines() {
-        let out = clean(
-            "<table><tr><td>A</td></tr></table><table><tr><td>&nbsp;</td></tr></table>\
+        let a = "A paragraph long enough to stand as a section of its own in the mail layout, \
+                 well past one hundred and twenty characters of text.";
+        let out = clean(&format!(
+            "<table><tr><td>{a}</td></tr></table><table><tr><td>&nbsp;</td></tr></table>\
              <table><tr><td>B</td></tr></table><table><tr><td>&nbsp;</td></tr></table>",
-        )
+        ))
         .html;
-        assert_eq!(out.matches("<br>").count(), 1, "{out}");
-        assert!(!out.trim_end().ends_with("<br>"), "{out}");
+        assert_eq!(out.matches(GAP_BLOCK).count(), 1, "{out}");
+        assert!(!out.trim_end().ends_with(GAP_BLOCK), "{out}");
     }
 
     #[test]
@@ -868,20 +1149,79 @@ mod tests {
     #[test]
     fn cards_are_separated_once() {
         let out = clean(
-            "<table><tr><td><table><tr><td>A</td></tr></table></td></tr></table>\
-             <table><tr><td><table><tr><td>B</td></tr></table></td></tr></table><h1>T</h1>",
+            "<table><tr><td><table><tr><td>Ada Lovelace wrote the first program</td></tr></table></td></tr></table>\
+             <table><tr><td><table><tr><td>Babbage built the engine it ran on</td></tr></table></td></tr></table>\
+             <h1>T</h1>",
         )
         .html;
         // A|B and B|T are card boundaries; the nested closes add nothing.
-        assert_eq!(out.matches("<br>").count(), 2, "{out}");
-        assert!(out.contains("<h3>T</h3>") && !out.contains("\u{1}"), "{out}");
-        assert!(out.find('A') < out.find("<br>") && out.find("<br>") < out.find('B'), "{out}");
+        assert_eq!(out.matches(GAP_BLOCK).count(), 2, "{out}");
+        assert!(out.contains("<h3>T</h3>") && !out.contains(['\u{1}', '\u{2}']), "{out}");
+        let gap = out.find(GAP_BLOCK);
+        assert!(out.find("Ada") < gap && gap < out.find("Babbage"), "{out}");
     }
 
     #[test]
     fn empty_wrappers_are_dropped_but_content_kept() {
         let out = clean("<div><p> </p><span>&nbsp;</span><b>x</b><br></div><p><i> </i></p><b><br></b>").html;
-        assert_eq!(out.trim(), "<div> <b>x</b><br></div> <b><br></b>", "{out}");
+        // The trailing blank lines at the very end go too.
+        assert_eq!(out.trim(), "<div> <b>x</b></div> <b></b>", "{out}");
+    }
+
+    /// A person card in a digest: name and headline in one table, the
+    /// button in another, all inside the card's table.
+    fn person(name: &str) -> String {
+        format!(
+            "<table><tr><td><table><tr><td><table><tr><td><a href=\"https://a.az/p\">{name}</a></td></tr></table>\
+             <div>Systems developer working on distributed storage and networking</div></td></tr></table>\
+             <table><tr><td><a href=\"https://a.az/m\">Message</a></td></tr></table></td></tr></table>"
+        )
+    }
+
+    #[test]
+    fn a_card_keeps_its_button_and_cards_are_spaced() {
+        let out = clean(&(person("Ada") + &person("Grace"))).html;
+        assert_eq!(out.matches(GAP_BLOCK).count(), 1, "{out}");
+        let (gap, message, grace) = (out.find(GAP_BLOCK), out.find("Message"), out.find("Grace"));
+        // Name, headline and button together; the one blank is after the button.
+        assert!(message < gap && gap < grace, "{out}");
+    }
+
+    #[test]
+    fn a_section_title_gets_space_above_it() {
+        let html = person("Ada")
+            + "<table><tr><td><a href=\"https://a.az/all\">See more</a></td></tr></table>\
+               <table><tr><td><p>Job changes</p><p>6 people changed jobs last week</p></td></tr></table>"
+            + &person("Grace");
+        let out = clean(&html).html;
+        let see_more = out.find("See more").unwrap();
+        let title = out.find("Job changes").unwrap();
+        // "See more" closes the section above; the blank is before the title.
+        assert!(!out[..see_more].ends_with(GAP_BLOCK), "{out}");
+        assert!(out[see_more..title].contains(GAP_BLOCK), "{out}");
+    }
+
+    #[test]
+    fn stacked_blank_lines_become_one() {
+        let rows = "<div><br></div>".repeat(12);
+        let out = clean(&format!("<div><a href=\"https://a.az\">Pin</a><br><br></div>{rows}<div>See more</div>")).html;
+        assert_eq!(out.matches(GAP_BLOCK).count(), 1, "{out}");
+        assert!(!out.contains("<br>"), "{out}");
+        let text = clean("<p>one<br>two<br><br><br><br>three</p>").html;
+        assert!(text.contains("one<br>two<br><br>three"), "{text}");
+    }
+
+    #[test]
+    fn short_capital_cells_sit_inline_as_labels() {
+        let out = clean(
+            "<table><tr><td><div>APP</div><div>CLI</div></td>\
+             <td><a href=\"https://a.az\">Voice mode</a>: talk to your agent</td></tr></table>",
+        )
+        .html;
+        assert!(out.contains(r#"<span class="label">"#), "{out}");
+        assert!(!out.contains("<div>APP"), "{out}");
+        let mixed = clean("<table><tr><td><div>Hello</div><div>there</div></td></tr></table>").html;
+        assert!(!mixed.contains("label") && mixed.contains("Hello</span> <span>there"), "{mixed}");
     }
 
     #[test]
