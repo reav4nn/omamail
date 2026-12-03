@@ -795,6 +795,52 @@ impl Mailbox {
         })
     }
 
+    /// The newest page, built on `saved` (the headers kept on disk) instead
+    /// of fetched whole: one flags fetch says which saved rows are still here
+    /// and how they are marked, and only mail newer than the saved rows is
+    /// fetched in full. None when the saved rows cannot give the same page
+    /// (another mailbox generation, or rows gone that older mail must fill).
+    pub fn page_since(&mut self, path: &str, saved: &Page, limit: u32) -> MailResult<Option<Page>> {
+        self.run(|mb| {
+            mb.select(path, true)?;
+            if saved.messages.is_empty() || saved.uidvalidity == 0 || saved.uidvalidity != mb.uidvalidity {
+                return Ok(None);
+            }
+            let lo = saved.messages.iter().map(|m| m.uid).min().unwrap_or(0);
+            let hi = saved.messages.iter().map(|m| m.uid).max().unwrap_or(0);
+            let mut marks: HashMap<u32, (bool, bool)> = HashMap::new();
+            for f in mb.session()?.uid_fetch(format!("{lo}:{hi}"), "(UID FLAGS)")?.iter() {
+                if let Some(uid) = f.uid.filter(|u| (lo..=hi).contains(u)) {
+                    let flags = f.flags();
+                    marks.insert(uid, (flags.contains(&Flag::Seen), flags.contains(&Flag::Flagged)));
+                }
+            }
+            let mut messages = Vec::with_capacity(saved.messages.len() + 8);
+            for m in &saved.messages {
+                if let Some(&(seen, flagged)) = marks.get(&m.uid) {
+                    messages.push(Summary { seen, flagged, ..m.clone() });
+                }
+            }
+            // Mail in the saved range that the saved rows do not have: the
+            // rows are not the whole range, so the page is fetched afresh.
+            if marks.len() != messages.len() {
+                return Ok(None);
+            }
+            if mb.uidnext == 0 || mb.uidnext > hi + 1 {
+                // `N:*` also answers with the highest UID when it is below N.
+                let fetches = mb.session()?.uid_fetch(format!("{}:*", hi + 1), HEADER_FETCH)?;
+                messages.extend(fetches.iter().filter_map(summary).filter(|m| m.uid > hi));
+            }
+            messages.sort_by_key(|m| std::cmp::Reverse(m.uid));
+            let wanted = (limit as usize).min(mb.exists as usize);
+            if messages.len() < wanted {
+                return Ok(None);
+            }
+            messages.truncate(limit as usize);
+            Ok(Some(Page { messages, total: mb.exists, uidvalidity: mb.uidvalidity }))
+        })
+    }
+
     /// Gmail's search (web syntax, bodies included) plus a local substring
     /// match on sender and subject. Gmail's IMAP search only matches whole
     /// words, so "neuro" alone would never find "NeuroBridge" there; the web

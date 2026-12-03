@@ -347,9 +347,22 @@ impl Server {
             "list" => {
                 let folder = str_arg(req, "folder")?.to_string();
                 let before = u32_arg(req, "before_uid").unwrap_or(0);
-                let page = self
-                    .session()
-                    .and_then(|s| Ok(s.mailbox.page(&folder, before, PAGE_SIZE)?))?;
+                // The newest page grows from the saved headers: only new mail
+                // is fetched whole, the rest is one flags fetch.
+                let saved = if before == 0 {
+                    let email = self.session()?.account.email.clone();
+                    Some(crate::listcache::load(self.active_id(), &email, &folder))
+                } else {
+                    None
+                };
+                let page = self.session().and_then(|s| {
+                    if let Some(saved) = &saved
+                        && let Some(page) = s.mailbox.page_since(&folder, saved, PAGE_SIZE)?
+                    {
+                        return Ok(page);
+                    }
+                    Ok(s.mailbox.page(&folder, before, PAGE_SIZE)?)
+                })?;
                 // Older pages ("load more") stay out of the cache: storing
                 // them would replace the newest headers the window opens on.
                 if before == 0 {
