@@ -24,7 +24,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -33,8 +33,14 @@ use std::time::{Duration, Instant};
 const PAGE_SIZE: u32 = crate::listcache::LIMIT as u32;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(9 * 60);
 const RAW_CACHE: usize = 6;
+/// Bytes all cached bodies may take together. A body larger than half of
+/// this is shown but not kept.
+const RAW_CACHE_BYTES: usize = 24 * 1024 * 1024;
 /// Bodies read ahead per request: the next and the previous message.
 const PREFETCH_MAX: usize = 2;
+/// Mail larger than this (big attachments) is not read ahead: it would
+/// hold the one connection while the user waits for something else.
+const PREFETCH_BYTES: u32 = 1024 * 1024;
 /// Shown in the window's About card.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -196,7 +202,9 @@ struct Server {
     /// Body cache keyed by folder, UID, and the UIDVALIDITY it was fetched
     /// under. A rebuilt mailbox reuses UIDs, so a hit under another
     /// generation would show the wrong message.
-    raw_cache: VecDeque<((String, u32, u32), Vec<u8>)>,
+    raw_cache: RawCache,
+    /// Requests sent to the worker and not yet taken off the channel.
+    pending: Arc<AtomicUsize>,
     /// A body served from `raw_cache` that still has to be marked read. The
     /// mark goes out after the reply, so a cached open shows at once.
     deferred_seen: Option<(String, u32, u32)>,
@@ -304,10 +312,7 @@ impl Server {
             if let Some(index) = self.raw_cache.iter().position(|(k, _)| *k == key) {
                 self.raw_cache.remove(index);
             }
-            if self.raw_cache.len() >= RAW_CACHE {
-                self.raw_cache.pop_front();
-            }
-            self.raw_cache.push_back((key, raw.clone()));
+            remember(&mut self.raw_cache, key, &raw);
         }
         Ok(raw)
     }
@@ -319,6 +324,11 @@ impl Server {
         if let Ok(s) = self.session() {
             let _ = s.mailbox.set_flag(&folder, &[uid], "seen", true, validity);
         }
+    }
+
+    /// A request has arrived that the worker has not picked up yet.
+    fn waiting(&self) -> bool {
+        self.pending.load(Ordering::Acquire) > 0
     }
 
     fn is_cached(&self, folder: &str, uid: u32, validity: u32) -> bool {
@@ -338,9 +348,29 @@ impl Server {
             return Ok(json!([]));
         }
         let mut warm = Vec::new();
+        let mut cold = Vec::new();
         for uid in uids_arg(req)?.into_iter().take(PREFETCH_MAX) {
-            if self.is_cached(&folder, uid, validity)
-                || self.raw(&folder, uid, false, validity).is_ok()
+            if self.is_cached(&folder, uid, validity) {
+                warm.push(uid);
+            } else {
+                cold.push(uid);
+            }
+        }
+        if cold.is_empty() || self.waiting() {
+            return Ok(json!(warm));
+        }
+        // One small round trip first, so large mail is never read ahead.
+        let sizes = match self.session()?.mailbox.sizes(&folder, &cold, validity) {
+            Ok(sizes) => sizes,
+            Err(_) => return Ok(json!(warm)),
+        };
+        for uid in cold {
+            // Whatever the window asks next goes first.
+            if self.waiting() {
+                break;
+            }
+            if sizes.get(&uid).is_some_and(|&size| size <= PREFETCH_BYTES)
+                && self.raw(&folder, uid, false, validity).is_ok()
             {
                 warm.push(uid);
             }
@@ -656,6 +686,22 @@ impl Server {
     }
 }
 
+type RawCache = VecDeque<((String, u32, u32), Vec<u8>)>;
+
+/// Keeps a body, dropping the oldest ones past RAW_CACHE bodies or
+/// RAW_CACHE_BYTES in all. A body larger than half the budget is not kept.
+fn remember(cache: &mut RawCache, key: (String, u32, u32), raw: &[u8]) {
+    if raw.len() > RAW_CACHE_BYTES / 2 {
+        return;
+    }
+    let mut held: usize = cache.iter().map(|(_, r)| r.len()).sum();
+    while cache.len() >= RAW_CACHE || held + raw.len() > RAW_CACHE_BYTES {
+        let Some((_, old)) = cache.pop_front() else { break };
+        held -= old.len();
+    }
+    cache.push_back((key, raw.to_vec()));
+}
+
 /// Types handed to xdg-open straight from a mail. Anything that a handler
 /// may execute or render with local file access (.desktop, scripts, .jar,
 /// .html, .svg) is only saved, never opened.
@@ -859,13 +905,31 @@ fn next_request(queue: &mut VecDeque<Value>, dropped: &mut Vec<Value>) -> Option
     queue.remove(pick)
 }
 
+/// The worker's side of the channel, counting what it has not taken yet.
+#[derive(Clone)]
+struct Inbox {
+    tx: mpsc::Sender<Value>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Inbox {
+    fn send(&self, req: Value) -> Result<(), mpsc::SendError<Value>> {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        self.tx.send(req).inspect_err(|_| {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+        })
+    }
+}
+
 /// The worker that owns the accounts and the IMAP connection, fed by the
 /// returned sender. It holds the panel lock for as long as it lives.
 /// `sending` is set while a message is on its way out. With `exit_on_fail`
 /// a worker that cannot open the accounts answers the first request and
 /// ends the process, so the next window starts a fresh one.
-fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> mpsc::Sender<Value> {
+fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox {
     let (tx, rx) = mpsc::channel::<Value>();
+    let pending = Arc::new(AtomicUsize::new(0));
+    let inbox = Inbox { tx, pending: Arc::clone(&pending) };
     let worker_out = out;
     std::thread::spawn(move || {
         let boot = accounts::nonce();
@@ -879,7 +943,7 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> mpsc:
             };
             Ok((panel, Server { out: worker_out.clone(), session: None, accounts, boot, epoch: 0,
                 credential_error: String::new(), sending, images: vec![],
-                raw_cache: VecDeque::new(), deferred_seen: None, undo: None, undo_seq: 0 }))
+                raw_cache: VecDeque::new(), pending: Arc::clone(&pending), deferred_seen: None, undo: None, undo_seq: 0 }))
         });
         let (_panel, mut server) = match init {
             Ok(s) => s,
@@ -900,11 +964,17 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> mpsc:
         loop {
             if queue.is_empty() {
                 match rx.recv() {
-                    Ok(req) => queue.push_back(req),
+                    Ok(req) => {
+                        server.pending.fetch_sub(1, Ordering::AcqRel);
+                        queue.push_back(req);
+                    }
                     Err(_) => break,
                 }
             }
-            queue.extend(rx.try_iter());
+            for req in rx.try_iter() {
+                server.pending.fetch_sub(1, Ordering::AcqRel);
+                queue.push_back(req);
+            }
             let mut dropped = Vec::new();
             let next = next_request(&mut queue, &mut dropped);
             for req in dropped {
@@ -928,7 +998,7 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> mpsc:
             server.flush_deferred();
         }
     });
-    tx
+    inbox
 }
 
 pub use linger::{attach, linger};
@@ -980,6 +1050,25 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn cached_bodies_stay_within_their_byte_budget() {
+        let mut cache = RawCache::new();
+        let key = |uid| ("INBOX".to_string(), uid, 7);
+        let mb = 1024 * 1024;
+        for uid in 1..=3 {
+            remember(&mut cache, key(uid), &vec![0; 10 * mb]);
+        }
+        // 30 MB asked, 24 MB allowed: the oldest went.
+        assert_eq!(cache.iter().map(|(k, _)| k.1).collect::<Vec<_>>(), vec![2, 3]);
+        remember(&mut cache, key(4), &vec![0; 13 * mb]);
+        assert_eq!(cache.iter().map(|(k, _)| k.1).collect::<Vec<_>>(), vec![2, 3], "too large to keep");
+        for uid in 10..20 {
+            remember(&mut cache, key(uid), b"small");
+        }
+        assert_eq!(cache.len(), RAW_CACHE);
+        assert!(cache.iter().map(|(_, r)| r.len()).sum::<usize>() <= RAW_CACHE_BYTES);
     }
 
     #[test]

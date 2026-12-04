@@ -1052,6 +1052,17 @@ impl Mailbox {
         }
     }
 
+    /// The sizes of `uids` in bytes, as the server counts them.
+    pub fn sizes(&mut self, path: &str, uids: &[u32], expected_validity: u32) -> MailResult<HashMap<u32, u32>> {
+        let set = uid_set(uids)?;
+        self.run(|mb| {
+            mb.select(path, false)?;
+            mb.reject_reused_uids(expected_validity)?;
+            let fetches = mb.session()?.uid_fetch(&set, "(UID RFC822.SIZE)")?;
+            Ok(fetches.iter().filter_map(|f| Some((f.uid?, f.size?))).collect())
+        })
+    }
+
     pub fn fetch_raw(
         &mut self,
         path: &str,

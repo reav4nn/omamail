@@ -12,7 +12,7 @@
 //! is checked to be the same user (SO_PEERCRED), so mail never crosses to
 //! another account on the machine.
 
-use super::{CLIENT, Out, VERSION, start_worker};
+use super::{CLIENT, Inbox, Out, VERSION, start_worker};
 use crate::liveness;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -293,7 +293,7 @@ fn bind(path: &Path) -> Option<UnixListener> {
 fn serve_window(
     stream: UnixStream,
     client: u64,
-    tx: std::sync::mpsc::Sender<Value>,
+    tx: Inbox,
     out: Out,
     alone: Arc<Mutex<Option<Instant>>>,
 ) {
