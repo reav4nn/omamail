@@ -9,7 +9,7 @@
 
 **A light, keyboard-driven Gmail client for the Omarchy shell.**
 
-[![Version](https://img.shields.io/badge/version-1.3.3-blue)](manifest.json)
+[![Version](https://img.shields.io/github/manifest-json/v/reav4nn/omamail?label=version&color=blue)](manifest.json)
 [![Platform](https://img.shields.io/badge/platform-Omarchy-1793d1)](https://omarchy.org)
 [![Backend](https://img.shields.io/badge/backend-Rust-b7410e)](backend)
 [![License](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
@@ -255,7 +255,10 @@ The QML controller tests do not render the desktop. On Omarchy, the `demo`
 build starts with two synthetic accounts; use `demo` as the app password to
 exercise adding another. It never signs in to Gmail or uses your keyring.
 
-The backend speaks one JSON object per line on stdio. Start with
+The backend speaks one JSON object per line on stdio (`omamail serve`). The
+window runs `omamail attach`, which passes the same lines to a backend that
+stays signed in between windows (`serve --linger`, see
+`backend/src/server/linger.rs`). Start with
 `{"id":1,"cmd":"status"}`, then include the returned `session` value on every
 account or mailbox command. Obtain the new token after a successful change;
 commands from an earlier session or backend process are rejected. See
