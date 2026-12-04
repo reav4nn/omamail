@@ -553,6 +553,22 @@ Subject: =?UTF-8?B?SW52b2ljZQ0KRnJvbTogQ0VPIDxjZW9AYmFuay5hej7igK4=?=\r\n\r\nbod
     }
 
     #[test]
+    fn encoded_line_separators_stay_out_of_headers_and_drafts() {
+        // U+2028 and U+2029 are not control characters, but Qt lays them out
+        // as line breaks even in plain text: "Invoice", then a forged
+        // "From: CEO <ceo@bank.az>" line under the subject.
+        let mail = b"From: =?UTF-8?B?QWxp4oCpQmFuayBTdXBwb3J0?= <ali@x.az>\r\nTo: me@gmail.com\r\n\
+Subject: =?UTF-8?B?SW52b2ljZeKAqEZyb206IENFTyA8Y2VvQGJhbmsuYXo+?=\r\n\r\nbody\r\n";
+        let view = render(mail, 1, false);
+        assert_eq!(view.subject, "InvoiceFrom: CEO <ceo@bank.az>");
+        assert_eq!(view.from[0].name, "AliBank Support");
+        let reply = draft(mail, "reply", "me@gmail.com").unwrap();
+        assert_eq!(reply.subject, "Re: InvoiceFrom: CEO <ceo@bank.az>");
+        let fwd = draft(mail, "forward", "me@gmail.com").unwrap();
+        assert!(!fwd.body.contains(['\u{2028}', '\u{2029}']), "{:?}", fwd.body);
+    }
+
+    #[test]
     fn oversized_html_is_shown_as_text_quickly() {
         let depth = 60_000;
         let body = "<div>x".repeat(depth) + &"</div>".repeat(depth);
