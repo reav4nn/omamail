@@ -165,14 +165,13 @@ fn candidates(chars: &[char]) -> Vec<(usize, usize, String)> {
             break;
         }
         i = j.max(start + 1);
-        let grouped_ok = groups.len() == 1 || groups.iter().all(|g| (3..=4).contains(&g.len()));
-        // "551902 15 min": the run did not form a grouped code, but its first
-        // group may still be one on its own.
-        let (end, digits) = if grouped_ok {
-            (j, groups.concat())
-        } else {
-            (start + groups[0].len(), groups[0].clone())
-        };
+        // "551902 15 min", "551 902 15 min": the run did not form a grouped
+        // code as a whole, but its leading groups may still be one.
+        let grouped = |k: usize| k == 1 || groups[..k].iter().all(|g| (3..=4).contains(&g.len()));
+        let take = (1..=groups.len()).rev().find(|&k| grouped(k)).unwrap_or(1);
+        let used = &groups[..take];
+        let end = start + used.iter().map(String::len).sum::<usize>() + take - 1;
+        let digits = used.concat();
         if glued_after(chars, end) || !(4..=8).contains(&digits.len()) {
             continue;
         }
@@ -228,6 +227,13 @@ mod tests {
         assert_eq!(find_code("Your code 1234\u{a0}5678", ""), Some("12345678".into()));
         assert_eq!(find_code("Your code 12\u{200b}3456", ""), Some("123456".into()));
         assert_eq!(find_code("Ваш код 4821-9934", ""), Some("48219934".into()));
+    }
+
+    #[test]
+    fn keeps_grouped_codes_before_another_number() {
+        assert_eq!(find_code("Your code 551 902 15 min", ""), Some("551902".into()));
+        assert_eq!(find_code("Kodunuz 123-456 5 dəqiqə", ""), Some("123456".into()));
+        assert_eq!(find_code("Your code 1234 5678 9", ""), Some("12345678".into()));
     }
 
     #[test]
