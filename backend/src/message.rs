@@ -1,11 +1,11 @@
 use crate::images;
 use crate::mailbox::{Person, display_text, is_format_char, people};
-use crate::sanitize::{clean_html_with, text_to_html};
+use crate::sanitize::{clean_html_resolved, clean_html_with, text_to_html};
 use mail_parser::{Encoding, Message, MessageParser, MessagePart, MimeHeaders, PartType};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize)]
 pub struct Attachment {
@@ -41,6 +41,9 @@ pub struct Draft {
 }
 
 const MAX_HTML_BYTES: usize = 256 * 1024;
+const MAX_INLINE_IMAGES: usize = 40;
+const MAX_INLINE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_INLINE_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn parse(raw: &[u8]) -> Option<Message<'_>> {
     MessageParser::default().parse(raw)
@@ -151,6 +154,16 @@ pub fn render(raw: &[u8], uid: u32, load_images: bool) -> View {
 }
 
 pub fn render_for(raw: &[u8], uid: u32, load_images: bool, account: Option<&str>) -> View {
+    render_with_cache(raw, uid, load_images, account, None)
+}
+
+fn render_with_cache(
+    raw: &[u8],
+    uid: u32,
+    load_images: bool,
+    account: Option<&str>,
+    cache_root: Option<&Path>,
+) -> View {
     let Some(msg) = parse(raw) else {
         return View {
             uid,
@@ -173,15 +186,85 @@ pub fn render_for(raw: &[u8], uid: u32, load_images: bool, account: Option<&str>
     // Inline parts the reader shows are left out of the attachment list.
     let (html, remote_images, images_loaded, shown) = match html_part.and_then(|p| p.text_contents()) {
         Some(source) => {
-            let inline = account.map(|id| extract_inline_images(&msg, source, id)).unwrap_or_default();
             let unsubscribe = list_unsubscribe(&msg);
-            let first = clean_html_with(source, &inline, None, &unsubscribe);
-            if let Some(id) = account && load_images && !first.remote_images.is_empty() {
-                let fetched = images::fetch_all(id, &first.remote_images);
-                let second = clean_html_with(source, &inline, Some(&fetched), &unsubscribe);
-                (second.html, first.remote_images.len(), true, second.inline_shown)
-            } else {
-                (first.html, first.remote_images.len(), false, first.inline_shown)
+            match account {
+                Some(id) => {
+                    let cache_base = cache_root
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(crate::config::cache_dir);
+                    let parts = if source.to_ascii_lowercase().contains("cid:") {
+                        collect_inline_parts(&msg)
+                    } else {
+                        HashMap::new()
+                    };
+                    let mut inline_dir: Option<PathBuf> = None;
+                    let mut written: HashMap<String, PathBuf> = HashMap::new();
+                    let mut count = 0usize;
+                    let mut batch_bytes = 0usize;
+                    let first = clean_html_resolved(
+                        source,
+                        |cid| {
+                            if let Some(existing) = written.get(cid) {
+                                return Some(existing.clone());
+                            }
+                            let part = parts.get(cid)?;
+                            if count >= MAX_INLINE_IMAGES
+                                || batch_bytes.saturating_add(part.bytes.len()) > MAX_INLINE_BATCH_BYTES
+                            {
+                                return None;
+                            }
+                            if inline_dir.is_none() {
+                                inline_dir = crate::config::ensure_private_dir(
+                                    &cache_base,
+                                    &format!("accounts/{id}/inline"),
+                                )
+                                .ok();
+                            }
+                            let dir = inline_dir.as_ref()?;
+                            let digest: String = Sha256::digest(part.bytes)
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect();
+                            let path = dir.join(format!("{digest}.{}", part.ext));
+                            if let Ok(meta) = std::fs::symlink_metadata(&path) && meta.is_file() {
+                                crate::config::touch(&path);
+                            } else if crate::config::write_private(&path, part.bytes).is_err() {
+                                return None;
+                            }
+                            count += 1;
+                            batch_bytes += part.bytes.len();
+                            written.insert(cid.to_string(), path.clone());
+                            Some(path)
+                        },
+                        None,
+                        &unsubscribe,
+                    );
+                    let inline_keep: HashSet<PathBuf> = first
+                        .inline_shown
+                        .iter()
+                        .filter_map(|cid| written.get(cid).cloned())
+                        .collect();
+                    if load_images && !first.remote_images.is_empty() && cache_root.is_none() {
+                        let fetched = images::fetch_all(id, &first.remote_images, &inline_keep);
+                        let second = clean_html_with(source, &written, Some(&fetched), &unsubscribe);
+                        (second.html, first.remote_images.len(), true, second.inline_shown)
+                    } else {
+                        if !inline_keep.is_empty() {
+                            let base = cache_base.join("accounts").join(id);
+                            crate::config::prune_cache(
+                                &[&base.join("inline"), &base.join("images")],
+                                &inline_keep,
+                                crate::config::IMAGE_CACHE_BYTES,
+                                crate::config::IMAGE_CACHE_FILES,
+                            );
+                        }
+                        (first.html, first.remote_images.len(), false, first.inline_shown)
+                    }
+                }
+                None => {
+                    let first = clean_html_with(source, &HashMap::new(), None, &unsubscribe);
+                    (first.html, first.remote_images.len(), false, first.inline_shown)
+                }
             }
         }
         None => {
@@ -220,32 +303,42 @@ pub fn render_for(raw: &[u8], uid: u32, load_images: bool, account: Option<&str>
     }
 }
 
-/// Writes `cid:`-referenced images to the cache so the reader can show them.
-fn extract_inline_images(msg: &Message, html: &str, account: &str) -> HashMap<String, PathBuf> {
-    let mut map = HashMap::new();
-    if !html.to_ascii_lowercase().contains("cid:") {
-        return map;
-    }
-    let Ok(dir) = crate::config::private_cache(&format!("accounts/{account}/inline")) else { return map };
+struct InlinePart<'a> {
+    bytes: &'a [u8],
+    ext: &'static str,
+}
+
+fn collect_inline_parts<'a>(msg: &'a Message<'a>) -> HashMap<String, InlinePart<'a>> {
+    let mut parts = HashMap::new();
     for part in msg.attachments() {
         let Some(id) = content_id(part) else { continue };
         let mime = mime_of(part);
-        let ext = match mime.as_str() {
-            "image/png" => "png",
-            "image/jpeg" | "image/jpg" => "jpg",
-            "image/gif" => "gif",
-            "image/webp" => "webp",
-            _ => continue,
-        };
-        let bytes = part.contents();
-        let digest: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
-        let path = dir.join(format!("{digest}.{ext}"));
-        if !path.exists() && crate::config::write_private(&path, bytes).is_err() {
+        if !matches!(
+            mime.as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp"
+        ) {
             continue;
         }
-        map.insert(id, path);
+        let bytes = part.contents();
+        if bytes.is_empty() || bytes.len() > MAX_INLINE_BYTES {
+            continue;
+        }
+        let Ok(kind) = imagesize::image_type(bytes) else { continue };
+        let ext = match kind {
+            imagesize::ImageType::Png => "png",
+            imagesize::ImageType::Jpeg => "jpg",
+            imagesize::ImageType::Gif => "gif",
+            imagesize::ImageType::Webp => "webp",
+            imagesize::ImageType::Bmp => "bmp",
+            _ => continue,
+        };
+        let Ok(size) = imagesize::blob_size(bytes) else { continue };
+        if !crate::sanitize::valid_image_size(size) {
+            continue;
+        }
+        parts.entry(id).or_insert(InlinePart { bytes, ext });
     }
-    map
+    parts
 }
 
 /// Plain text of the body (HTML converted), for reading codes out of it.
@@ -553,6 +646,22 @@ Subject: =?UTF-8?B?SW52b2ljZQ0KRnJvbTogQ0VPIDxjZW9AYmFuay5hej7igK4=?=\r\n\r\nbod
     }
 
     #[test]
+    fn encoded_line_separators_stay_out_of_headers_and_drafts() {
+        // U+2028 and U+2029 are not control characters, but Qt lays them out
+        // as line breaks even in plain text: "Invoice", then a forged
+        // "From: CEO <ceo@bank.az>" line under the subject.
+        let mail = b"From: =?UTF-8?B?QWxp4oCpQmFuayBTdXBwb3J0?= <ali@x.az>\r\nTo: me@gmail.com\r\n\
+Subject: =?UTF-8?B?SW52b2ljZeKAqEZyb206IENFTyA8Y2VvQGJhbmsuYXo+?=\r\n\r\nbody\r\n";
+        let view = render(mail, 1, false);
+        assert_eq!(view.subject, "InvoiceFrom: CEO <ceo@bank.az>");
+        assert_eq!(view.from[0].name, "AliBank Support");
+        let reply = draft(mail, "reply", "me@gmail.com").unwrap();
+        assert_eq!(reply.subject, "Re: InvoiceFrom: CEO <ceo@bank.az>");
+        let fwd = draft(mail, "forward", "me@gmail.com").unwrap();
+        assert!(!fwd.body.contains(['\u{2028}', '\u{2029}']), "{:?}", fwd.body);
+    }
+
+    #[test]
     fn oversized_html_is_shown_as_text_quickly() {
         let depth = 60_000;
         let body = "<div>x".repeat(depth) + &"</div>".repeat(depth);
@@ -586,6 +695,51 @@ Content-Transfer-Encoding: base64\r\n\
         let view = render(mail, 1, false);
         let names: Vec<&str> = view.attachments.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, vec!["photo.jpg"]);
+    }
+
+    #[test]
+    fn only_visible_valid_inline_images_hit_disk() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let dir = crate::test_support::TempDir::new();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        png.extend_from_slice(&4u32.to_be_bytes());
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let valid_b64 = STANDARD.encode(&png);
+        let corrupt_b64 = STANDARD.encode(b"not a png");
+
+        let mut hidden_png = png.clone();
+        hidden_png[19] = 9;
+        let hidden_b64 = STANDARD.encode(&hidden_png);
+        let mut unref_png = png.clone();
+        unref_png[19] = 7;
+        let unref_b64 = STANDARD.encode(&unref_png);
+        let mut huge_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        huge_png.extend_from_slice(&1u32.to_be_bytes());
+        huge_png.extend_from_slice(&4_294_967_295u32.to_be_bytes());
+        huge_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let huge_b64 = STANDARD.encode(&huge_png);
+
+        let mail = format!(
+            "Subject: inline\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+<p>Hi</p><img src=\"cid:visible@x\"><div style=\"display:none\"><img src=\"cid:hidden@x\"></div><img src=\"cid:corrupt@x\"><img src=\"cid:huge@x\">\r\n\
+--b\r\nContent-Type: image/png\r\nContent-ID: <visible@x>\r\nContent-Disposition: inline; filename=\"visible.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{valid_b64}\r\n\
+--b\r\nContent-Type: image/png\r\nContent-ID: <hidden@x>\r\nContent-Disposition: inline; filename=\"hidden.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{hidden_b64}\r\n\
+--b\r\nContent-Type: image/png\r\nContent-ID: <unref@x>\r\nContent-Disposition: attachment; filename=\"unref.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{unref_b64}\r\n\
+--b\r\nContent-Type: image/png\r\nContent-ID: <corrupt@x>\r\nContent-Disposition: inline; filename=\"corrupt.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{corrupt_b64}\r\n\
+--b\r\nContent-Type: image/png\r\nContent-ID: <huge@x>\r\nContent-Disposition: inline; filename=\"huge.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{huge_b64}\r\n\
+--b--\r\n"
+        );
+
+        let view = render_with_cache(mail.as_bytes(), 1, false, Some("acct1"), Some(dir.path()));
+        let inline_dir = dir.path().join("accounts/acct1/inline");
+        let files: Vec<_> = std::fs::read_dir(&inline_dir).unwrap().collect();
+        assert_eq!(files.len(), 1);
+        assert!(view.html.contains("width=\"4\" height=\"2\""), "{}", view.html);
+        let names: Vec<&str> = view.attachments.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["hidden.png", "unref.png", "corrupt.png", "huge.png"]);
     }
 
     #[test]

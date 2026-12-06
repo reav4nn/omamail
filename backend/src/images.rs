@@ -7,11 +7,11 @@
 //! off so a proxy cannot reach what the check refused.
 
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use ureq::config::Config;
 use ureq::http::Uri;
@@ -20,10 +20,15 @@ use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 const MAX_IMAGES: usize = 40;
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_BATCH_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
 const WORKERS: usize = 6;
 
-pub fn fetch_all(account: &str, urls: &[String]) -> HashMap<String, PathBuf> {
+pub fn fetch_all(
+    account: &str,
+    urls: &[String],
+    keep: &HashSet<PathBuf>,
+) -> HashMap<String, PathBuf> {
     let urls: Vec<&String> = urls.iter().take(MAX_IMAGES).collect();
     let Ok(dir) = crate::config::private_cache(&format!("accounts/{account}/images")) else { return HashMap::new() };
     let tls = ureq::tls::TlsConfig::builder()
@@ -42,13 +47,14 @@ pub fn fetch_all(account: &str, urls: &[String]) -> HashMap<String, PathBuf> {
     let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), PublicOnly);
     let found = Mutex::new(HashMap::new());
     let next = AtomicUsize::new(0);
+    let batch_bytes = AtomicU64::new(0);
     std::thread::scope(|scope| {
         for _ in 0..WORKERS.min(urls.len()) {
             scope.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(url) = urls.get(i) else { break };
-                    if let Some(path) = cached_or_fetch(&agent, url, &dir)
+                    if let Some(path) = cached_or_fetch(&agent, url, &dir, &batch_bytes)
                         && let Ok(mut map) = found.lock()
                     {
                         map.insert((*url).clone(), path);
@@ -57,16 +63,45 @@ pub fn fetch_all(account: &str, urls: &[String]) -> HashMap<String, PathBuf> {
             });
         }
     });
-    found.into_inner().unwrap_or_default()
+    let map = found.into_inner().unwrap_or_default();
+    let mut all_keep: HashSet<PathBuf> = keep.iter().cloned().collect();
+    all_keep.extend(map.values().cloned());
+    crate::config::prune_account_images(account, &all_keep);
+    map
 }
 
-fn cached_or_fetch(agent: &ureq::Agent, url: &str, dir: &std::path::Path) -> Option<PathBuf> {
+fn try_reserve(total: &AtomicU64, add: u64, cap: u64) -> bool {
+    let mut cur = total.load(Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_add(add).filter(|&n| n <= cap) else {
+            return false;
+        };
+        match total.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn cached_or_fetch(
+    agent: &ureq::Agent,
+    url: &str,
+    dir: &std::path::Path,
+    batch_bytes: &AtomicU64,
+) -> Option<PathBuf> {
     let key = hex(&Sha256::digest(url.as_bytes()));
     for ext in ["png", "jpg", "gif", "webp", "bmp"] {
         let path = dir.join(format!("{key}.{ext}"));
-        if path.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(&path) && meta.is_file() {
+            if !try_reserve(batch_bytes, meta.len(), MAX_BATCH_BYTES) {
+                return None;
+            }
+            crate::config::touch(&path);
             return Some(path);
         }
+    }
+    if batch_bytes.load(Ordering::Acquire) >= MAX_BATCH_BYTES {
+        return None;
     }
     let bytes = download(agent, url)?;
     let ext = match imagesize::image_type(&bytes).ok()? {
@@ -77,8 +112,19 @@ fn cached_or_fetch(agent: &ureq::Agent, url: &str, dir: &std::path::Path) -> Opt
         imagesize::ImageType::Bmp => "bmp",
         _ => return None,
     };
+    let size = imagesize::blob_size(&bytes).ok()?;
+    if !crate::sanitize::valid_image_size(size) {
+        return None;
+    }
+    let len = u64::try_from(bytes.len()).ok()?;
+    if !try_reserve(batch_bytes, len, MAX_BATCH_BYTES) {
+        return None;
+    }
     let path = dir.join(format!("{key}.{ext}"));
-    crate::config::write_private(&path, &bytes).ok()?;
+    if crate::config::write_private(&path, &bytes).is_err() {
+        batch_bytes.fetch_sub(len, Ordering::AcqRel);
+        return None;
+    }
     Some(path)
 }
 

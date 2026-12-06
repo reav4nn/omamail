@@ -12,10 +12,10 @@
 //! is checked to be the same user (SO_PEERCRED), so mail never crosses to
 //! another account on the machine.
 
-use super::{CLIENT, Inbox, Out, VERSION, start_worker};
+use super::{Inbox, Out, VERSION, ingest_requests, start_worker};
 use crate::liveness;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -298,28 +298,50 @@ fn serve_window(
     alone: Arc<Mutex<Option<Instant>>>,
 ) {
     let replies = out.for_client(client);
-    for line in BufReader::new(stream).lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<Value>(&line) {
-            Ok(mut req) => {
-                if let Some(obj) = req.as_object_mut() {
-                    obj.insert(CLIENT.into(), json!(client));
-                }
-                if tx.send(req).is_err() {
-                    break;
-                }
-            }
-            Err(e) => replies.emit(&json!({"id": null, "ok": false, "code": "error", "error": format!("bad request: {e}")})),
-        }
-    }
+    let mut reader = BufReader::new(stream);
+    ingest_requests(&mut reader, Some(client), &tx, &replies);
+    // `linger()` retains a clone in `current`, so shut the socket down here
+    // so `omamail attach` sees EOF immediately after an early exit.
+    let _ = reader.get_ref().shutdown(Shutdown::Both);
     out.detach(client);
     let Ok(sink) = out.sink.lock() else { return };
     if sink.client == client
         && let Ok(mut a) = alone.lock()
     {
         *a = Some(Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    #[test]
+    fn serve_window_closes_peer_eof_even_when_linger_keeps_a_clone() {
+        let (mut peer, server_stream) = UnixStream::pair().unwrap();
+        let _kept_clone = server_stream.try_clone().unwrap();
+        let writer = server_stream.try_clone().unwrap();
+        let out = Out::new(None);
+        out.attach(1, Box::new(writer));
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let inbox = Inbox::new(tx, Arc::new(AtomicUsize::new(0)), 4);
+        let alone = Arc::new(Mutex::new(None));
+
+        let handle = std::thread::spawn({
+            let out = out.clone();
+            let alone = Arc::clone(&alone);
+            move || serve_window(server_stream, 1, inbox, out, alone)
+        });
+
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let huge = format!("{{\"id\":1,\"cmd\":\"{}\"}}\n", "a".repeat(super::super::MAX_REQUEST_BYTES + 8));
+        peer.write_all(huge.as_bytes()).unwrap();
+        let mut received = String::new();
+        peer.read_to_string(&mut received).unwrap();
+        let reply: Value = serde_json::from_str(received.lines().next().unwrap()).unwrap();
+        assert_eq!(reply["error"], "request too large");
+        handle.join().unwrap();
     }
 }

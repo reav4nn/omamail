@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 type Session = imap::Session<Stream>;
 
@@ -26,36 +26,226 @@ const DONE_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_START_TIMEOUT: Duration = Duration::from_secs(10);
 /// Verification-code previews hold back their notification.
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(5);
+/// Hard response caps for read-ahead (sizes query + body overhead).
+const PREFETCH_SIZES_BYTES: usize = 64 * 1024;
+const PREFETCH_OVERHEAD: usize = 64 * 1024;
 
 /// Sidebar order. Gmail marks its system folders with RFC 6154 special-use
 /// attributes; INBOX is matched by name.
 const ROLE_ORDER: [&str; 7] = ["inbox", "flagged", "sent", "drafts", "all", "junk", "trash"];
 
+#[derive(Clone, Copy)]
+struct ReadBudget {
+    plaintext_bytes: usize,
+    wire_bytes: usize,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BudgetState {
+    active: Option<ReadBudget>,
+    restore_read: bool,
+    restore_write: bool,
+}
+
+/// Raw TCP wrapper placed *under* rustls so every TLS record read/write (e.g.
+/// fragmented records or NewSessionTicket floods) stays bound by the budget.
+struct BudgetedTcp {
+    tcp: TcpStream,
+    budget: Arc<Mutex<BudgetState>>,
+}
+
+impl Read for BudgetedTcp {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut reader = &self.tcp;
+        bounded_read(&mut reader, &self.tcp, &self.budget, true, buf)
+    }
+}
+
+impl Write for BudgetedTcp {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut writer = &self.tcp;
+        bounded_write(&mut writer, &self.tcp, &self.budget, buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut writer = &self.tcp;
+        bounded_flush(&mut writer, &self.tcp, &self.budget)
+    }
+}
+
 /// TLS stream whose read timeout never drops to "block forever". imap 2.4
 /// clears the timeout only when IDLE ends, right before reading the DONE
 /// reply, and the connection is not reused after IDLE: a short timeout there
 /// bounds that one read.
-pub struct Stream(StreamOwned<ClientConnection, TcpStream>);
+pub struct Stream {
+    inner: StreamOwned<ClientConnection, BudgetedTcp>,
+    socket: TcpStream,
+    budget: Arc<Mutex<BudgetState>>,
+}
+
+enum TimeoutKind {
+    Read,
+    Write,
+}
+
+fn prepare_timeout(
+    socket: &TcpStream,
+    budget: &Mutex<BudgetState>,
+    kind: TimeoutKind,
+) -> std::io::Result<Option<ReadBudget>> {
+    let mut guard = budget.lock().unwrap_or_else(|e| e.into_inner());
+    let active = guard.active;
+    let flag = match kind {
+        TimeoutKind::Read => &mut guard.restore_read,
+        TimeoutKind::Write => &mut guard.restore_write,
+    };
+    let set = |d: Duration| match kind {
+        TimeoutKind::Read => {
+            let _ = socket.set_read_timeout(Some(d));
+        }
+        TimeoutKind::Write => {
+            let _ = socket.set_write_timeout(Some(d));
+        }
+    };
+    match active {
+        Some(b) => {
+            let now = Instant::now();
+            if now >= b.deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "prefetch timed out",
+                ));
+            }
+            set(b.deadline.saturating_duration_since(now).max(Duration::from_millis(1)));
+            *flag = true;
+            Ok(Some(b))
+        }
+        None => {
+            if *flag {
+                set(NETWORK_TIMEOUT);
+                *flag = false;
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn normalize_io_timeout(err: std::io::Error, bounded: bool) -> std::io::Error {
+    if bounded && matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, err)
+    } else {
+        err
+    }
+}
+
+fn bounded_read(
+    reader: &mut impl Read,
+    socket: &TcpStream,
+    budget: &Mutex<BudgetState>,
+    wire: bool,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    let Some(b) = prepare_timeout(socket, budget, TimeoutKind::Read)? else {
+        return reader.read(buf);
+    };
+    let remaining = if wire { b.wire_bytes } else { b.plaintext_bytes };
+    if remaining == 0 && !buf.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "prefetch byte limit exceeded",
+        ));
+    }
+    let cap = buf.len().min(remaining.saturating_add(1));
+    let n = reader
+        .read(&mut buf[..cap])
+        .map_err(|e| normalize_io_timeout(e, true))?;
+    if n == 0 {
+        return Ok(0);
+    }
+    let mut guard = budget.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(active) = guard.active.as_mut() {
+        let slot = if wire {
+            &mut active.wire_bytes
+        } else {
+            &mut active.plaintext_bytes
+        };
+        if n > *slot {
+            *slot = 0;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "prefetch byte limit exceeded",
+            ));
+        }
+        *slot -= n;
+        if Instant::now() >= active.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "prefetch timed out",
+            ));
+        }
+    }
+    Ok(n)
+}
+
+fn bounded_write(
+    writer: &mut impl Write,
+    socket: &TcpStream,
+    budget: &Mutex<BudgetState>,
+    buf: &[u8],
+) -> std::io::Result<usize> {
+    let active = prepare_timeout(socket, budget, TimeoutKind::Write)?;
+    let n = writer
+        .write(buf)
+        .map_err(|e| normalize_io_timeout(e, active.is_some()))?;
+    if let Some(b) = active && Instant::now() >= b.deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "prefetch timed out",
+        ));
+    }
+    Ok(n)
+}
+
+fn bounded_flush(
+    writer: &mut impl Write,
+    socket: &TcpStream,
+    budget: &Mutex<BudgetState>,
+) -> std::io::Result<()> {
+    let active = prepare_timeout(socket, budget, TimeoutKind::Write)?;
+    writer
+        .flush()
+        .map_err(|e| normalize_io_timeout(e, active.is_some()))?;
+    if let Some(b) = active && Instant::now() >= b.deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "prefetch timed out",
+        ));
+    }
+    Ok(())
+}
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buf)
+        bounded_read(&mut self.inner, &self.socket, &self.budget, false, buf)
     }
 }
 
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.write(buf)
+        bounded_write(&mut self.inner, &self.socket, &self.budget, buf)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
+        bounded_flush(&mut self.inner, &self.socket, &self.budget)
     }
 }
 
 impl imap::extensions::idle::SetReadTimeout for Stream {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> imap::Result<()> {
-        self.0
-            .get_ref()
+        if let Ok(mut guard) = self.budget.lock() {
+            guard.restore_read = false;
+        }
+        self.socket
             .set_read_timeout(timeout.or(Some(DONE_TIMEOUT)))
             .map_err(imap::Error::Io)
     }
@@ -152,9 +342,11 @@ pub fn display_text(text: &str) -> String {
         .collect()
 }
 
+/// Also the line and paragraph separators: not control characters, but Qt
+/// breaks the line at them even in plain text.
 pub fn is_format_char(c: char) -> bool {
     matches!(c,
-        '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
         | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}'
         | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
 }
@@ -403,6 +595,7 @@ pub struct Mailbox {
     preferred: Option<SocketAddr>,
     tls: Option<Arc<ClientConfig>>,
     capabilities_known: bool,
+    read_budget: Arc<Mutex<BudgetState>>,
 }
 
 /// New mail in a folder, from one SELECT (see `poll_new`).
@@ -433,6 +626,7 @@ impl Mailbox {
             preferred: None,
             tls: None,
             capabilities_known: false,
+            read_budget: Arc::new(Mutex::new(BudgetState::default())),
         }
     }
 
@@ -526,8 +720,21 @@ impl Mailbox {
         if conn.is_handshaking() {
             return Err(MailError::Network("TLS handshake timed out".into()));
         }
-        let stream = StreamOwned::new(conn, tcp);
-        let mut client = imap::Client::new(Stream(stream));
+        let budget = Arc::new(Mutex::new(BudgetState::default()));
+        self.read_budget = Arc::clone(&budget);
+        let socket = tcp
+            .try_clone()
+            .map_err(|e| MailError::Network(e.to_string()))?;
+        let wrapped_tcp = BudgetedTcp {
+            tcp,
+            budget: Arc::clone(&budget),
+        };
+        let stream = StreamOwned::new(conn, wrapped_tcp);
+        let mut client = imap::Client::new(Stream {
+            inner: stream,
+            socket,
+            budget,
+        });
         client.read_greeting()?;
         let mut session = client
             .login(&self.account.email, &self.password)
@@ -558,6 +765,9 @@ impl Mailbox {
     }
 
     pub fn close(&mut self) {
+        if let Ok(mut guard) = self.read_budget.lock() {
+            *guard = BudgetState::default();
+        }
         if let Some(mut s) = self.session.take() {
             // A polite LOGOUT, but not a long wait on a dead connection.
             if let Some(t) = &self.tracked {
@@ -576,6 +786,58 @@ impl Mailbox {
         self.session = None;
         self.tracked = None;
         self.selected = None;
+        if let Ok(mut b) = self.read_budget.lock() {
+            *b = BudgetState::default();
+        }
+    }
+
+    /// Runs one read-ahead command under a hard byte and time budget, without
+    /// opening a connection or retrying on failure. Any error poisons the
+    /// session so a partial or late reply cannot corrupt the next command.
+    fn with_budget<T>(
+        &mut self,
+        plaintext_bytes: usize,
+        wire_bytes: usize,
+        deadline: Instant,
+        op: impl FnOnce(&mut Self) -> MailResult<T>,
+    ) -> MailResult<T> {
+        if self.session.is_none() {
+            return Err(MailError::Network("not connected".into()));
+        }
+        if Instant::now() >= deadline {
+            return Err(MailError::Network("prefetch timed out".into()));
+        }
+        if let Ok(mut guard) = self.read_budget.lock() {
+            *guard = BudgetState {
+                active: Some(ReadBudget {
+                    plaintext_bytes,
+                    wire_bytes,
+                    deadline,
+                }),
+                restore_read: false,
+                restore_write: false,
+            };
+        }
+        let result = op(self);
+        match result {
+            Ok(value) => {
+                if let Some(t) = &self.tracked {
+                    t.set_read_timeout(NETWORK_TIMEOUT);
+                    t.set_write_timeout(NETWORK_TIMEOUT);
+                    if let Ok(mut guard) = self.read_budget.lock() {
+                        *guard = BudgetState::default();
+                    }
+                } else if let Ok(mut guard) = self.read_budget.lock() {
+                    guard.active = None;
+                }
+                self.drain_unsolicited();
+                Ok(value)
+            }
+            Err(e) => {
+                self.poison();
+                Err(e)
+            }
+        }
     }
 
     /// Clears the unsolicited responses collected during the last command,
@@ -1052,15 +1314,60 @@ impl Mailbox {
         }
     }
 
-    /// The sizes of `uids` in bytes, as the server counts them.
-    pub fn sizes(&mut self, path: &str, uids: &[u32], expected_validity: u32) -> MailResult<HashMap<u32, u32>> {
+    /// The sizes of `uids` in bytes, as the server counts them, bounded by
+    /// response bytes and `deadline` for read-ahead.
+    pub fn sizes_within(
+        &mut self,
+        path: &str,
+        uids: &[u32],
+        expected_validity: u32,
+        deadline: Instant,
+    ) -> MailResult<HashMap<u32, u32>> {
         let set = uid_set(uids)?;
-        self.run(|mb| {
-            mb.select(path, false)?;
-            mb.reject_reused_uids(expected_validity)?;
-            let fetches = mb.session()?.uid_fetch(&set, "(UID RFC822.SIZE)")?;
-            Ok(fetches.iter().filter_map(|f| Some((f.uid?, f.size?))).collect())
-        })
+        self.with_budget(
+            PREFETCH_SIZES_BYTES,
+            PREFETCH_SIZES_BYTES.saturating_add(PREFETCH_OVERHEAD),
+            deadline,
+            |mb| {
+                mb.select(path, false)?;
+                mb.reject_reused_uids(expected_validity)?;
+                let fetches = mb.session()?.uid_fetch(&set, "(UID RFC822.SIZE)")?;
+                Ok(fetches.iter().filter_map(|f| Some((f.uid?, f.size?))).collect())
+            },
+        )
+    }
+
+    /// Fetches a body for read-ahead up to `max_bytes`, bounded by both actual
+    /// wire bytes and `deadline`. Returns None if the message vanished or grew
+    /// past `max_bytes` despite the server's reported size.
+    pub fn fetch_raw_bounded(
+        &mut self,
+        path: &str,
+        uid: u32,
+        expected_validity: u32,
+        max_bytes: u32,
+        deadline: Instant,
+    ) -> MailResult<Option<Vec<u8>>> {
+        let query = format!("(UID FLAGS BODY.PEEK[]<0.{}>)", max_bytes.saturating_add(1));
+        let plaintext = (max_bytes as usize).saturating_add(PREFETCH_OVERHEAD);
+        let wire = (max_bytes as usize).saturating_add(PREFETCH_OVERHEAD * 2);
+        self.with_budget(plaintext, wire, deadline, |mb| {
+                mb.select(path, false)?;
+                mb.reject_reused_uids(expected_validity)?;
+                let fetches = mb.session()?.uid_fetch(uid.to_string(), &query)?;
+                let Some(found) = fetches
+                    .iter()
+                    .find(|f| f.uid == Some(uid) && f.body().is_some())
+                else {
+                    return Ok(None);
+                };
+                let raw = found.body().map(<[u8]>::to_vec).unwrap_or_default();
+                if raw.len() > max_bytes as usize {
+                    return Ok(None);
+                }
+                Ok(Some(raw))
+            },
+        )
     }
 
     pub fn fetch_raw(
@@ -1627,5 +1934,142 @@ mod tests {
     fn quotes_escape_specials() {
         assert_eq!(quote(r#"a"b\c"#).unwrap(), r#""a\"b\\c""#);
         assert!(quote("INBOX\r\nA1 LOGOUT").is_err());
+    }
+
+    #[test]
+    fn bounded_read_enforces_byte_limit_deadline_and_restores_timeout() {
+        use std::io::ErrorKind;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            // 1) Under limit + restore check + explicit timeout preserved when clean
+            let (mut s1, _) = listener.accept().unwrap();
+            s1.write_all(b"hello").unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            s1.write_all(b"ok").unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            s1.write_all(b"!").unwrap();
+            drop(s1);
+
+            // 2) Over byte limit: 16 bytes sent while budget allows 10
+            let (mut s2, _) = listener.accept().unwrap();
+            s2.write_all(b"0123456789abcdef").unwrap();
+            drop(s2);
+
+            // 3) Drip feed exceeding total deadline
+            let (mut s3, _) = listener.accept().unwrap();
+            for _ in 0..12 {
+                if s3.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            drop(s3);
+
+            // 4) Stalled socket hitting read timeout
+            let (_s4, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+        });
+
+        // 1) Under limit + clearing budget restores NETWORK_TIMEOUT; clean state keeps DONE_TIMEOUT
+        let c1 = TcpStream::connect(addr).unwrap();
+        let sock1 = c1.try_clone().unwrap();
+        let budget1 = Arc::new(Mutex::new(BudgetState {
+            active: Some(ReadBudget {
+                plaintext_bytes: 10,
+                wire_bytes: 10,
+                deadline: Instant::now() + Duration::from_secs(2),
+            }),
+            restore_read: false,
+            restore_write: false,
+        }));
+        let mut tcp1 = BudgetedTcp {
+            tcp: c1.try_clone().unwrap(),
+            budget: Arc::clone(&budget1),
+        };
+        let mut buf = [0u8; 64];
+        let n = tcp1.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hello");
+        assert!(budget1.lock().unwrap().restore_read);
+        assert_eq!(budget1.lock().unwrap().active.unwrap().wire_bytes, 5);
+        budget1.lock().unwrap().active = None;
+        let n2 = tcp1.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"ok");
+        assert!(!budget1.lock().unwrap().restore_read);
+        assert_eq!(sock1.read_timeout().unwrap(), Some(NETWORK_TIMEOUT));
+        sock1.set_read_timeout(Some(DONE_TIMEOUT)).unwrap();
+        let n3 = tcp1.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n3], b"!");
+        assert_eq!(sock1.read_timeout().unwrap(), Some(DONE_TIMEOUT));
+
+        // 2) Over wire byte limit fails with InvalidData without reading past max_bytes + 1
+        let mut c2 = TcpStream::connect(addr).unwrap();
+        let budget2 = Arc::new(Mutex::new(BudgetState {
+            active: Some(ReadBudget {
+                plaintext_bytes: 100,
+                wire_bytes: 10,
+                deadline: Instant::now() + Duration::from_secs(2),
+            }),
+            restore_read: false,
+            restore_write: false,
+        }));
+        let mut tcp2 = BudgetedTcp {
+            tcp: c2.try_clone().unwrap(),
+            budget: Arc::clone(&budget2),
+        };
+        let err = tcp2.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        let mut tail = Vec::new();
+        c2.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, b"bcdef");
+
+        // 3) Slow drip feed fails once total deadline expires
+        let c3 = TcpStream::connect(addr).unwrap();
+        let budget3 = Arc::new(Mutex::new(BudgetState {
+            active: Some(ReadBudget {
+                plaintext_bytes: 100,
+                wire_bytes: 100,
+                deadline: Instant::now() + Duration::from_millis(55),
+            }),
+            restore_read: false,
+            restore_write: false,
+        }));
+        let mut tcp3 = BudgetedTcp {
+            tcp: c3,
+            budget: Arc::clone(&budget3),
+        };
+        let mut got_timeout = false;
+        for _ in 0..12 {
+            match tcp3.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::TimedOut => {
+                    got_timeout = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+        assert!(got_timeout);
+
+        // 4) Stalled stream fails with TimedOut via socket timeout (and plaintext budget check)
+        let c4 = TcpStream::connect(addr).unwrap();
+        let sock4 = c4.try_clone().unwrap();
+        let budget4 = Arc::new(Mutex::new(BudgetState {
+            active: Some(ReadBudget {
+                plaintext_bytes: 100,
+                wire_bytes: 100,
+                deadline: Instant::now() + Duration::from_millis(50),
+            }),
+            restore_read: false,
+            restore_write: false,
+        }));
+        let err4 = bounded_read(&mut &c4, &sock4, &budget4, false, &mut buf).unwrap_err();
+        assert_eq!(err4.kind(), ErrorKind::TimedOut);
+
+        server.join().unwrap();
     }
 }
