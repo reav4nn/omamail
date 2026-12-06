@@ -103,6 +103,13 @@ impl Tracked {
             let _ = s.set_read_timeout(Some(timeout));
         }
     }
+
+    /// Sets the write timeout of the socket under the TLS stream.
+    pub fn set_write_timeout(&self, timeout: Duration) {
+        if let Some((_, s)) = lock(&SOCKETS).iter().find(|(id, _)| *id == self.id) {
+            let _ = s.set_write_timeout(Some(timeout));
+        }
+    }
 }
 
 impl Drop for Tracked {

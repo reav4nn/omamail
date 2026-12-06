@@ -164,15 +164,16 @@ fn candidates(chars: &[char]) -> Vec<(usize, usize, String)> {
             }
             break;
         }
-        i = j.max(start + 1);
-        let grouped_ok = groups.len() == 1 || groups.iter().all(|g| (3..=4).contains(&g.len()));
-        // "551902 15 min": the run did not form a grouped code, but its first
-        // group may still be one on its own.
-        let (end, digits) = if grouped_ok {
-            (j, groups.concat())
-        } else {
-            (start + groups[0].len(), groups[0].clone())
-        };
+        // "551902 15 min", "551 902 15 min": the run did not form a grouped
+        // code as a whole, but its leading groups may still be one.
+        let grouped = |k: usize| k == 1 || groups[..k].iter().all(|g| (3..=4).contains(&g.len()));
+        let take = (1..=groups.len()).rev().find(|&k| grouped(k)).unwrap_or(1);
+        let used = &groups[..take];
+        let end = start + used.iter().map(String::len).sum::<usize>() + take - 1;
+        let digits = used.concat();
+        // Advance only past the groups actually consumed, so a leading short
+        // number or year ("15 482913", "2026 482913") does not hide the code.
+        i = (end + 1).max(start + 1);
         if glued_after(chars, end) || !(4..=8).contains(&digits.len()) {
             continue;
         }
@@ -194,8 +195,8 @@ fn is_glued(c: char) -> bool {
 /// at the end of a sentence it is just punctuation.
 fn glued_before(chars: &[char], i: usize) -> bool {
     match i.checked_sub(1).map(|p| chars[p]) {
-        // "10:30", "1.25", "1,000" are glued; "code:482913" is not.
-        Some('.' | ',' | ':') => i >= 2 && chars[i - 2].is_ascii_digit(),
+        // "10:30", "1.25", "1,000", "050-123" are glued; "code:482913", "code-482913" are not.
+        Some('.' | ',' | ':' | '-') => i >= 2 && chars[i - 2].is_ascii_digit(),
         Some(c) => is_glued(c),
         None => false,
     }
@@ -203,7 +204,7 @@ fn glued_before(chars: &[char], i: usize) -> bool {
 
 fn glued_after(chars: &[char], end: usize) -> bool {
     match chars.get(end) {
-        Some('.' | ',' | ':') => chars.get(end + 1).is_some_and(|c| c.is_ascii_digit()),
+        Some('.' | ',' | ':' | '-') => chars.get(end + 1).is_some_and(|c| c.is_ascii_digit()),
         Some(c) => is_glued(*c),
         None => false,
     }
@@ -231,6 +232,16 @@ mod tests {
     }
 
     #[test]
+    fn keeps_grouped_codes_before_another_number() {
+        assert_eq!(find_code("Your code 551 902 15 min", ""), Some("551902".into()));
+        assert_eq!(find_code("Kodunuz 123-456 5 dəqiqə", ""), Some("123456".into()));
+        assert_eq!(find_code("Your code 1234 5678 9", ""), Some("12345678".into()));
+        assert_eq!(find_code("Your code 15 482913", ""), Some("482913".into()));
+        assert_eq!(find_code("2026\u{a0}482913 is your verification code", ""), Some("482913".into()));
+        assert_eq!(find_code("Your pin 1 482 913", ""), Some("482913".into()));
+    }
+
+    #[test]
     fn falls_back_to_the_body() {
         let body = "Hi,\n\nUse the following one-time passcode to sign in:\n\n  603 118\n\nIt expires in 10 minutes.";
         assert_eq!(find_code("Sign in to Example", body), Some("603118".into()));
@@ -248,6 +259,10 @@ mod tests {
             "Call me at +994501234567",
             "Ticket ABC123456 updated",
             "Total 1,250.75 code 10.99",
+            "Call 050-123-45-67 for login support",
+            "Login ref 123-456-78",
+            "Login ref 1234-56",
+            "Login ref 12-482913",
         ] {
             assert_eq!(find_code(subject, ""), None, "{subject}");
         }

@@ -41,6 +41,10 @@ const PREFETCH_MAX: usize = 2;
 /// Mail larger than this (big attachments) is not read ahead: it would
 /// hold the one connection while the user waits for something else.
 const PREFETCH_BYTES: u32 = 1024 * 1024;
+const PREFETCH_TIMEOUT: Duration = Duration::from_secs(4);
+/// Local request line and backlog caps between the window and the worker.
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_PENDING: usize = 64;
 /// Shown in the window's About card.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -352,27 +356,44 @@ impl Server {
         for uid in uids_arg(req)?.into_iter().take(PREFETCH_MAX) {
             if self.is_cached(&folder, uid, validity) {
                 warm.push(uid);
-            } else {
+            } else if !cold.contains(&uid) {
                 cold.push(uid);
             }
         }
-        if cold.is_empty() || self.waiting() {
+        if cold.is_empty() || self.waiting() || !self.session()?.mailbox.is_connected() {
             return Ok(json!(warm));
         }
+        let deadline = Instant::now() + PREFETCH_TIMEOUT;
         // One small round trip first, so large mail is never read ahead.
-        let sizes = match self.session()?.mailbox.sizes(&folder, &cold, validity) {
+        let sizes = match self.session()?.mailbox.sizes_within(&folder, &cold, validity, deadline) {
             Ok(sizes) => sizes,
             Err(_) => return Ok(json!(warm)),
         };
         for uid in cold {
             // Whatever the window asks next goes first.
-            if self.waiting() {
+            if self.waiting() || Instant::now() >= deadline {
                 break;
             }
-            if sizes.get(&uid).is_some_and(|&size| size <= PREFETCH_BYTES)
-                && self.raw(&folder, uid, false, validity).is_ok()
+            if !sizes.get(&uid).is_some_and(|&size| size <= PREFETCH_BYTES) {
+                continue;
+            }
+            match self
+                .session()?
+                .mailbox
+                .fetch_raw_bounded(&folder, uid, validity, PREFETCH_BYTES, deadline)
             {
-                warm.push(uid);
+                Ok(Some(raw)) => {
+                    let key = (folder.clone(), uid, validity);
+                    if let Some(index) = self.raw_cache.iter().position(|(k, _)| *k == key) {
+                        self.raw_cache.remove(index);
+                    }
+                    remember(&mut self.raw_cache, key, &raw);
+                    if self.is_cached(&folder, uid, validity) {
+                        warm.push(uid);
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => break,
             }
         }
         Ok(json!(warm))
@@ -905,19 +926,150 @@ fn next_request(queue: &mut VecDeque<Value>, dropped: &mut Vec<Value>) -> Option
     queue.remove(pick)
 }
 
-/// The worker's side of the channel, counting what it has not taken yet.
+#[derive(Debug, PartialEq, Eq)]
+enum RequestLine {
+    Text(String),
+    TooLong,
+    Eof,
+}
+
+/// Reads a single newline-delimited request without letting an oversized or
+/// unterminated line grow past `limit` bytes.
+fn read_request_line(reader: &mut impl BufRead, limit: usize) -> std::io::Result<RequestLine> {
+    let mut buf = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(RequestLine::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos > limit {
+                reader.consume(pos + 1);
+                return Ok(RequestLine::TooLong);
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        if buf.len() + available.len() > limit {
+            let len = available.len();
+            reader.consume(len);
+            return Ok(RequestLine::TooLong);
+        }
+        let len = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    String::from_utf8(buf)
+        .map(RequestLine::Text)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+#[derive(Debug)]
+enum SendError {
+    Full(Value),
+    Closed,
+}
+
+/// The worker's side of the channel, counting every unstarted request across
+/// both the channel and the worker's reordered queue.
 #[derive(Clone)]
 struct Inbox {
-    tx: mpsc::Sender<Value>,
-    pending: Arc<AtomicUsize>,
+    tx: mpsc::SyncSender<Value>,
+    queued: Arc<AtomicUsize>,
+    limit: usize,
 }
 
 impl Inbox {
-    fn send(&self, req: Value) -> Result<(), mpsc::SendError<Value>> {
-        self.pending.fetch_add(1, Ordering::AcqRel);
-        self.tx.send(req).inspect_err(|_| {
-            self.pending.fetch_sub(1, Ordering::AcqRel);
-        })
+    fn new(tx: mpsc::SyncSender<Value>, queued: Arc<AtomicUsize>, limit: usize) -> Self {
+        Inbox { tx, queued, limit }
+    }
+
+    fn try_send(&self, req: Value) -> Result<(), SendError> {
+        let mut cur = self.queued.load(Ordering::Acquire);
+        loop {
+            if cur >= self.limit {
+                return Err(SendError::Full(req));
+            }
+            match self.queued.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        match self.tx.try_send(req) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(req)) => {
+                self.queued.fetch_sub(1, Ordering::AcqRel);
+                Err(SendError::Full(req))
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.queued.fetch_sub(1, Ordering::AcqRel);
+                Err(SendError::Closed)
+            }
+        }
+    }
+}
+
+fn ingest_requests(
+    reader: &mut impl BufRead,
+    client: Option<u64>,
+    tx: &Inbox,
+    replies: &Out,
+) {
+    loop {
+        let line = match read_request_line(reader, MAX_REQUEST_BYTES) {
+            Ok(RequestLine::Text(line)) => line,
+            Ok(RequestLine::TooLong) => {
+                replies.emit(&json!({"id": null, "ok": false, "code": "error", "error": "request too large"}));
+                break;
+            }
+            Ok(RequestLine::Eof) | Err(_) => break,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(&line) {
+            Ok(Value::Object(mut obj)) => {
+                match client {
+                    Some(id) => {
+                        obj.insert(CLIENT.into(), json!(id));
+                    }
+                    None => {
+                        obj.remove(CLIENT);
+                    }
+                }
+                match tx.try_send(Value::Object(obj)) {
+                    Ok(()) => {}
+                    Err(SendError::Full(req)) => {
+                        let id = req.get("id").cloned().unwrap_or(Value::Null);
+                        replies.emit(&json!({
+                            "id": id,
+                            "ok": false,
+                            "code": "busy",
+                            "error": "Too many pending requests; try again"
+                        }));
+                    }
+                    Err(SendError::Closed) => break,
+                }
+            }
+            Ok(_) => replies.emit(&json!({"id": null, "ok": false, "code": "error", "error": "bad request: expected JSON object"})),
+            Err(e) => replies.emit(&json!({"id": null, "ok": false, "code": "error", "error": format!("bad request: {e}")})),
+        }
     }
 }
 
@@ -927,9 +1079,9 @@ impl Inbox {
 /// a worker that cannot open the accounts answers the first request and
 /// ends the process, so the next window starts a fresh one.
 fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox {
-    let (tx, rx) = mpsc::channel::<Value>();
-    let pending = Arc::new(AtomicUsize::new(0));
-    let inbox = Inbox { tx, pending: Arc::clone(&pending) };
+    let (tx, rx) = mpsc::sync_channel::<Value>(MAX_PENDING);
+    let queued = Arc::new(AtomicUsize::new(0));
+    let inbox = Inbox::new(tx, Arc::clone(&queued), MAX_PENDING);
     let worker_out = out;
     std::thread::spawn(move || {
         let boot = accounts::nonce();
@@ -943,12 +1095,13 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
             };
             Ok((panel, Server { out: worker_out.clone(), session: None, accounts, boot, epoch: 0,
                 credential_error: String::new(), sending, images: vec![],
-                raw_cache: VecDeque::new(), pending: Arc::clone(&pending), deferred_seen: None, undo: None, undo_seq: 0 }))
+                raw_cache: VecDeque::new(), pending: Arc::clone(&queued), deferred_seen: None, undo: None, undo_seq: 0 }))
         });
         let (_panel, mut server) = match init {
             Ok(s) => s,
             Err(e) => {
                 for req in rx {
+                    queued.fetch_sub(1, Ordering::AcqRel);
                     worker_out.for_client(client_of(&req)).emit(&json!({"id":req["id"],"ok":false,"error":format!("Could not open accounts: {e}")}));
                     if exit_on_fail {
                         std::process::exit(1);
@@ -964,19 +1117,19 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
         loop {
             if queue.is_empty() {
                 match rx.recv() {
-                    Ok(req) => {
-                        server.pending.fetch_sub(1, Ordering::AcqRel);
-                        queue.push_back(req);
-                    }
+                    Ok(req) => queue.push_back(req),
                     Err(_) => break,
                 }
             }
             for req in rx.try_iter() {
-                server.pending.fetch_sub(1, Ordering::AcqRel);
                 queue.push_back(req);
             }
             let mut dropped = Vec::new();
             let next = next_request(&mut queue, &mut dropped);
+            let taken = dropped.len() + usize::from(next.is_some());
+            if taken > 0 {
+                server.pending.fetch_sub(taken, Ordering::AcqRel);
+            }
             for req in dropped {
                 worker_out
                     .for_client(client_of(&req))
@@ -1008,23 +1161,9 @@ pub fn run() {
     if !cfg!(feature="demo") { liveness::start(); }
     let out = Out::new(Some(Box::new(std::io::stdout())));
     let tx = start_worker(out.clone(), Arc::default(), false);
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<Value>(&line) {
-            Ok(mut req) => {
-                if let Some(obj) = req.as_object_mut() {
-                    obj.remove(CLIENT);
-                }
-                if tx.send(req).is_err() {
-                    break;
-                }
-            }
-            Err(e) => out.emit(&json!({"id": null, "ok": false, "code": "error", "error": format!("bad request: {e}")})),
-        }
-    }
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    ingest_requests(&mut reader, None, &tx, &out);
     // stdin closed: the window is gone, so the process ends with it.
 }
 
@@ -1259,5 +1398,104 @@ mod tests {
         let wide = format!("abcde{}", "報\u{3000}".repeat(70));
         assert_eq!(fit_name(&wide, "", ".pdf"), format!("abcde{}報.pdf", "報\u{3000}".repeat(40)));
         assert_eq!(fit_name("Dr. Smith report", " (2)", ".verylongextension1"), "Dr. Smith report (2).verylongextension1");
+    }
+
+    #[test]
+    fn read_request_line_bounds_length_handles_crlf_and_invalid_utf8() {
+        let mut exact = std::io::Cursor::new(b"12345\nnext\r\n");
+        assert_eq!(
+            read_request_line(&mut exact, 5).unwrap(),
+            RequestLine::Text("12345".into())
+        );
+        assert_eq!(
+            read_request_line(&mut exact, 5).unwrap(),
+            RequestLine::Text("next".into())
+        );
+        assert_eq!(read_request_line(&mut exact, 5).unwrap(), RequestLine::Eof);
+
+        let mut eof_tail = std::io::Cursor::new(b"abcde");
+        assert_eq!(
+            read_request_line(&mut eof_tail, 5).unwrap(),
+            RequestLine::Text("abcde".into())
+        );
+
+        let mut over = std::io::Cursor::new(b"123456\n");
+        assert_eq!(read_request_line(&mut over, 5).unwrap(), RequestLine::TooLong);
+
+        let mut bad_utf8 = std::io::Cursor::new(b"\xff\xfe\n");
+        assert_eq!(
+            read_request_line(&mut bad_utf8, 16).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn inbox_caps_channel_plus_worker_queue_and_admits_after_drain() {
+        let (tx, rx) = mpsc::sync_channel::<Value>(2);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let inbox = Inbox::new(tx, Arc::clone(&queued), 2);
+
+        inbox.try_send(json!({"id": 1, "cmd": "list"})).unwrap();
+        inbox.try_send(json!({"id": 2, "cmd": "open"})).unwrap();
+        assert!(matches!(
+            inbox.try_send(json!({"id": 3, "cmd": "folders"})),
+            Err(SendError::Full(_))
+        ));
+
+        // Draining rx into the worker's VecDeque keeps `queued` occupied until popped.
+        let mut queue: VecDeque<Value> = rx.try_iter().collect();
+        assert_eq!(queue.len(), 2);
+        assert!(matches!(
+            inbox.try_send(json!({"id": 4, "cmd": "folders"})),
+            Err(SendError::Full(_))
+        ));
+
+        let mut dropped = Vec::new();
+        let next = next_request(&mut queue, &mut dropped).unwrap();
+        assert_eq!(next["id"], 2);
+        queued.fetch_sub(1 + dropped.len(), Ordering::AcqRel);
+
+        inbox.try_send(json!({"id": 5, "cmd": "folders"})).unwrap();
+    }
+
+    #[test]
+    fn ingest_requests_rejects_oversized_non_objects_and_full_queues() {
+        // Full queue returns busy with the request id and keeps reading later lines if room opens.
+        let (tx, rx) = mpsc::sync_channel::<Value>(1);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let inbox = Inbox::new(tx, Arc::clone(&queued), 1);
+        let buf = Shared::default();
+        let out = Out::new(Some(Box::new(buf.clone())));
+        let input = concat!(
+            "42\n",
+            "{\"id\":1,\"cmd\":\"status\",\"_client\":99}\n",
+            "{\"id\":2,\"cmd\":\"folders\"}\n"
+        );
+        let mut cursor = std::io::Cursor::new(input.as_bytes());
+        ingest_requests(&mut cursor, Some(7), &inbox, &out);
+        let written = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<Value> = written
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["ok"], false);
+        assert!(lines[0]["error"].as_str().unwrap().contains("JSON object"));
+        assert_eq!(lines[1], json!({"id": 2, "ok": false, "code": "busy", "error": "Too many pending requests; try again"}));
+        let accepted = rx.recv().unwrap();
+        assert_eq!(accepted["_client"], 7);
+
+        // Oversized line emits an error and stops reading further lines.
+        let (tx2, rx2) = mpsc::sync_channel::<Value>(2);
+        let queued2 = Arc::new(AtomicUsize::new(0));
+        let inbox2 = Inbox::new(tx2, queued2, 2);
+        let buf2 = Shared::default();
+        let out2 = Out::new(Some(Box::new(buf2.clone())));
+        let huge = format!("{{\"id\":1,\"cmd\":\"{}\"}}\n{{\"id\":2,\"cmd\":\"status\"}}\n", "a".repeat(MAX_REQUEST_BYTES + 8));
+        let mut cursor2 = std::io::Cursor::new(huge.as_bytes());
+        ingest_requests(&mut cursor2, None, &inbox2, &out2);
+        let written2 = String::from_utf8(buf2.0.lock().unwrap().clone()).unwrap();
+        let reply: Value = serde_json::from_str(written2.lines().next().unwrap()).unwrap();
+        assert_eq!(reply["error"], "request too large");
+        assert!(rx2.try_recv().is_err());
     }
 }

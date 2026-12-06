@@ -1,8 +1,13 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+pub const IMAGE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+pub const IMAGE_CACHE_FILES: usize = 500;
 
 fn xdg(var: &str, fallback: &str) -> PathBuf {
     let base = std::env::var_os(var)
@@ -33,19 +38,104 @@ pub fn cache_dir() -> PathBuf {
 /// Creates `dir` under the cache, with the cache root readable only by the
 /// user: it holds images from private mail.
 pub fn private_cache(sub: &str) -> std::io::Result<PathBuf> {
+    ensure_private_dir(&cache_dir(), sub)
+}
+
+pub fn ensure_private_dir(root: &Path, sub: &str) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let root = cache_dir();
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&root)?;
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        .create(root)?;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     let dir = root.join(sub);
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
     Ok(dir)
+}
+
+/// Refreshes a cached file's modification time so eviction keeps recent items.
+pub fn touch(path: &Path) {
+    if let Ok(file) = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+/// Removes the oldest regular files across `dirs` (excluding `keep` and
+/// in-flight `.tmp.` writes) until total size and count fit their limits.
+pub fn prune_cache(
+    dirs: &[&Path],
+    keep: &HashSet<PathBuf>,
+    max_bytes: u64,
+    max_files: usize,
+) {
+    static PRUNE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = PRUNE.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut total_bytes = 0u64;
+    let mut total_files = 0usize;
+    let mut entries: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+
+    for dir in dirs {
+        let Ok(read) = fs::read_dir(dir) else { continue };
+        for entry in read.flatten() {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(".tmp."))
+            {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            total_bytes = total_bytes.saturating_add(len);
+            total_files += 1;
+            entries.push((modified, path, len));
+        }
+    }
+
+    if total_bytes <= max_bytes && total_files <= max_files {
+        return;
+    }
+
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, path, len) in entries {
+        if total_bytes <= max_bytes && total_files <= max_files {
+            break;
+        }
+        if keep.contains(&path) {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                total_bytes = total_bytes.saturating_sub(len);
+                total_files = total_files.saturating_sub(1);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                total_bytes = total_bytes.saturating_sub(len);
+                total_files = total_files.saturating_sub(1);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+pub fn prune_account_images(account: &str, keep: &HashSet<PathBuf>) {
+    let base = cache_dir().join("accounts").join(account);
+    let inline = base.join("inline");
+    let images = base.join("images");
+    prune_cache(&[&inline, &images], keep, IMAGE_CACHE_BYTES, IMAGE_CACHE_FILES);
 }
 
 pub fn download_dir() -> PathBuf {
@@ -157,5 +247,48 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn prune_cache_evicts_oldest_unkept_files_within_byte_and_file_caps() {
+        use std::time::Duration;
+
+        let dir = TempDir::new();
+        let a = dir.path().join("inline");
+        let b = dir.path().join("images");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let write_aged = |path: PathBuf, data: &[u8], age_secs: u64| -> PathBuf {
+            let mut f = fs::File::create(&path).unwrap();
+            f.write_all(data).unwrap();
+            f.set_modified(t0 + Duration::from_secs(age_secs)).unwrap();
+            path
+        };
+
+        let kept_oldest = write_aged(a.join("keep.png"), &[1; 6], 1);
+        let evicted_old = write_aged(b.join("old.png"), &[2; 6], 2);
+        let evicted_mid = write_aged(a.join("mid.png"), &[3; 6], 3);
+        let kept_recent = write_aged(b.join("recent.png"), &[4; 6], 4);
+        let tmp_inflight = write_aged(a.join("active.tmp.1.0"), &[5; 20], 0);
+
+        // Keep protects `kept_oldest`; `tmp_inflight` is untouched; caps allow 12 bytes / 2 files.
+        let keep = HashSet::from([kept_oldest.clone()]);
+        prune_cache(&[&a, &b], &keep, 12, 3);
+
+        assert!(kept_oldest.exists());
+        assert!(!evicted_old.exists());
+        assert!(!evicted_mid.exists());
+        assert!(kept_recent.exists());
+        assert!(tmp_inflight.exists());
+
+        // Touching a file makes it newer than `extra` so only `kept_recent` survives at cap 1.
+        let extra = write_aged(a.join("extra.png"), &[6; 6], 5);
+        touch(&kept_recent);
+        prune_cache(&[&a, &b], &HashSet::new(), 100, 1);
+        assert!(!kept_oldest.exists());
+        assert!(!extra.exists());
+        assert!(kept_recent.exists());
     }
 }

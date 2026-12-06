@@ -12,6 +12,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const MAX_IMAGE_WIDTH: u32 = 560;
+const MAX_IMAGE_DIMENSION: usize = 16_384;
+const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+
+/// Rejects zero-area or absurdly large headers (e.g. crafted 4B-pixel PNG/BMP)
+/// before caching or feeding them to Qt's layout engine.
+pub fn valid_image_size(size: imagesize::ImageSize) -> bool {
+    size.width > 0
+        && size.height > 0
+        && size.width <= MAX_IMAGE_DIMENSION
+        && size.height <= MAX_IMAGE_DIMENSION
+        && (size.width as u64).saturating_mul(size.height as u64) <= MAX_IMAGE_PIXELS
+}
 
 const TAGS: &[&str] = &[
     "a", "abbr", "b", "big", "blockquote", "br", "caption", "center", "cite", "code", "dd", "del", "div", "dl",
@@ -26,6 +38,7 @@ const DROP_WITH_CONTENT: &[&str] = &["script", "style", "title", "noscript", "te
 const HIDDEN: &str = " style=\"display:none\"";
 // Ammonia checks URL schemes before the filter can write this marker.
 const REMOTE: &str = "omamail-remote:";
+const INLINE: &str = "omamail-inline:";
 
 pub struct Clean {
     pub html: String,
@@ -55,11 +68,22 @@ pub fn clean_html_with(
     remote: Option<&HashMap<String, PathBuf>>,
     unsubscribe: &[String],
 ) -> Clean {
+    clean_html_resolved(html, |cid| inline.get(cid).cloned(), remote, unsubscribe)
+}
+
+/// Like [`clean_html_with`], but resolves `cid:` attachments lazily after hidden
+/// elements have been stripped so unreferenced or hidden inline images never
+/// hit disk.
+pub fn clean_html_resolved(
+    html: &str,
+    mut resolve_inline: impl FnMut(&str) -> Option<PathBuf>,
+    remote: Option<&HashMap<String, PathBuf>>,
+    unsubscribe: &[String],
+) -> Clean {
     let candidates: Arc<Mutex<Vec<String>>> = Arc::default();
-    let by_cid = Arc::new(inline.clone());
     let filter_candidates = Arc::clone(&candidates);
-    let resolved: Arc<Mutex<HashSet<String>>> = Arc::default();
-    let filter_resolved = Arc::clone(&resolved);
+    let inline_candidates: Arc<Mutex<Vec<String>>> = Arc::default();
+    let filter_inline = Arc::clone(&inline_candidates);
 
     let mut tag_attrs: HashMap<&str, HashSet<&str>> = HashMap::new();
     // Only attributes whose values the post-processing can trust: nothing
@@ -85,12 +109,14 @@ pub fn clean_html_with(
                 ("a", "href") => is_link(value).then_some(Cow::Borrowed(value)),
                 ("img", "src") => {
                     if let Some(cid) = strip_scheme(value, "cid:") {
-                        let cid = cid.trim_matches(['<', '>']);
-                        let path = by_cid.get(cid)?;
-                        if let Ok(mut set) = filter_resolved.lock() {
-                            set.insert(cid.to_string());
+                        let cid = cid.trim().trim_matches(['<', '>']);
+                        if cid.is_empty() {
+                            return None;
                         }
-                        return Some(file_url(path).into());
+                        let mut list = filter_inline.lock().ok()?;
+                        let index = list.len();
+                        list.push(cid.to_string());
+                        return Some(format!("{INLINE}{index}").into());
                     }
                     if is_web(value) {
                         let mut list = filter_candidates.lock().ok()?;
@@ -110,14 +136,18 @@ pub fn clean_html_with(
         });
     let cleaned = builder.clean(html).to_string();
     let candidates = candidates.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default();
-    let (fitted, remote_images) = fit_images(&remove_hidden(&cleaned), &candidates, remote);
+    let inline_candidates = inline_candidates.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default();
+    let (fitted, remote_images, resolved_inline) =
+        fit_images(&remove_hidden(&cleaned), &inline_candidates, &mut resolve_inline, &candidates, remote);
     let html = tidy(&fitted, unsubscribe);
     // Hidden elements and images that could not be sized are gone by now.
     // Parts with equal bytes share a file, so the cid must also have been used.
     let shown = image_sources(&html);
-    let resolved = resolved.lock().map(|s| s.clone()).unwrap_or_default();
-    let inline_shown =
-        resolved.into_iter().filter(|cid| inline.get(cid).is_some_and(|p| shown.contains(&file_url(p)))).collect();
+    let inline_shown = resolved_inline
+        .into_iter()
+        .filter(|(_, path)| shown.contains(&file_url(path)))
+        .map(|(cid, _)| cid)
+        .collect();
     Clean { html, remote_images, inline_shown }
 }
 
@@ -934,16 +964,21 @@ fn file_path(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf8(bytes).ok()?))
 }
 
-/// Collect remote URLs after hidden elements have been removed. Render
-/// local copies of images at a size that fits the Qt reader.
+/// Collect remote and inline URLs after hidden elements have been removed.
+/// Render local copies of images at a size that fits the Qt reader.
 fn fit_images(
     html: &str,
+    inline_candidates: &[String],
+    resolve_inline: &mut impl FnMut(&str) -> Option<PathBuf>,
     candidates: &[String],
     remote: Option<&HashMap<String, PathBuf>>,
-) -> (String, Vec<String>) {
+) -> (String, Vec<String>, Vec<(String, PathBuf)>) {
     let mut out = String::with_capacity(html.len());
     let mut urls = Vec::new();
     let mut seen = HashSet::new();
+    let mut inline_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut inline_resolved: Vec<(String, PathBuf)> = Vec::new();
+    let mut inline_seen = HashSet::new();
     let mut rest = html;
     while let Some(start) = rest.find("<img") {
         out.push_str(&rest[..start]);
@@ -954,18 +989,35 @@ fn fit_images(
         let tag = &rest[start..start + end + 1];
         rest = &rest[start + end + 1..];
         let Some(mut src) = attr(tag, "src") else { continue };
-        if let Some(marker) = src.strip_prefix(REMOTE) {
+        let mut inline_used: Option<(String, PathBuf)> = None;
+        if let Some(marker) = src.strip_prefix(INLINE) {
+            let Some(cid) = marker.parse::<usize>().ok().and_then(|i| inline_candidates.get(i)) else { continue };
+            let path = inline_cache
+                .entry(cid.clone())
+                .or_insert_with(|| resolve_inline(cid))
+                .clone();
+            let Some(path) = path else { continue };
+            src = file_url(&path);
+            inline_used = Some((cid.clone(), path));
+        } else if let Some(marker) = src.strip_prefix(REMOTE) {
             let Some(url) = marker.parse::<usize>().ok().and_then(|i| candidates.get(i)) else { continue };
             if seen.insert(url.as_str()) {
                 urls.push(url.clone());
             }
             let Some(path) = remote.and_then(|copies| copies.get(url)) else { continue };
             src = file_url(path);
+        } else {
+            continue;
         }
         let Some(size) = file_path(&src).and_then(|p| imagesize::size(p).ok()) else { continue };
-        let (w, h) = (size.width, size.height);
-        if w == 0 || h == 0 {
+        if !valid_image_size(size) {
             continue;
+        }
+        let (w, h) = (size.width, size.height);
+        if let Some((cid, path)) = inline_used
+            && inline_seen.insert(cid.clone())
+        {
+            inline_resolved.push((cid, path));
         }
         let wanted = attr(tag, "width").and_then(|v| v.parse::<u32>().ok()).unwrap_or(w as u32);
         let width = wanted.min(w as u32).clamp(1, MAX_IMAGE_WIDTH);
@@ -973,7 +1025,7 @@ fn fit_images(
         out.push_str(&format!("<img src=\"{src}\" width=\"{width}\" height=\"{height}\">"));
     }
     out.push_str(rest);
-    (out, urls)
+    (out, urls, inline_resolved)
 }
 
 /// `src` of every <img> in the final output (text is escaped there).
@@ -1195,6 +1247,47 @@ mod tests {
         shown.sort();
         assert_eq!(shown, vec!["logo@x"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hidden_inline_images_are_never_resolved() {
+        let dir = crate::test_support::TempDir::new();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&1u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let logo = dir.path().join("logo.png");
+        std::fs::write(&logo, &png).unwrap();
+        let html = r#"<div style="display:none"><img src="cid:hidden@x"></div>
+                      <a href="cid:link@x">link</a><img src="cid:logo@x">"#;
+        let mut looked_up = Vec::new();
+        let out = clean_html_resolved(
+            html,
+            |cid| {
+                looked_up.push(cid.to_string());
+                (cid == "logo@x").then(|| logo.clone())
+            },
+            None,
+            &[],
+        );
+        assert_eq!(looked_up, vec!["logo@x"]);
+        assert_eq!(out.inline_shown, vec!["logo@x"]);
+    }
+
+    #[test]
+    fn oversized_image_dimensions_are_rejected() {
+        let dir = crate::test_support::TempDir::new();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        png.extend_from_slice(&1u32.to_be_bytes());
+        png.extend_from_slice(&4_294_967_295u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let huge = dir.path().join("huge.png");
+        std::fs::write(&huge, &png).unwrap();
+        let inline = HashMap::from([("huge@x".to_string(), huge)]);
+        let clean = clean_html(r#"<p>Hi</p><img src="cid:huge@x">"#, &inline, None);
+        assert!(!clean.html.contains("<img"), "{}", clean.html);
+        assert!(clean.inline_shown.is_empty());
+        assert!(!valid_image_size(imagesize::ImageSize { width: 20_000, height: 20_000 }));
     }
 
     #[test]
