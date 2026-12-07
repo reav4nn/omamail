@@ -761,6 +761,9 @@ fn viewable_mime(mime: &str) -> bool {
         "image/webp",
         "image/bmp",
         "image/heic",
+        // shared-mime-info's names for .heic and animated .png.
+        "image/heif",
+        "image/apng",
         "text/plain",
         "text/csv",
         "text/markdown",
@@ -1295,6 +1298,16 @@ mod tests {
             "",
         ] {
             assert!(!viewable_mime(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn allowlisted_images_open_under_their_shared_mime_info_names() {
+        // xdg-mime answers from shared-mime-info on most desktops, which
+        // names a .heic photo image/heif (image/heic is only an alias) and
+        // an animated .png image/apng. `file` says image/heic and image/png.
+        for ok in ["image/heif", "image/heic", "image/apng", "image/png"] {
+            assert!(viewable_mime(ok), "{ok}");
         }
     }
 
