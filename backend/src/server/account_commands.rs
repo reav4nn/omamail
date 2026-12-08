@@ -63,6 +63,7 @@ impl Server {
                 .map_err(fail)?;
             self.accounts = next;
             drop(lock);
+            crate::unread::refresh();
             if changed {
                 self.end_session();
                 self.epoch += 1;
