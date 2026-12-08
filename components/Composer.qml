@@ -50,6 +50,7 @@ Item {
   }
 
   function closeSuggestions() {
+    debounce.stop()
     requestSeq += 1
     suggestions = []
     activeIndex = 0
@@ -60,7 +61,7 @@ Item {
     requestSeq += 1
     var mine = requestSeq
     root.app.lookupContacts(query, function(list) {
-      if (mine !== requestSeq) return
+      if (mine !== requestSeq || !activeField || !activeField.activeFocus) return
       suggestions = list.slice(0, 6)
       activeIndex = 0
     })

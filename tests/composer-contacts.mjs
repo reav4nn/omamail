@@ -14,13 +14,13 @@ function controller(file, state) {
 const plain = v => JSON.parse(JSON.stringify(v));
 
 function composer() {
-  const lookups = [], calls = [];
+  const lookups = [], calls = [], stops = [];
   const c = controller('components/Composer.qml', {
-    suggestions: [], activeIndex: 0, requestSeq: 0, activeField: null, debounce: {stop() {}, restart() {}},
+    suggestions: [], activeIndex: 0, requestSeq: 0, activeField: {activeFocus: true, text: ''}, debounce: {stop() { stops.push(1) }, restart() {}},
     app: {lookupContacts: (query, cb) => lookups.push({query, cb}), discardCompose: () => calls.push('discard')},
   });
   c.root = c;
-  return {c, lookups, calls};
+  return {c, lookups, calls, stops};
 }
 
 test('last_token', () => {
@@ -76,6 +76,20 @@ test('short_tokens_close_the_list_and_drop_pending_replies', () => {
   const field = {text: 'j'};
   c.requestSuggestions('jo');
   c.fieldEdited(field);
+  lookups[0].cb([{name: 'A', email: 'a@x.test'}]);
+  assert.deepEqual(plain(c.suggestions), []);
+});
+
+test('closing_stops_the_debounce', () => {
+  const {c, stops} = composer();
+  c.closeSuggestions();
+  assert.equal(stops.length, 1);
+});
+
+test('replies_after_focus_moved_on_keep_the_list_closed', () => {
+  const {c, lookups} = composer();
+  c.requestSuggestions('jo');
+  c.activeField.activeFocus = false;
   lookups[0].cb([{name: 'A', email: 'a@x.test'}]);
   assert.deepEqual(plain(c.suggestions), []);
 });
