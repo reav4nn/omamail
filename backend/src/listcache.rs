@@ -155,7 +155,20 @@ fn write_at(path: &Path, email: &str, folder: &str, page: &Page) {
             messages: clean(&page.messages),
         },
     );
-    while store.folders.len() > MAX_FOLDERS {
+    // Long subjects and names can make a few full folders larger than
+    // `read_store` accepts, and a file it refuses would lose every folder:
+    // the least recently used ones go until the rest fits.
+    let mut text = Vec::new();
+    loop {
+        if store.folders.len() <= MAX_FOLDERS {
+            let Ok(bytes) = serde_json::to_vec(&store) else {
+                return;
+            };
+            text = bytes;
+            if text.len() as u64 <= MAX_FILE_BYTES {
+                break;
+            }
+        }
         let oldest = store
             .folders
             .iter()
@@ -165,9 +178,11 @@ fn write_at(path: &Path, email: &str, folder: &str, page: &Page) {
         let Some(oldest) = oldest else { break };
         store.folders.remove(&oldest);
     }
-    let Ok(text) = serde_json::to_vec(&store) else {
+    if text.len() as u64 > MAX_FILE_BYTES {
+        // Not even this folder alone fits: no file beats an unreadable one.
+        let _ = std::fs::remove_file(path);
         return;
-    };
+    }
     let _ = crate::config::write_private(path, &text);
 }
 
@@ -300,6 +315,29 @@ mod tests {
         fs::write(&path, br#"{"v":99,"email":"a@ex.com","folders":{}}"#).unwrap();
         assert!(read_at(&path, "a@ex.com", "INBOX").messages.is_empty());
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn long_headers_never_make_the_file_too_large_to_read_back() {
+        let dir = dir();
+        let path = dir.join("list.json");
+        // 200 rows of 500-character subjects in three-byte characters:
+        // about 330 KB a folder, so a handful of folders passes the cap.
+        let subject = "語".repeat(500);
+        let full = |first: u32| {
+            let rows = (first..first + LIMIT as u32).map(|uid| sample(uid, &subject)).collect();
+            page(rows, 9000, 1)
+        };
+        let names: Vec<String> = (1..=10).map(|i| format!("F{i}")).collect();
+        for (i, name) in names.iter().enumerate() {
+            write_at(&path, "a@ex.com", name, &full(1 + 1000 * i as u32));
+            assert!(fs::metadata(&path).unwrap().len() <= MAX_FILE_BYTES, "{name}");
+            assert_eq!(read_at(&path, "a@ex.com", name).messages.len(), LIMIT, "{name}");
+        }
+        // Only as many folders go as needed to make room.
+        let kept = read_store(&path).unwrap().folders.len();
+        assert!((2..names.len()).contains(&kept), "{kept}");
         let _ = fs::remove_dir_all(dir);
     }
 
