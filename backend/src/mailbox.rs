@@ -17,7 +17,7 @@ type Session = imap::Session<Stream>;
 
 const HEADER_FETCH: &str =
     "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE CONTENT-TYPE)])";
-const RECIPIENT_FETCH: &str = "(UID BODY.PEEK[HEADER.FIELDS (TO CC)])";
+const RECIPIENT_FETCH: &str = "(UID BODY.PEEK[HEADER.FIELDS (TO CC)]<0.4096>)";
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(45);
 /// Ending IDLE: the connection is dropped right after (see `idle`), so the
 /// DONE reply only needs a short wait, and a dead link must not cost 45 s.

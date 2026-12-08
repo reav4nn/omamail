@@ -49,12 +49,14 @@ impl Index {
 
     fn add(&mut self, people: &[Person], sent: bool) {
         for p in people {
-            let email: String = mailbox::display_text(p.email.trim())
-                .chars()
-                .take(MAX_QUERY)
-                .collect::<String>()
-                .to_lowercase();
-            if !email.contains('@') || email.contains(char::is_whitespace) || email == self.me || automated(&email) {
+            let email = mailbox::display_text(p.email.trim()).to_lowercase();
+            // Whole addresses only: "a@x.com;b@y.com" or "y@evil.com>" is
+            // header junk, and an overlong one is dropped, not clipped.
+            if email.chars().count() > MAX_QUERY
+                || email.parse::<lettre::Address>().is_err()
+                || email == self.me
+                || automated(&email)
+            {
                 continue;
             }
             if !self.entries.contains_key(&email) && self.entries.len() >= MAX_ENTRIES {
@@ -163,6 +165,21 @@ mod tests {
         i.add_sent(&[p("", "a@x.test")]);
         assert!(i.suggest("a", 6).is_empty());
         assert!(i.suggest(&"a".repeat(255), 6).is_empty());
+    }
+
+    #[test]
+    fn malformed_and_overlong_addresses_are_not_indexed() {
+        let mut i = Index::new("me@x.test");
+        for e in ["a@x.com;b@y.com", "y@evil.com>", "<z@x.com", "no at sign"] {
+            i.add_received(&[p("", e)]);
+        }
+        let long = format!("{}@x.test", "a".repeat(250));
+        i.add_received(&[p("", &long)]);
+        i.add_received(&[p("", "good@x.test")]);
+        assert_eq!(emails(i.suggest("a@", 6)), Vec::<String>::new());
+        assert_eq!(emails(i.suggest("y@", 6)), Vec::<String>::new());
+        assert_eq!(emails(i.suggest("aa", 6)), Vec::<String>::new());
+        assert_eq!(emails(i.suggest("go", 6)), ["good@x.test"]);
     }
 
     #[test]

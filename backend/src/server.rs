@@ -688,7 +688,14 @@ impl Server {
             {
                 index.add_sent(&people);
             }
-            index.add_received(&crate::listcache::senders(self.active_id(), &email));
+            // Spam and Trash senders are not people to write to.
+            let mut skip = vec![];
+            for role in ["junk", "trash"] {
+                if let Ok(Some(path)) = self.session()?.mailbox.folder_by_role(role) {
+                    skip.push(path);
+                }
+            }
+            index.add_received(&crate::listcache::senders(self.active_id(), &email, &skip));
             *lock(&self.contacts) = Some((epoch, index));
         }
         let found = lock(&self.contacts)
