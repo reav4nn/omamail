@@ -1020,6 +1020,12 @@ Item {
     })
   }
 
+  function lookupContacts(query, callback) {
+    backend.request("contacts", {query: query}, function(ok, data) {
+      callback(ok ? data : [])
+    })
+  }
+
   function discardCompose() {
     if (sending) {
       flash("Still sending…")

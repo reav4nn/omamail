@@ -23,6 +23,90 @@ Item {
     || bccField.text.length > 0 || subjectField.text !== root.draft.subject
     || bodyArea.text !== root.draft.body || files.length > 0
 
+  property var suggestions: []
+  property int activeIndex: 0
+  property int requestSeq: 0
+  property string pendingQuery: ""
+  property var activeField: null
+  readonly property bool suggestionsOpen: suggestions.length > 0
+
+  // The address being typed: text after the last comma, without leading spaces.
+  function lastToken(text) {
+    var comma = text.lastIndexOf(",")
+    var rest = text.substring(comma + 1)
+    var token = rest.replace(/^\s+/, "")
+    return {start: comma + 1 + (rest.length - token.length), token: token}
+  }
+
+  function formatPerson(person) {
+    if (!person.name) return person.email
+    var name = person.name
+    if (/[,";<>@]/.test(name)) name = "\"" + name.replace(/[\\"]/g, "\\$&") + "\""
+    return name + " <" + person.email + ">"
+  }
+
+  function applySuggestion(text, person) {
+    return text.substring(0, lastToken(text).start) + formatPerson(person) + ", "
+  }
+
+  function closeSuggestions() {
+    requestSeq += 1
+    suggestions = []
+    activeIndex = 0
+  }
+
+  // Replies for anything but the newest request are dropped.
+  function requestSuggestions(query) {
+    requestSeq += 1
+    var mine = requestSeq
+    root.app.lookupContacts(query, function(list) {
+      if (mine !== requestSeq) return
+      suggestions = list.slice(0, 6)
+      activeIndex = 0
+    })
+  }
+
+  function fieldEdited(field) {
+    activeField = field
+    var token = lastToken(field.text).token
+    if (token.length < 2) {
+      closeSuggestions()
+      debounce.stop()
+      return
+    }
+    pendingQuery = token
+    debounce.restart()
+  }
+
+  function acceptSuggestion(index) {
+    var person = suggestions[index]
+    var field = activeField
+    if (!person || !field) return
+    field.text = applySuggestion(field.text, person)
+    field.cursorPosition = field.text.length
+    closeSuggestions()
+    field.forceActiveFocus()
+  }
+
+  // True when the key was used by the list; false leaves it to the field.
+  function handleSuggestionKey(name) {
+    if (suggestions.length === 0) return false
+    if (name === "down") activeIndex = Math.min(activeIndex + 1, suggestions.length - 1)
+    else if (name === "up") activeIndex = Math.max(activeIndex - 1, 0)
+    else if (name === "tab" || name === "enter") acceptSuggestion(activeIndex)
+    else if (name === "escape") closeSuggestions()
+    else return false
+    return true
+  }
+
+  function fieldKey(event) {
+    var names = {}
+    names[Qt.Key_Down] = "down"; names[Qt.Key_Up] = "up"; names[Qt.Key_Tab] = "tab"
+    names[Qt.Key_Return] = "enter"; names[Qt.Key_Enter] = "enter"; names[Qt.Key_Escape] = "escape"
+    if ((event.modifiers & Qt.ControlModifier) === 0 && names[event.key] !== undefined)
+      event.accepted = handleSuggestionKey(names[event.key])
+  }
+
   function focusFirst() {
     if (toField.text.length === 0) toField.forceActiveFocus()
     else {
@@ -69,8 +153,15 @@ Item {
   }
   Shortcut {
     sequence: "Escape"
-    enabled: root.visible && !root.app.confirming
+    // While the list is open, Esc goes to the focused field and closes only the list.
+    enabled: root.visible && !root.app.confirming && !root.suggestionsOpen
     onActivated: root.app.discardCompose()
+  }
+
+  Timer {
+    id: debounce
+    interval: 150
+    onTriggered: root.requestSuggestions(root.pendingQuery)
   }
 
   // zenity is a GTK file chooser; it prints one path per line.
@@ -122,6 +213,9 @@ Item {
       spacing: Style.space(6)
       TextField {
         id: toField
+        onTextEdited: root.fieldEdited(toField)
+        onActiveFocusChanged: if (!activeFocus && root.activeField === toField) root.closeSuggestions()
+        Keys.onPressed: function(event) { root.fieldKey(event) }
         width: parent.width - copiesButton.width - parent.spacing
         placeholderText: "To"
         text: root.draft.to
@@ -137,6 +231,9 @@ Item {
 
     TextField {
       id: ccField
+      onTextEdited: root.fieldEdited(ccField)
+      onActiveFocusChanged: if (!activeFocus && root.activeField === ccField) root.closeSuggestions()
+      Keys.onPressed: function(event) { root.fieldKey(event) }
       visible: root.showCopies
       width: parent.width
       placeholderText: "Cc"
@@ -146,6 +243,9 @@ Item {
 
     TextField {
       id: bccField
+      onTextEdited: root.fieldEdited(bccField)
+      onActiveFocusChanged: if (!activeFocus && root.activeField === bccField) root.closeSuggestions()
+      Keys.onPressed: function(event) { root.fieldKey(event) }
       visible: root.showCopies
       width: parent.width
       placeholderText: "Bcc"
@@ -158,6 +258,66 @@ Item {
       placeholderText: "Subject"
       text: root.draft.subject
       KeyNavigation.tab: bodyArea
+    }
+  }
+
+  Rectangle {
+    id: suggestionList
+    z: 10
+    visible: root.suggestionsOpen && root.activeField !== null
+    readonly property var anchorPoint: root.activeField && root.showCopies !== undefined // re-evaluates when Cc/Bcc shifts the layout
+      ? root.activeField.mapToItem(root, 0, root.activeField.height) : Qt.point(0, 0)
+    x: anchorPoint.x
+    y: anchorPoint.y + Style.space(2)
+    width: root.activeField ? root.activeField.width : 0
+    height: rows.height + Style.space(8)
+    radius: Style.cornerRadius
+    color: Qt.tint(Commons.Color.background, Util.alpha(Commons.Color.foreground, 0.08))
+
+    Column {
+      id: rows
+      x: Style.space(4)
+      y: Style.space(4)
+      width: parent.width - Style.space(8)
+
+      Repeater {
+        model: root.suggestions
+        RowSurface {
+          required property var modelData
+          required property int index
+          width: rows.width
+          height: personText.implicitHeight + Style.space(10)
+          hasCursor: index === root.activeIndex
+          onClicked: root.acceptSuggestion(index)
+
+          Row {
+            id: personText
+            anchors.verticalCenter: parent.verticalCenter
+            x: Style.space(8)
+            width: parent.width - Style.space(16)
+            spacing: Style.space(8)
+            Text {
+              visible: modelData.name.length > 0
+              width: Math.min(implicitWidth, parent.width * 0.6)
+              elide: Text.ElideRight
+              textFormat: Text.PlainText
+              text: modelData.name
+              color: Commons.Color.foreground
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+            }
+            Text {
+              width: Math.min(implicitWidth, parent.width)
+              elide: Text.ElideRight
+              textFormat: Text.PlainText
+              text: modelData.email
+              color: root.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+          }
+        }
+      }
     }
   }
 

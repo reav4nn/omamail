@@ -43,7 +43,7 @@ and uses about 7 MB of memory.
 | Verification codes | Compose and reply | Gmail search |
 |:---:|:---:|:---:|
 | ![A sign-in code mail in Rose Pine](docs/images/code.png) | ![Replying to a mail in Gruvbox](docs/images/compose.png) | ![Search results in Kanagawa](docs/images/search.png) |
-| A new mail with a one-time code shows the code in its notification; a click copies it. | `c` to compose, `r`, `a` and `f` to reply, reply all and forward; `Ctrl+Enter` sends. | `/` searches with Gmail's own syntax, such as `from:x has:attachment`. |
+| A new mail with a one-time code shows the code in its notification; a click copies it. | `c` to compose, `r`, `a` and `f` to reply, reply all and forward; `Ctrl+Enter` sends. Addresses from your mail are suggested as you type; `Tab` or `Enter` picks one. | `/` searches with Gmail's own syntax, such as `from:x has:attachment`. |
 
 - **Part of the shell.** Built from `omarchy-shell`'s own components and theme
   tokens, so colours, font and rounding change with the theme.
