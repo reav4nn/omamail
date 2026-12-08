@@ -55,6 +55,10 @@ and uses about 7 MB of memory.
 - **Verification codes.** When a new mail carries a one-time code, the
   notification shows it and a click copies only that account’s code. Clicks for removed accounts or an unknown mailbox generation do nothing. The copy is marked
   sensitive and stays out of clipboard history.
+- **Unread in the bar.** An optional bar widget shows the total unread count
+  across your saved accounts, with one line per account in its tooltip.
+  A click opens Omamail. It reads a small file the watch service keeps up to
+  date (addresses and counts only), so it needs no polling of its own.
 - **Keyboard first.** Move with `j`/`k`, search with `/`, compose with `c`.
   See [Usage](#usage).
 - **Opens on the last list.** The newest 200 headers of each folder you
@@ -131,6 +135,12 @@ Open Omamail from the app launcher, or bind a key in
 
 ```bash
 omarchy-shell shell toggle reavann.omamail '{}'
+```
+
+To add the unread count to the bar:
+
+```bash
+omarchy bar put reavann.omamail --section right
 ```
 
 | Key | Action |

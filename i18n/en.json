@@ -1,0 +1,4 @@
+{
+  "tooltip.none": "Omamail: no unread count yet",
+  "tooltip.account": { "one": "%1: %2 unread", "other": "%1: %2 unread" }
+}
