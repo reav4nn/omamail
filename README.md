@@ -181,7 +181,7 @@ changes besides enabling the plugin.
 |---|---|
 | **Network** | `imap.gmail.com:993` and `smtp.gmail.com:465`, TLS only. A daily `git fetch` of this repository for the update check, and downloading the checksum-verified release binary from this repository during install. |
 | **Secrets** | The app password lives only in the keyring (`secret-tool`): never in argv, a file or a log. Notifications go straight to D-Bus and codes are piped to `wl-copy`, so senders, subjects and codes never appear in process arguments. |
-| **Files** | Backend in `~/.local/lib/omamail/`, account settings in `~/.config/omamail/`, image, build and update caches in `~/.cache/omamail/`, service state and saved headers in `~/.local/state/omamail/`, the window's socket in `$XDG_RUNTIME_DIR/omamail/` (only you can open it), attachments in `$XDG_DOWNLOAD_DIR` (or `~/Downloads`). |
+| **Files** | Backend in `~/.local/lib/omamail/`, account settings in `~/.config/omamail/`, image, build and update caches in `~/.cache/omamail/`, service state and saved headers in `~/.local/state/omamail/` (including `unread.json`, the INBOX unread count per account, which only you can read), the window's socket in `$XDG_RUNTIME_DIR/omamail/` (only you can open it), attachments in `$XDG_DOWNLOAD_DIR` (or `~/Downloads`). |
 | **Desktop** | Launcher entry and icon in `~/.local/share/`; `omamail-watch.service`, `omamail-update-check.service` and `.timer` in `~/.config/systemd/user/`. |
 
 How mail is handled:

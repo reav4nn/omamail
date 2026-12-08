@@ -529,6 +529,14 @@ fn announce(mailbox: &mut Mailbox, state: &mut State, new: &[Summary]) {
     notify_plain(state, &without);
 }
 
+/// INBOX is still selected right after `poll_new`. A failed count only means
+/// the widget keeps its last number.
+fn record_unread(mailbox: &mut Mailbox, state: &State, email: &str) {
+    if let Ok(n) = mailbox.unseen_in_selected() {
+        crate::unread::record(&state.account, email, n);
+    }
+}
+
 fn check(mailbox: &mut Mailbox, state: &mut State, email: &str) -> Result<(), MailError> {
     if state.prune_codes(now_secs()) {
         save_state(state);
@@ -542,6 +550,7 @@ fn check(mailbox: &mut Mailbox, state: &mut State, email: &str) -> Result<(), Ma
         state.last_uid = new.uidnext.saturating_sub(1);
         state.codes.clear();
         save_state(state);
+        record_unread(mailbox, state, email);
         return Ok(());
     }
     // Every UID below the SELECT's UIDNEXT existed then and was just fetched
@@ -552,6 +561,7 @@ fn check(mailbox: &mut Mailbox, state: &mut State, email: &str) -> Result<(), Ma
         state.last_uid = last_uid;
         save_state(state);
     }
+    record_unread(mailbox, state, email);
     if !new.messages.is_empty() {
         announce(mailbox, state, &new.messages);
     }

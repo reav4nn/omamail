@@ -979,6 +979,11 @@ impl Mailbox {
         self.run(|mb| mb.status(&path, "UNSEEN"))
     }
 
+    /// Number of unseen messages in the mailbox selected right now.
+    pub fn unseen_in_selected(&mut self) -> MailResult<u32> {
+        self.run(|mb| Ok(mb.session()?.uid_search("UNSEEN")?.len() as u32))
+    }
+
     pub fn folder_by_role(&mut self, role: &str) -> MailResult<Option<String>> {
         if self.folders.is_none() {
             self.folders(false)?;
