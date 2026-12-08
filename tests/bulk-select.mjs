@@ -135,3 +135,41 @@ test('ctrl_a_marks_every_loaded_row_only_in_the_mail_phase', () => {
   assert.equal(q.handleKey({key: 2, modifiers: 4}), false);
   assert.deepEqual([...q.marked], []);
 });
+
+function opened(p) {
+  const picked = [];
+  const real = p.select;
+  p.select = i => { picked.push(i); return real(i); };
+  return picked;
+}
+
+test('bulk_move_reselects_the_row_that_takes_the_removed_one_place', () => {
+  const {p, requests} = wire([10, 11, 12, 13, 14, 15], {cursor:2, selectedUid:12});
+  p.marked = [10, 11, 12];
+  p.moveCurrent('all');
+  requests[0].cb(true, {undo: 1});
+  assert.equal(p.selectedUid, 13);
+  assert.equal(p.cursor, 0);
+});
+
+test('bulk_move_keeps_the_selection_when_it_was_not_moved', () => {
+  const {p, requests} = wire([10, 11, 12, 13], {cursor:3, selectedUid:13});
+  p.marked = [10, 11];
+  p.moveCurrent('all');
+  requests[0].cb(true, {undo: 1});
+  assert.equal(p.selectedUid, 13);
+  assert.equal(p.cursor, 1);
+});
+
+test('bulk_move_reply_after_a_folder_change_opens_nothing', () => {
+  const {p, requests} = wire([10, 11, 12]);
+  p.marked = [10, 11];
+  p.moveCurrent('all');
+  p.selectFolder('Sent');
+  p.messages.list.push(row(50), row(51));
+  const picked = opened(p);
+  requests[0].cb(true, {undo: 1});
+  assert.equal(picked.length, 0);
+  assert.equal(p.selectedUid, -1);
+  assert.deepEqual(p.messages.list.map(r => r.uid), [50, 51]);
+});

@@ -824,6 +824,14 @@ Item {
     backend.request("move", { folder: path, uids: uids, to: role, uidvalidity: generationFor(path, uids[0]) }, function(ok, data, code) {
       if (!ok) return handleError(data, code)
       var unseen = 0, gone = 0
+      var selIndex = selectedUid >= 0 ? indexOfUid(selectedUid) : -1
+      var above = 0, lostSelected = false
+      for (var k = 0; k < rows.length; k++) {
+        var at = rowFor(path, rows[k].uid)
+        if (at < 0 || selIndex < 0) continue
+        if (at < selIndex) above++
+        else if (at === selIndex) lostSelected = true
+      }
       for (var i = 0; i < rows.length; i++) {
         if (view && view.uid === rows[i].uid && viewFolder === path) view = null
         var index = rowFor(path, rows[i].uid)
@@ -836,7 +844,7 @@ Item {
       total = Math.max(0, total - gone)
       if (unseen > 0) adjustUnread(path, -unseen)
       marked = marked.filter(function(u) { return uids.indexOf(u) < 0 })
-      if (selectedUid < 0 && messages.count > 0) select(Math.min(cursor < 0 ? 0 : cursor, messages.count - 1))
+      if (lostSelected) select(Math.min(selIndex - above, messages.count - 1))
       else syncCursor()
       var n = messageCount(rows.length)
       var done = role === "trash" ? "Moved " + n + " to Trash" : role === "all" ? "Archived " + n : "Moved " + n + " to Inbox"
