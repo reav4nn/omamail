@@ -156,7 +156,7 @@ omarchy bar put reavann.omamail --section right
 | `#`, `Delete` | Move to Trash |
 | `s` | Star |
 | `u` | Toggle read |
-| `x` | Mark or unmark the message for a bulk action |
+| `x` | Mark or unmark the message; while any are marked, `e`, `#`/`Delete`, `s` and `u` act on every marked message |
 | `Ctrl+A` | Mark every loaded message |
 | `i` | Load remote images |
 | `z` | Undo the last archive or move (while the status bar offers it) |
