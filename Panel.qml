@@ -471,6 +471,8 @@ Item {
       var oldest = uidRange(rows).lo
       var overlaps = rows.length > 0 && messages.count > 0 && oldest <= uidRange(loadedRows()).hi
       var sameMailbox = shownValidity !== 0 && data.uidvalidity === shownValidity
+      // A rebuilt mailbox reuses UIDs: marks from the old one mean other mail.
+      if (shownValidity !== 0 && data.uidvalidity && data.uidvalidity !== shownValidity) marked = []
       var shownHi = messages.count > 0 && sameMailbox && !searching ? uidRange(loadedRows()).hi : -1
       if (!searching && !reset && confirmed && overlaps && sameMailbox) {
         for (var j = 0; j < messages.count; j++) {
@@ -903,7 +905,8 @@ Item {
     if (role === "all" && fromRole !== "inbox" && fromRole !== "") return
     if (role === "trash" && fromRole === "trash") return
     if (role === "inbox" && fromRole !== "trash" && fromRole !== "junk") return
-    if (refuseStaleRow(false)) return
+    // A marked batch waits for the live list even with a message open.
+    if (refuseStaleRow(rows.length > 0)) return
     if (rows.length > 0) return bulkMove(role, rows)
     var i = rowFor(t.folder, t.uid)
     var wasUnseen = i >= 0 && !messages.get(i).seen

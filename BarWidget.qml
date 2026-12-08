@@ -14,7 +14,7 @@ BarWidget {
   implicitHeight: button.implicitHeight
 
   // What the file says. total and accounts follow it until something assigns
-  // them directly (omarchy agent look --set does).
+  // them directly, as a preview may.
   property int fileTotal: 0
   property var fileAccounts: []
   property int total: fileTotal

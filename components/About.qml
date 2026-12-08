@@ -23,7 +23,7 @@ Item {
     { label: "Plugin", value: root.app.pluginId },
     { label: "License", value: "MIT" },
     { label: "Account", value: root.app.email },
-    { label: "Marking", value: "x marks a message, Ctrl+A marks all; e # s u then act on every marked one" }
+    { label: "Marking", value: "x marks · Ctrl+A marks all · e # s u act on marks" }
   ]
 
   signal closed()

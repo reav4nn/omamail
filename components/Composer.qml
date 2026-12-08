@@ -30,9 +30,9 @@ Item {
   property var activeField: null
   readonly property bool suggestionsOpen: suggestions.length > 0
 
-  // The address being typed: text after the last comma, without leading spaces.
+  // The address being typed: text after the last comma or semicolon, without leading spaces.
   function lastToken(text) {
-    var comma = text.lastIndexOf(",")
+    var comma = Math.max(text.lastIndexOf(","), text.lastIndexOf(";"))
     var rest = text.substring(comma + 1)
     var token = rest.replace(/^\s+/, "")
     return {start: comma + 1 + (rest.length - token.length), token: token}

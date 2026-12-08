@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // A clickable full-width row painted with the shell's shared state tokens,
 // so hover and selection look exactly like Omarchy's own panels.
@@ -23,6 +24,16 @@ Rectangle {
     : hot ? Style.hoverFill
     : "transparent"
   Behavior on color { ColorAnimation { duration: 90 } }
+
+  // Marked rows also show on the cursor row, where the fill is already taken.
+  Rectangle {
+    visible: root.marked
+    anchors.left: parent.left
+    anchors.top: parent.top
+    anchors.bottom: parent.bottom
+    width: Style.space(3)
+    color: Commons.Color.accent
+  }
 
   MouseArea {
     id: mouse

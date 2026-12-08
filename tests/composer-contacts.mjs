@@ -27,6 +27,9 @@ test('last_token', () => {
   const {c} = composer();
   assert.deepEqual(plain(c.lastToken('a@x.test, Jo')), {start: 10, token: 'Jo'});
   assert.deepEqual(plain(c.lastToken('jo')), {start: 0, token: 'jo'});
+  assert.deepEqual(plain(c.lastToken('a@x.test; Jo')), {start: 10, token: 'Jo'});
+  assert.deepEqual(plain(c.lastToken('a@x.test, b@x.test;Jo')), {start: 19, token: 'Jo'});
+  assert.equal(c.applySuggestion('a@x.test; Jo', {name: '', email: 'jo@x.test'}), 'a@x.test; jo@x.test, ');
 });
 
 test('apply_replaces_only_the_last_token', () => {

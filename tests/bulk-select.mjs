@@ -173,3 +173,19 @@ test('bulk_move_reply_after_a_folder_change_opens_nothing', () => {
   assert.equal(p.selectedUid, -1);
   assert.deepEqual(p.messages.list.map(r => r.uid), [50, 51]);
 });
+
+test('marks_are_cleared_when_the_mailbox_generation_changes', () => {
+  const {p, requests} = wire();
+  p.marked = [11];
+  p.loadList(false);
+  requests.pop().cb(true, {messages:[10, 11].map(uid => ({uid, from:[], subject:'s', timestamp:100 - uid, seen:true, flagged:false, attachment:false})), total:2, uidvalidity:2});
+  assert.deepEqual([...p.marked], []);
+});
+
+test('bulk_move_on_a_saved_list_sends_nothing', () => {
+  const {p, requests} = wire([10, 11, 12], {listLive:false, view:{uid:11}, viewFolder:'INBOX', flash(){}});
+  p.marked = [10, 12];
+  p.moveCurrent('all');
+  assert.deepEqual(requests.filter(r => r.cmd === 'move'), []);
+  assert.deepEqual([...p.marked], [10, 12]);
+});
