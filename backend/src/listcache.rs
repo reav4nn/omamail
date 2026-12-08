@@ -138,6 +138,24 @@ fn read_at(path: &Path, email: &str, folder: &str) -> Page {
     }
 }
 
+/// Every sender in the saved headers of every folder, for address
+/// suggestions. Read back like the list is: validated, then sanitized.
+pub fn senders(id: &str, email: &str) -> Vec<Person> {
+    senders_at(&path(id), email)
+}
+
+fn senders_at(path: &Path, email: &str) -> Vec<Person> {
+    let Some(store) = read_store(path).filter(|s| s.email == email) else {
+        return vec![];
+    };
+    store
+        .folders
+        .values()
+        .flat_map(|f| clean(&f.messages))
+        .flat_map(|m| m.from)
+        .collect()
+}
+
 fn write_at(path: &Path, email: &str, folder: &str, page: &Page) {
     let mut store = read_store(path)
         .filter(|s| s.email == email)
@@ -281,6 +299,21 @@ mod tests {
         );
         assert!(read_at(&path, "a@ex.com", "INBOX").messages.is_empty());
         assert_eq!(read_at(&path, "b@ex.com", "INBOX").messages[0].uid, 4);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn senders_come_from_every_folder_of_this_account_only() {
+        let dir = dir();
+        let path = dir.join("list.json");
+        write_at(&path, "a@ex.com", "INBOX", &page(vec![sample(1, "x")], 1, 1));
+        let mut other = sample(2, "y");
+        other.from[0].email = "bob@ex.com".into();
+        write_at(&path, "a@ex.com", "Work", &page(vec![other], 1, 1));
+        let mut got: Vec<String> = senders_at(&path, "a@ex.com").into_iter().map(|p| p.email).collect();
+        got.sort();
+        assert_eq!(got, ["ada@ex.com", "bob@ex.com"]);
+        assert!(senders_at(&path, "b@ex.com").is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 

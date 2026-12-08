@@ -1,5 +1,6 @@
 mod accounts;
 mod config;
+mod contacts;
 #[cfg(feature = "demo")]
 mod demo;
 mod images;

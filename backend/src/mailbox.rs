@@ -17,6 +17,7 @@ type Session = imap::Session<Stream>;
 
 const HEADER_FETCH: &str =
     "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE CONTENT-TYPE)])";
+const RECIPIENT_FETCH: &str = "(UID BODY.PEEK[HEADER.FIELDS (TO CC)])";
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(45);
 /// Ending IDLE: the connection is dropped right after (see `idle`), so the
 /// DONE reply only needs a short wait, and a dead link must not cost 45 s.
@@ -982,6 +983,27 @@ impl Mailbox {
     /// Number of unseen messages in the mailbox selected right now.
     pub fn unseen_in_selected(&mut self) -> MailResult<u32> {
         self.run(|mb| Ok(mb.session()?.uid_search("UNSEEN")?.len() as u32))
+    }
+
+    /// The To and Cc people of the newest `limit` messages in `path`, for
+    /// address suggestions. Nothing is kept: the caller holds them in memory.
+    pub fn recent_recipients(&mut self, path: &str, limit: u32) -> MailResult<Vec<Person>> {
+        self.run(|mb| {
+            mb.select(path, true)?;
+            if mb.exists == 0 || limit == 0 {
+                return Ok(vec![]);
+            }
+            let lo = mb.exists.saturating_sub(limit - 1).max(1);
+            let fetches = mb.session()?.fetch(format!("{lo}:*"), RECIPIENT_FETCH)?;
+            let mut out = vec![];
+            for fetch in fetches.iter() {
+                if let Some(m) = MessageParser::new().parse_headers(fetch.header().unwrap_or_default()) {
+                    out.extend(people(m.to()));
+                    out.extend(people(m.cc()));
+                }
+            }
+            Ok(out)
+        })
     }
 
     pub fn folder_by_role(&mut self, role: &str) -> MailResult<Option<String>> {

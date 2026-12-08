@@ -216,6 +216,10 @@ struct Server {
     /// window offers it for a few seconds, like Gmail.
     undo: Option<Undo>,
     undo_seq: u64,
+    /// Address suggestions for the composer, built on first use for the
+    /// account of `epoch`. Memory only; shared with the send thread, which
+    /// adds the recipients of a message once it went out.
+    contacts: Arc<Mutex<Option<(u64, crate::contacts::Index)>>>,
 }
 
 /// Messages moved into `folder` as `uids`, and where they came from.
@@ -255,6 +259,7 @@ impl Server {
         self.raw_cache.clear();
         self.deferred_seen = None;
         self.undo = None;
+        *lock(&self.contacts) = None;
     }
 
     fn session(&mut self) -> Result<&mut Session, Failure> {
@@ -441,6 +446,7 @@ impl Server {
     fn dispatch(&mut self, cmd: &str, req: &Value) -> Reply {
         match cmd {
             "login" | "select" | "remove" => self.change_account(cmd, req),
+            "contacts" => self.contacts(req),
             "folders" => self
                 .session()
                 .and_then(|s| Ok(json!(s.mailbox.folders(true)?))),
@@ -667,6 +673,31 @@ impl Server {
         None
     }
 
+    /// Up to six addresses for what the composer has typed. The index is
+    /// built from recent Sent recipients and the saved senders the first time
+    /// it is asked for, and again after the account changes.
+    fn contacts(&mut self, req: &Value) -> Reply {
+        let query = req.get("query").and_then(Value::as_str).unwrap_or_default();
+        let epoch = self.epoch;
+        if !matches!(&*lock(&self.contacts), Some((e, _)) if *e == epoch) {
+            let email = self.session()?.account.email.clone();
+            let mut index = crate::contacts::Index::new(&email);
+            let sent = self.session()?.mailbox.folder_by_role("sent").ok().flatten();
+            if let Some(sent) = sent
+                && let Ok(people) = self.session()?.mailbox.recent_recipients(&sent, CONTACT_SCAN)
+            {
+                index.add_sent(&people);
+            }
+            index.add_received(&crate::listcache::senders(self.active_id(), &email));
+            *lock(&self.contacts) = Some((epoch, index));
+        }
+        let found = lock(&self.contacts)
+            .as_ref()
+            .map(|(_, i)| i.suggest(query, 6))
+            .unwrap_or_default();
+        Ok(json!(found))
+    }
+
     /// Sending runs on its own thread so the window stays usable meanwhile;
     /// it answers the request itself and returns None here.
     fn send(&mut self, req: &Value) -> Option<Reply> {
@@ -694,16 +725,51 @@ impl Server {
         };
         let out = self.out.clone();
         let sending = self.sending.clone();
+        let contacts = Arc::clone(&self.contacts);
+        let epoch = self.epoch;
         sending.store(true, Ordering::Release);
         std::thread::spawn(move || {
             let reply = match send::send(&account, &password, &outgoing, forwarded) {
-                Ok(()) => json!({"id": id, "ok": true, "data": null}),
+                Ok(()) => {
+                    remember_recipients(&contacts, epoch, &outgoing);
+                    json!({"id": id, "ok": true, "data": null})
+                }
                 Err(e) => json!({"id": id, "ok": false, "code": "error", "error": e}),
             };
             sending.store(false, Ordering::Release);
             out.emit(&reply);
         });
         None
+    }
+}
+
+/// Recipients scanned in the Sent folder when the suggestions are built.
+const CONTACT_SCAN: u32 = 500;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Adds who a sent message went to, when the suggestions already exist for
+/// the account it was sent from.
+fn remember_recipients(
+    contacts: &Mutex<Option<(u64, crate::contacts::Index)>>,
+    epoch: u64,
+    out: &Outgoing,
+) {
+    let people: Vec<crate::mailbox::Person> = [&out.to, &out.cc, &out.bcc]
+        .into_iter()
+        .filter_map(|field| send::parse_recipients(field).ok())
+        .flatten()
+        .map(|m| crate::mailbox::Person {
+            name: m.name.unwrap_or_default(),
+            email: m.email.to_string(),
+        })
+        .collect();
+    if let Some((e, index)) = lock(contacts).as_mut()
+        && *e == epoch
+    {
+        index.add_sent(&people);
     }
 }
 
@@ -1098,7 +1164,7 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
             };
             Ok((panel, Server { out: worker_out.clone(), session: None, accounts, boot, epoch: 0,
                 credential_error: String::new(), sending, images: vec![],
-                raw_cache: VecDeque::new(), pending: Arc::clone(&queued), deferred_seen: None, undo: None, undo_seq: 0 }))
+                raw_cache: VecDeque::new(), pending: Arc::clone(&queued), deferred_seen: None, undo: None, undo_seq: 0, contacts: Arc::new(Mutex::new(None)) }))
         });
         let (_panel, mut server) = match init {
             Ok(s) => s,

@@ -251,6 +251,14 @@ pub fn dispatch(req: &Value, email: &str) -> Result<Value, String> {
     let uid = req.get("uid").and_then(Value::as_u64).unwrap_or(0) as u32;
     match cmd {
         "folders" => Ok(json!(folders())),
+        "contacts" => {
+            let query = req.get("query").and_then(Value::as_str).unwrap_or_default();
+            let mut index = crate::contacts::Index::new(email);
+            for m in INBOX {
+                index.add_received(&[person(m.from)]);
+            }
+            Ok(json!(index.suggest(query, 6)))
+        }
         "unread" => Ok(json!(
             folders()
                 .iter()
@@ -335,5 +343,13 @@ mod tests {
             );
         }
         assert_eq!(page["messages"].as_array().unwrap().len(), INBOX.len());
+    }
+
+    #[test]
+    fn contacts_come_from_the_sample_senders() {
+        let ask = |q: &str| dispatch(&json!({"cmd": "contacts", "query": q}), ME.1).unwrap();
+        assert_eq!(ask("a"), json!([]));
+        assert_eq!(ask("may")[0]["email"], "maya@studio.example");
+        assert_eq!(ask("no-r"), json!([]), "no-reply senders are never suggested");
     }
 }
