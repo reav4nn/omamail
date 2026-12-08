@@ -156,11 +156,13 @@ omarchy bar put reavann.omamail --section right
 | `#`, `Delete` | Move to Trash |
 | `s` | Star |
 | `u` | Toggle read |
+| `x` | Mark or unmark the message for a bulk action |
+| `Ctrl+A` | Mark every loaded message |
 | `i` | Load remote images |
 | `z` | Undo the last archive or move (while the status bar offers it) |
 | `R` | Refresh |
 | `?` | About: version, author, source and license |
-| `Esc` | Clear search, then close |
+| `Esc` | Clear marks, then the search, then close |
 | `Ctrl+Enter` | Send (composer) |
 
 ## Updates

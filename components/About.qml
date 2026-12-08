@@ -22,7 +22,8 @@ Item {
     { label: "Issues", value: "Report a bug or ask for a feature", link: root.repo + "/issues" },
     { label: "Plugin", value: root.app.pluginId },
     { label: "License", value: "MIT" },
-    { label: "Account", value: root.app.email }
+    { label: "Account", value: root.app.email },
+    { label: "Marking", value: "x marks a message, Ctrl+A marks all; e # s u then act on every marked one" }
   ]
 
   signal closed()

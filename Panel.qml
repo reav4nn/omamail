@@ -167,6 +167,9 @@ Item {
   property string pendingSelectFolder: ""
   property int pendingSelectValidity: 0
   property bool aboutOpen: false
+  // UIDs of the rows marked for a bulk action, in the folder shown. Always
+  // reassigned, never edited in place, so the rows repaint.
+  property var marked: []
   property string version: ""
 
   // `undo`: offer that move back for as long as the message shows.
@@ -205,7 +208,7 @@ Item {
   function resetMailbox() {
     openTimer.stop(); statusTimer.stop()
     ++listToken; dropView(); viewFolder = ""; viewValidity = 0; currentFlagged = false
-    messages.clear(); folders = []; folder = "INBOX"; setQuery("")
+    messages.clear(); marked = []; folders = []; folder = "INBOX"; setQuery("")
     loadingList = false; loadingMore = false; listError = ""; listValidity = 0; listLive = false
     syncStage = ""; syncNote = ""; freshAbove = -1; preview = null; warm = []
     total = 0; selectedUid = -1; cursor = -1; refreshPending = false
@@ -330,6 +333,7 @@ Item {
     // or the first paint, starts from the saved headers.
     var keep = path === folder && query.length === 0 && messages.count > 0
     folder = path
+    marked = []
     setQuery("")
     dropView()
     loadList(!keep)
@@ -399,6 +403,7 @@ Item {
       }
     }
     if (messages.count > rows.length) messages.remove(rows.length, messages.count - rows.length)
+    pruneMarks()
   }
 
   function syncCursor() {
@@ -419,6 +424,7 @@ Item {
     var fromServer = false
     if (reset) {
       pendingSelectUid = -1
+      marked = []
       messages.clear()
       total = 0
       selectedUid = -1
@@ -600,6 +606,7 @@ Item {
     if (uid) fetchMessage(path, uid, false, validity)
     if (force || path !== folder || messages.count === 0) {
       folder = path
+      marked = []
       setQuery("")
       loadList(true)
     }
@@ -732,7 +739,119 @@ Item {
     }
   }
 
+  // ---- marks (bulk actions) ------------------------------------------------
+  function isMarked(uid) {
+    return marked.indexOf(uid) >= 0
+  }
+
+  // Marks never outlive their rows: whatever a refresh dropped is unmarked.
+  function pruneMarks() {
+    if (marked.length === 0) return
+    var keep = []
+    for (var i = 0; i < marked.length; i++) if (indexOfUid(marked[i]) >= 0) keep.push(marked[i])
+    if (keep.length !== marked.length) marked = keep
+  }
+
+  function toggleMark() {
+    if (cursor < 0 || cursor >= messages.count) return
+    var uid = messages.get(cursor).uid
+    if (isMarked(uid)) marked = marked.filter(function(u) { return u !== uid })
+    else marked = marked.concat([uid])
+  }
+
+  function markAll() {
+    var all = []
+    for (var i = 0; i < messages.count; i++) all.push(messages.get(i).uid)
+    marked = all
+  }
+
+  function clearMarks() {
+    if (marked.length > 0) marked = []
+  }
+
+  // The marked rows still in the list, with their state when the action began.
+  function markedRows() {
+    var rows = []
+    for (var i = 0; i < marked.length; i++) {
+      var index = indexOfUid(marked[i])
+      if (index >= 0) rows.push({ uid: marked[i], seen: messages.get(index).seen, flagged: messages.get(index).flagged })
+    }
+    return rows
+  }
+
+  function uidsOf(rows) {
+    return rows.map(function(r) { return r.uid })
+  }
+
+  function messageCount(n) {
+    return n + (n === 1 ? " message" : " messages")
+  }
+
+  function bulkSeen(rows) {
+    var on = rows.some(function(r) { return !r.seen })
+    var path = folder
+    backend.request("flag", { folder: path, uids: uidsOf(rows), flag: "seen", on: on, uidvalidity: generationFor(path, rows[0].uid) }, function(ok, data, code) {
+      if (!ok) return handleError(data, code)
+      var changed = 0
+      for (var i = 0; i < rows.length; i++) {
+        var index = rowFor(path, rows[i].uid)
+        if (index >= 0 && messages.get(index).seen !== on) {
+          messages.setProperty(index, "seen", on)
+          changed++
+        }
+      }
+      if (changed > 0) adjustUnread(path, on ? -changed : changed)
+      flash("Marked " + rows.length + (on ? " as read" : " as unread"))
+    })
+  }
+
+  function bulkStar(rows) {
+    var on = !rows.every(function(r) { return r.flagged })
+    var path = folder
+    backend.request("flag", { folder: path, uids: uidsOf(rows), flag: "flagged", on: on, uidvalidity: generationFor(path, rows[0].uid) }, function(ok, data, code) {
+      if (!ok) return handleError(data, code)
+      for (var i = 0; i < rows.length; i++) {
+        var index = rowFor(path, rows[i].uid)
+        if (index >= 0) messages.setProperty(index, "flagged", on)
+        if (view && view.uid === rows[i].uid && viewFolder === path) currentFlagged = on
+      }
+    })
+  }
+
+  function bulkMove(role, rows) {
+    var path = folder
+    var uids = uidsOf(rows)
+    backend.request("move", { folder: path, uids: uids, to: role, uidvalidity: generationFor(path, uids[0]) }, function(ok, data, code) {
+      if (!ok) return handleError(data, code)
+      var unseen = 0, gone = 0
+      for (var i = 0; i < rows.length; i++) {
+        if (view && view.uid === rows[i].uid && viewFolder === path) view = null
+        var index = rowFor(path, rows[i].uid)
+        if (index < 0) continue
+        messages.remove(index)
+        gone++
+        if (!rows[i].seen) unseen++
+        if (selectedUid === rows[i].uid) selectedUid = -1
+      }
+      total = Math.max(0, total - gone)
+      if (unseen > 0) adjustUnread(path, -unseen)
+      marked = marked.filter(function(u) { return uids.indexOf(u) < 0 })
+      if (selectedUid < 0 && messages.count > 0) select(Math.min(cursor < 0 ? 0 : cursor, messages.count - 1))
+      else syncCursor()
+      var n = messageCount(rows.length)
+      var done = role === "trash" ? "Moved " + n + " to Trash" : role === "all" ? "Archived " + n : "Moved " + n + " to Inbox"
+      var undo = data && data.undo ? data.undo : 0
+      flash(undo ? done + " · z to undo" : done, undo)
+    })
+  }
+
   function toggleSeen() {
+    if (marked.length > 0) {
+      var rows = markedRows()
+      if (rows.length === 0) { marked = []; return }
+      if (refuseStaleRow(true)) return
+      return bulkSeen(rows)
+    }
     var t = target()
     if (!t || refuseStaleRow(true)) return
     var i = rowFor(t.folder, t.uid)
@@ -749,6 +868,12 @@ Item {
   }
 
   function toggleStar() {
+    if (marked.length > 0) {
+      var rows = markedRows()
+      if (rows.length === 0) { marked = []; return }
+      if (refuseStaleRow(true)) return
+      return bulkStar(rows)
+    }
     var t = target()
     if (!t || refuseStaleRow(true)) return
     var i = rowFor(t.folder, t.uid)
@@ -762,13 +887,16 @@ Item {
   }
 
   function moveCurrent(role) {
-    var t = target()
+    var rows = marked.length > 0 ? markedRows() : []
+    if (marked.length > 0 && rows.length === 0) { marked = []; return }
+    var t = rows.length > 0 ? { folder: folder, uid: rows[0].uid } : target()
     if (!t) return
     var fromRole = roleOf(t.folder)
     if (role === "all" && fromRole !== "inbox" && fromRole !== "") return
     if (role === "trash" && fromRole === "trash") return
     if (role === "inbox" && fromRole !== "trash" && fromRole !== "junk") return
     if (refuseStaleRow(false)) return
+    if (rows.length > 0) return bulkMove(role, rows)
     var i = rowFor(t.folder, t.uid)
     var wasUnseen = i >= 0 && !messages.get(i).seen
     backend.request("move", { folder: t.folder, uids: [t.uid], to: role, uidvalidity: generationFor(t.folder, t.uid) }, function(ok, data, code) {
@@ -941,6 +1069,10 @@ Item {
       if (event.key === Qt.Key_Escape && phase !== "mail") { requestClose(); return true }
       return false
     }
+    if (event.key === Qt.Key_A && (event.modifiers & Qt.ControlModifier) && !(event.modifiers & (Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier))) {
+      markAll()
+      return true
+    }
     // Leave Ctrl/Alt/Super combinations to the system and text fields.
     if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return false
     var shift = event.modifiers & Qt.ShiftModifier
@@ -978,11 +1110,13 @@ Item {
     case Qt.Key_Delete: moveCurrent("trash"); return true
     case Qt.Key_S: toggleStar(); return true
     case Qt.Key_U: toggleSeen(); return true
+    case Qt.Key_X: toggleMark(); return true
     case Qt.Key_I: loadImages(); return true
     case Qt.Key_Z: undoLast(); return true
     case Qt.Key_Question: showAbout(); return true
     case Qt.Key_Escape:
-      if (query.length > 0) search("")
+      if (marked.length > 0) clearMarks()
+      else if (query.length > 0) search("")
       else requestClose()
       return true
     }
@@ -1222,7 +1356,9 @@ Item {
           color: mailApp.hoveredLink.length > 0 ? Commons.Color.accent : Commons.Color.foreground
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
-          text: mailApp.hoveredLink.length > 0 ? mailApp.hoveredLink : mailApp.status
+          text: mailApp.hoveredLink.length > 0 ? mailApp.hoveredLink
+            : mailApp.status.length > 0 ? mailApp.status
+            : mailApp.marked.length > 0 ? mailApp.marked.length + " selected" : ""
 
           MouseArea {
             anchors.fill: parent
