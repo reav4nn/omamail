@@ -33,7 +33,9 @@ function panel() {
     accountId:'A', email:'a@example.test', draft:{owner:'A',from:'a@example.test'},
     backend:{session:'one',request:(cmd,args,cb)=>(cmd==='settings'?settingsLoads:requests).push({cmd,args,cb})},
     pollTimer:{restart(){}},openTimer:{stop(){}},statusTimer:{stop(){},restart(){}},messages:{count:0,clear(){}},folders:[1],listToken:4,viewToken:3,
-    Qt:{callLater(){}}, listLoader:{item:null},confirmDialog:{},keySink:{forceActiveFocus(){}}, composerLoader:{item:{focusFirst(){}}}});
+    Qt:{callLater(){}}, listLoader:{item:null},confirmDialog:{},keySink:{forceActiveFocus(){}}, composerLoader:{item:{focusFirst(){}}},
+    settings:{markRead:'open',remoteImages:'ask',openOnMove:true,signatures:{}}, settingsLoaded:true, markPending:null,
+    markTimer:{stop(){},restart(){}}, Fmt:{markOnOpen:m=>m==='open'}});
   p.mailApp=p; return {p,requests,settingsLoads};
 }
 

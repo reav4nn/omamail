@@ -18,11 +18,17 @@ Item {
   // Reading mode: every mail in one type system, whatever its sender
   // designed. Text in a proportional face (the theme's face is for code
   // and the window around the mail), three sizes, left-aligned, and the
-  // small print at the end set small and quiet.
-  readonly property string readingFamily: Qt.fontFamilies().indexOf("Noto Sans") >= 0 ? "Noto Sans" : "Sans Serif"
-  readonly property int readingSize: Math.round(Style.font.body * 1.25)
-  readonly property int titleSize: Math.round(Style.font.body * 1.67)
-  readonly property int smallSize: Math.max(11, Style.font.body - 1)
+  // small print at the end set small and quiet. Face, size and line
+  // spacing come from the settings; the title and the small print keep
+  // their place relative to the text.
+  readonly property var reading: app.settings.reading
+  readonly property string readingFamily: Fmt.readingFamilyFor(reading.font, Qt.fontFamilies())
+  readonly property real readingScale: Fmt.readingScale(reading.size)
+  readonly property real zoom: readingScale / 1.25
+  readonly property int readingSize: Math.round(Style.font.body * readingScale)
+  readonly property int titleSize: Math.round(Style.font.body * 1.67 * zoom)
+  readonly property int smallSize: Math.max(11, Math.round(Style.font.body * zoom) - 1)
+  readonly property int lineHeight: Fmt.lineHeight(reading.spacing)
   readonly property var preview: app.preview
   // The placeholder waits a moment, so a body already in memory never
   // flashes it.
@@ -59,8 +65,8 @@ Item {
   readonly property string css: "<style>"
     + "a { color: " + Fmt.cssColor(linkColor) + "; text-decoration: none; }"
     + " a.u { text-decoration: underline; }"
-    + " p { margin-top: 0px; margin-bottom: 10px; line-height: 150%; }"
-    + " div, li { line-height: 150%; }"
+    + " p { margin-top: 0px; margin-bottom: 10px; line-height: " + lineHeight + "%; }"
+    + " div, li { line-height: " + lineHeight + "%; }"
     + " h3 { font-size: " + Math.round(readingSize * 1.3) + "px; margin-top: 4px; margin-bottom: 10px; }"
     + " h4 { font-size: " + readingSize + "px; margin-top: 2px; margin-bottom: 6px; }"
     // The one blank the sanitizer leaves between cards and sections: a
@@ -86,6 +92,7 @@ Item {
     horizontalAlignment: Text.AlignHCenter
     wrapMode: Text.WordWrap
     text: root.app.viewError.length > 0 ? root.app.viewError
+      : !root.app.settings.openOnMove && root.app.cursor >= 0 ? "Enter to open"
       : "Select a message"
     color: root.app.viewError.length > 0 ? Commons.Color.urgent : root.muted
     font.family: Style.font.family

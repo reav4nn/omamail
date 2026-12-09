@@ -181,6 +181,12 @@ Item {
   property string version: ""
   // The backend's normalized settings.json; the defaults until it answers.
   property var settings: KeyTable.defaultSettings()
+  // Until the backend has answered, an open neither marks the message read
+  // nor fetches its images: the user's choice is not known yet.
+  property bool settingsLoaded: false
+  // {folder, uid}: the open message, unread, that is to be marked read once
+  // the settings allow it (later, after a delay, or now they are known).
+  property var markPending: null
 
   // `undo`: offer that move back for as long as the message shows.
   function flash(text, undo) {
@@ -216,13 +222,13 @@ Item {
   }
 
   function resetMailbox() {
-    openTimer.stop(); statusTimer.stop()
+    openTimer.stop(); statusTimer.stop(); markTimer.stop()
     ++listToken; dropView(); viewFolder = ""; viewValidity = 0; currentFlagged = false
     messages.clear(); marked = []; folders = []; folder = "INBOX"; setQuery("")
     loadingList = false; loadingMore = false; listError = ""; listValidity = 0; listLive = false
     syncStage = ""; syncNote = ""; freshAbove = -1; preview = null; warm = []
     total = 0; selectedUid = -1; cursor = -1; refreshPending = false
-    undoId = 0; pendingSelectUid = -1; pendingSelectFolder = ""; pendingSelectValidity = 0
+    undoId = 0; pendingSelectUid = -1; pendingSelectFolder = ""; pendingSelectValidity = 0; markPending = null
     status = ""; hoveredLink = ""; aboutOpen = false; confirming = false; confirmAction = null
   }
 
@@ -240,17 +246,27 @@ Item {
   }
 
   // ---- settings ------------------------------------------------------------
-  // A failed read keeps what the window has.
+  // A failed read keeps what the window has (the defaults, the first time:
+  // 1.5.1's behaviour, as with no settings file).
   function loadSettings() {
     backend.request("settings", {}, function(ok, data) {
       if (ok && data && typeof data === "object") settings = data
+      settingsKnown()
     })
+  }
+
+  // The first answer decides about a message opened while waiting for it.
+  function settingsKnown() {
+    if (settingsLoaded) return
+    settingsLoaded = true
+    scheduleMark()
   }
 
   function saveSetting(key, value, done) {
     backend.request("set_setting", {key: key, value: value}, function(ok, data) {
       if (ok && data && typeof data === "object") {
         settings = data
+        settingsKnown()
         flash("Saved")
       } else {
         ok = false
@@ -623,10 +639,18 @@ Item {
   }
 
   // ---- reading -------------------------------------------------------------
-  function select(index) {
+  // explicit: a click, which opens the row whatever the settings say.
+  function select(index, explicit) {
     if (index < 0 || index >= messages.count) return
     cursor = index
     selectedUid = messages.get(index).uid
+    // Moving alone opens nothing, and the reader closes rather than show a
+    // message other than the row the action keys now act on.
+    if (!explicit && !settings.openOnMove) {
+      openTimer.stop()
+      if (!(view && viewFolder === folder && view.uid === selectedUid)) dropView()
+      return
+    }
     // A body already in memory opens at once; others wait a moment, so
     // skimming with j/k does not fetch every message passed.
     if (isWarm(folder, selectedUid, listValidity)) openCurrent(false)
@@ -696,12 +720,18 @@ Item {
     if (!images) {
       view = null
       viewValidity = 0
+      markPending = null
+      markTimer.stop()
       preview = before >= 0 ? { subject: messages.get(before).subject, fromName: messages.get(before).fromName,
         fromEmail: messages.get(before).fromEmail, timestamp: messages.get(before).timestamp } : null
     }
     // A saved row may say "seen" for mail marked unread since.
-    var mark = before < 0 || !listLive || !messages.get(before).seen
-    backend.request("open", { folder: path, uid: uid, images: images, mark: mark, uidvalidity: validity }, function(ok, data, code) {
+    var unread = before < 0 || !listLive || !messages.get(before).seen
+    var mark = unread && settingsLoaded && Fmt.markOnOpen(settings.markRead)
+    var withImages = images || (settingsLoaded && settings.remoteImages === "always")
+    // The backend never marks an open that fetches images.
+    var markSent = mark && !withImages
+    backend.request("open", { folder: path, uid: uid, images: withImages, mark: mark, uidvalidity: validity }, function(ok, data, code) {
       if (token !== viewToken) return
       loadingView = false
       syncStage = loadingList ? (syncStage === "connecting" ? "checking" : syncStage) : ""
@@ -720,11 +750,49 @@ Item {
       }
       var index = rowFor(path, uid)
       currentFlagged = index >= 0 ? messages.get(index).flagged : false
-      if (!images && index >= 0 && !messages.get(index).seen) {
+      if (!images && markSent && index >= 0 && !messages.get(index).seen) {
         messages.setProperty(index, "seen", true)
         adjustUnread(path, -1)
       }
+      if (!images && unread && !markSent) {
+        markPending = { folder: path, uid: uid }
+        scheduleMark()
+      }
     })
+  }
+
+  // Marks the open message read now, after the delay, or never, as the
+  // settings say. Waits while they are not known.
+  function scheduleMark() {
+    if (!markPending || !settingsLoaded) return
+    if (settings.markRead === "open") markOpenedMessage()
+    else if (settings.markRead === "delay") markTimer.restart()
+    else markPending = null
+  }
+
+  // Only the message still open: one the reader has left stays unread.
+  function markOpenedMessage() {
+    var p = markPending
+    markPending = null
+    if (!p || !view || view.uid !== p.uid || viewFolder !== p.folder) return
+    var index = rowFor(p.folder, p.uid)
+    if (index >= 0 && listLive && messages.get(index).seen) return
+    backend.request("flag", { folder: p.folder, uids: [p.uid], flag: "seen", on: true, uidvalidity: generationFor(p.folder, p.uid) }, function(ok, data, code) {
+      if (!ok) return handleError(data, code)
+      var at = rowFor(p.folder, p.uid)
+      if (at >= 0 && !messages.get(at).seen) {
+        messages.setProperty(at, "seen", true)
+        adjustUnread(p.folder, -1)
+      }
+    })
+  }
+
+  // A manual read or unread toggle wins over a mark still to come.
+  function cancelPendingMark(path, uids) {
+    if (markPending && markPending.folder === path && uids.indexOf(markPending.uid) >= 0) {
+      markPending = null
+      markTimer.stop()
+    }
   }
 
   function warmKey(path, validity, uid) {
@@ -904,11 +972,14 @@ Item {
     if (marked.length > 0) {
       var rows = markedRows()
       if (rows.length === 0) { marked = []; return }
+      cancelPendingMark(folder, uidsOf(rows))
       if (refuseStaleRow(true)) return
       return bulkSeen(rows)
     }
     var t = target()
-    if (!t || refuseStaleRow(true)) return
+    if (!t) return
+    cancelPendingMark(t.folder, [t.uid])
+    if (refuseStaleRow(true)) return
     var i = rowFor(t.folder, t.uid)
     var on = i >= 0 ? !messages.get(i).seen : false
     backend.request("flag", { folder: t.folder, uids: [t.uid], flag: "seen", on: on, uidvalidity: generationFor(t.folder, t.uid) }, function(ok, data, code) {
@@ -1028,8 +1099,11 @@ Item {
   function compose(mode, to) {
     if (draft) return
     sendError = ""
+    // The signature is in the body the draft starts from, so a draft with
+    // nothing typed is not taken for a changed one.
     if (mode === "new") {
-      draft = { owner: accountId, from: email, to: to || "", cc: "", subject: "", body: "", in_reply_to: "", references: "",
+      draft = { owner: accountId, from: email, to: to || "", cc: "", subject: "",
+                body: Fmt.withSignature("", Fmt.signatureFor(settings.signatures, email)), in_reply_to: "", references: "",
                 attachments: [], forward_folder: "", forward_uid: 0 }
       return
     }
@@ -1044,6 +1118,7 @@ Item {
       data.forward_folder = mode === "forward" ? source : ""
       data.forward_uid = mode === "forward" ? uid : 0
       data.uidvalidity = mode === "forward" ? validity : 0
+      data.body = Fmt.withSignature(data.body, Fmt.signatureFor(settings.signatures, email))
       draft = data
     })
   }
@@ -1193,6 +1268,13 @@ Item {
     id: openTimer
     interval: 180
     onTriggered: mailApp.openCurrent(false)
+  }
+
+  // markRead "delay": the time a message has to stay open to count as read.
+  Timer {
+    id: markTimer
+    interval: 3000
+    onTriggered: mailApp.markOpenedMessage()
   }
 
   Timer {

@@ -130,7 +130,7 @@ function panel(keys) {
     busy:false, confirming:false, sending:false, configured:true, phase:'mail', aboutOpen:false, draft:null,
     marked:[], query:'', status:'', opened:true, email:'a@example.test', loginAddress:'', signInError:'',
     window:{visible:false}, statusTimer:{interval:0, restart(){}, stop(){}}, keySink:{forceActiveFocus(){}},
-    confirmDialog:{handleKey:()=>true}, composerLoader:{item:null},
+    confirmDialog:{handleKey:()=>true}, composerLoader:{item:null}, settingsLoaded:false, markPending:null,
     readerLoader:{item:{scrollBy:n => calls.push(['scroll', n])}},
     listLoader:{item:{searchField:{text:'', forceActiveFocus:() => calls.push(['search'])}}},
     backend:{session:'one', request:(cmd, args, cb) => requests.push({cmd, args, cb})}});

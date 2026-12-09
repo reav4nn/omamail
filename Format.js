@@ -97,3 +97,47 @@ function mailtoAddress(url) {
   if (q >= 0) rest = rest.substring(0, q)
   try { return decodeURIComponent(rest) } catch (e) { return rest }
 }
+
+// ---- reading settings ------------------------------------------------------
+// The chosen face when it is installed; else the face the reader always used.
+function readingFamilyFor(font, families) {
+  var list = families || []
+  if (font && list.indexOf(font) >= 0) return font
+  return list.indexOf("Noto Sans") >= 0 ? "Noto Sans" : "Sans Serif"
+}
+
+// Mail text size as a multiple of the theme's body size.
+function readingScale(size) {
+  var scales = { s: 1.1, m: 1.25, l: 1.4, xl: 1.6 }
+  return scales.hasOwnProperty(size) ? scales[size] : 1.25
+}
+
+// Line height of mail text, in percent.
+function lineHeight(spacing) {
+  var heights = { compact: 135, normal: 150, airy: 170 }
+  return heights.hasOwnProperty(spacing) ? heights[spacing] : 150
+}
+
+// Whether the open request itself marks the message read.
+function markOnOpen(markRead) {
+  return markRead === "open"
+}
+
+// The signature for an account; addresses match whatever their case.
+function signatureFor(signatures, address) {
+  if (!signatures || typeof signatures !== "object") return ""
+  var want = String(address || "").toLowerCase()
+  var keys = Object.keys(signatures)
+  for (var i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === want && typeof signatures[keys[i]] === "string") return signatures[keys[i]]
+  }
+  return ""
+}
+
+// The signature goes at the top of the body, above any quoted text.
+function withSignature(body, signature) {
+  var text = body || ""
+  if (!signature) return text
+  var block = "\n\n-- \n" + signature
+  return text.length > 0 && text.charAt(0) !== "\n" ? block + "\n\n" + text : block + text
+}
