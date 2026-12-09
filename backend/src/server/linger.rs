@@ -201,6 +201,12 @@ fn linger_wait() -> Duration {
     linger_wait_from(&crate::settings::path())
 }
 
+/// Before the first window attaches, the backend waits at least as long as
+/// a starting window needs to reach it, whatever the linger setting says.
+fn startup_wait(linger: Duration) -> Duration {
+    linger.max(START_WAIT)
+}
+
 fn linger_wait_from(path: &Path) -> Duration {
     Settings::load_from(path).linger()
 }
@@ -229,7 +235,7 @@ pub fn linger() {
     let mut client = 0u64;
     let mut current: Option<UnixStream> = None;
     // When the last window left; None while one is attached.
-    let alone = Arc::new(Mutex::new(Some((Instant::now(), linger_wait()))));
+    let alone = Arc::new(Mutex::new(Some((Instant::now(), startup_wait(linger_wait())))));
     loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -326,6 +332,12 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
+
+    #[test]
+    fn zero_linger_still_waits_for_the_first_window() {
+        assert_eq!(startup_wait(Duration::ZERO), START_WAIT);
+        assert_eq!(startup_wait(Duration::from_secs(1800)), Duration::from_secs(1800));
+    }
 
     #[test]
     fn linger_reads_settings() {
