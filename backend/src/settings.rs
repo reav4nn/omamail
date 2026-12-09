@@ -280,7 +280,6 @@ impl Settings {
     }
 
     /// Where attachments are saved: the chosen folder while it exists.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn download_dir(&self) -> PathBuf {
         let dir = Path::new(&self.downloads);
         if dir.is_absolute() && dir.is_dir() {
@@ -290,12 +289,10 @@ impl Settings {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn linger(&self) -> Duration {
         Duration::from_secs(60 * self.linger)
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn notify_off(&self, email: &str) -> bool {
         self.notify
             .off

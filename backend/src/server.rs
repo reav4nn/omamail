@@ -14,7 +14,7 @@ mod linger;
 mod demo_commands;
 
 use crate::accounts::{self, Accounts};
-use crate::config::{self, Account};
+use crate::config::Account;
 use crate::liveness;
 use crate::mailbox::{MailError, Mailbox};
 use crate::message;
@@ -644,7 +644,7 @@ impl Server {
         let raw = self.raw(&folder, uid, false, optional_u32(req, "uidvalidity"))?;
         let (name, bytes) =
             message::attachment(&raw, index).ok_or_else(|| fail("Attachment not found"))?;
-        let path = write_unique(&config::download_dir(), &name, &bytes)
+        let path = write_unique(&crate::settings::Settings::load().download_dir(), &name, &bytes)
             .map_err(|e| fail(format!("Could not save {name}: {e}")))?;
         let opened = open && safe_to_open(&path) && content_is_viewable(&path);
         if opened {

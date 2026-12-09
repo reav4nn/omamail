@@ -18,6 +18,7 @@ use crate::mailbox::{MailError, Mailbox, Summary};
 use crate::message;
 use crate::otp;
 use crate::secret;
+use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::io::{Read, Write};
@@ -150,18 +151,56 @@ fn post(summary: String, body: String, hints: Vec<(String, String)>) {
 /// A notification whose click copies `code` instead of opening the mail.
 /// `omarchy-exec-argv` carries only an account ID, UIDVALIDITY and UID;
 /// `copy` reads the code from the `0600` state file and pipes it to `wl-copy`.
-fn notify_code(state: &State, sender: String, domain: &str, subject: &str, code: &str, uid: u32) {
+fn notify_code(state: &State, sender: String, domain: &str, subject: &str, code: &str, show_code: bool, uid: u32) {
     let argv = action_argv("copy", state, uid);
-    // The display name is the sender's to choose ("Your Bank"); the domain
-    // shows where the mail really came from.
-    let body = format!(
-        "<b>{}</b>  ·  click to copy\n{}  ·  {}",
-        markup_escape(code),
-        markup_escape(domain),
-        markup_escape(subject)
-    );
+    let body = code_body(code, domain, subject, show_code);
     let hints = vec![("omarchy-glyph".to_string(), GLYPH.to_string()), ("omarchy-exec-argv".to_string(), argv)];
     post(sender, format!("{}\n{}", markup_escape(&state.email), body), hints);
+}
+
+/// The display name is the sender's to choose ("Your Bank"); the domain
+/// shows where the mail really came from. With the code hidden, the body
+/// only says there is one to copy.
+fn code_body(code: &str, domain: &str, subject: &str, show_code: bool) -> String {
+    let lead = if show_code {
+        format!("<b>{}</b>  ·  click to copy", markup_escape(code))
+    } else {
+        "Verification code  ·  click to copy".to_string()
+    };
+    format!("{lead}\n{}  ·  {}", markup_escape(domain), markup_escape(subject))
+}
+
+/// What the settings allow for one account's new mail right now.
+#[derive(Debug, PartialEq, Eq)]
+struct Delivery {
+    post: bool,
+    show_code: bool,
+    copy_code: bool,
+}
+
+fn delivery(settings: &Settings, email: &str, minutes: u32) -> Delivery {
+    let n = &settings.notify;
+    let silent = settings.notify_off(email) || in_quiet(n.quiet.on, n.quiet.from, n.quiet.to, minutes);
+    Delivery { post: !silent, show_code: n.show_code, copy_code: n.copy_code && !silent }
+}
+
+/// Whether `minutes` since midnight falls in the quiet hours; `from` after
+/// `to` crosses midnight, and equal ends mean no quiet hours.
+fn in_quiet(on: bool, from: u32, to: u32, minutes: u32) -> bool {
+    if !on || from == to {
+        return false;
+    }
+    if from < to { (from..to).contains(&minutes) } else { minutes >= from || minutes < to }
+}
+
+/// Minutes since local midnight.
+fn local_minutes() -> u32 {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+        return 0;
+    }
+    (tm.tm_hour.max(0) as u32) * 60 + tm.tm_min.max(0) as u32
 }
 
 /// Account-less legacy actions cannot establish ownership. Never fall back
@@ -465,7 +504,10 @@ fn domain_of(s: &Summary) -> String {
     s.from.first().and_then(|p| p.email.rsplit_once('@')).map(|(_, d)| d.to_string()).unwrap_or_default()
 }
 
-fn notify_plain(state: &State, mail: &[&Summary]) {
+fn notify_plain(state: &State, delivery: &Delivery, mail: &[&Summary]) {
+    if !delivery.post {
+        return;
+    }
     match mail {
         [] => {}
         [one] => notify(state, sender(one), markup_escape(&one.subject), Some(one.uid)),
@@ -478,8 +520,8 @@ fn notify_plain(state: &State, mail: &[&Summary]) {
 }
 
 /// Codes go to the 0600 state file before their notification: clicking it
-/// reads the code from there.
-fn notify_codes(state: &mut State, found: &[(&Summary, String)]) {
+/// reads the code from there, so they are kept even when nothing is posted.
+fn notify_codes(state: &mut State, delivery: &Delivery, found: &[(&Summary, String)]) {
     if found.is_empty() {
         return;
     }
@@ -488,8 +530,14 @@ fn notify_codes(state: &mut State, found: &[(&Summary, String)]) {
         state.remember_code(s.uid, code.clone(), now);
     }
     save_state(state);
-    for (s, code) in found {
-        notify_code(state, sender(s), &domain_of(s), &s.subject, code, s.uid);
+    if delivery.post {
+        for (s, code) in found {
+            notify_code(state, sender(s), &domain_of(s), &s.subject, code, delivery.show_code, s.uid);
+        }
+    }
+    // One clipboard: the newest code wins.
+    if delivery.copy_code && let Some((_, code)) = found.last() {
+        pipe_to_wl_copy(code);
     }
 }
 
@@ -498,6 +546,8 @@ fn notify_codes(state: &mut State, found: &[(&Summary, String)]) {
 /// verification mail. Everything that needs no body is announced first, so
 /// a slow preview never holds back ordinary mail.
 fn announce(mailbox: &mut Mailbox, state: &mut State, new: &[Summary]) {
+    // Read afresh each time, so a change applies to the next notification.
+    let delivery = delivery(&Settings::load(), &state.email, local_minutes());
     let mut with_code: Vec<(&Summary, String)> = Vec::new();
     let mut candidates: Vec<&Summary> = Vec::new();
     let mut plain: Vec<&Summary> = Vec::new();
@@ -509,8 +559,8 @@ fn announce(mailbox: &mut Mailbox, state: &mut State, new: &[Summary]) {
             _ => plain.push(s),
         }
     }
-    notify_codes(state, &with_code);
-    notify_plain(state, &plain);
+    notify_codes(state, &delivery, &with_code);
+    notify_plain(state, &delivery, &plain);
     if candidates.is_empty() {
         return;
     }
@@ -525,8 +575,8 @@ fn announce(mailbox: &mut Mailbox, state: &mut State, new: &[Summary]) {
             None => without.push(s),
         }
     }
-    notify_codes(state, &found);
-    notify_plain(state, &without);
+    notify_codes(state, &delivery, &found);
+    notify_plain(state, &delivery, &without);
 }
 
 /// INBOX is still selected right after `poll_new`. A failed count only means
@@ -650,6 +700,44 @@ fn watch_account(entry: Entry) -> i32 {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn quiet_hours_wrap_midnight() {
+        assert!(in_quiet(true, 1320, 450, 1380));
+        assert!(in_quiet(true, 1320, 450, 300));
+        assert!(!in_quiet(true, 1320, 450, 600));
+        assert!(in_quiet(true, 540, 1020, 600));
+        assert!(!in_quiet(true, 540, 1020, 1020));
+        assert!(!in_quiet(false, 1320, 450, 1380));
+        assert!(!in_quiet(true, 600, 600, 600));
+    }
+
+    #[test]
+    fn delivery_follows_settings() {
+        let mut s = Settings::default();
+        let d = delivery(&s, "a@x.com", 600);
+        assert_eq!(d, Delivery { post: true, show_code: true, copy_code: false });
+        s.notify.off = vec!["a@x.com".into()];
+        s.notify.copy_code = true;
+        assert_eq!(delivery(&s, "A@X.com", 600), Delivery { post: false, show_code: true, copy_code: false });
+        assert!(delivery(&s, "b@x.com", 600).copy_code);
+        s.notify.off.clear();
+        s.notify.quiet = crate::settings::Quiet { on: true, from: 540, to: 1020 };
+        assert_eq!(delivery(&s, "a@x.com", 600), Delivery { post: false, show_code: true, copy_code: false });
+        assert!(delivery(&s, "a@x.com", 1100).post);
+        s.notify.quiet.on = false;
+        s.notify.show_code = false;
+        assert_eq!(delivery(&s, "a@x.com", 600), Delivery { post: true, show_code: false, copy_code: true });
+    }
+
+    #[test]
+    fn code_body_hides_digits() {
+        let hidden = code_body("482913", "bank.com", "Your code", false);
+        assert!(hidden.contains("Verification code"));
+        assert!(hidden.contains("click to copy"));
+        assert!(!hidden.contains("482913"));
+        assert!(code_body("482913", "bank.com", "Your code", true).contains("<b>482913</b>"));
+    }
 
     #[test]
     fn escapes_markup_in_subjects() {
