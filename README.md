@@ -32,6 +32,7 @@ and uses about 7 MB of memory.
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Usage](#usage)
+- [Settings](#settings)
 - [Updates](#updates)
 - [Privacy and safety](#privacy-and-safety)
 - [Uninstall](#uninstall)
@@ -67,14 +68,14 @@ and uses about 7 MB of memory.
   replies. Starring or moving a saved row waits until that reply confirms
   the mailbox. Removing an account deletes its file.
 - **Quick to open again.** After you close the window the backend stays
-  signed in for ten minutes, so opening it again skips the Gmail login and
+  signed in for ten minutes by default, so opening it again skips the Gmail login and
   the last mails you read open at once. Only the headers of new mail are
   fetched; the rest of the list comes from the saved copy.
 - **Easy to read.** Mail is set in a proportional face at a comfortable
   size and line height, newsletters keep an even rhythm between their
   sections, and the small print at the bottom (address, legal line,
   unsubscribe links) is set small and quiet.
-- **Light.** A ~5 MB Rust backend using about 7 MB of RAM. Ten minutes
+- **Light.** A ~5 MB Rust backend using about 7 MB of RAM. By default, ten minutes
   after the window closes it ends; only the notification service keeps
   running.
 - **Careful with mail.** HTML is sanitized, remote images load only when
@@ -143,6 +144,8 @@ To add the unread count to the bar:
 omarchy bar put reavann.omamail --section right
 ```
 
+These are the default keys. Every one of them can be changed in Settings (`,`).
+
 | Key | Action |
 |---|---|
 | `j` / `k`, arrows | Next / previous message (opens it) |
@@ -161,9 +164,33 @@ omarchy bar put reavann.omamail --section right
 | `i` | Load remote images |
 | `z` | Undo the last archive or move (while the status bar offers it) |
 | `R` | Refresh |
+| `,` | Settings |
 | `?` | About: version, author, source and license |
 | `Esc` | Clear marks, then the search, then close |
 | `Ctrl+Enter` | Send (composer) |
+
+## Settings
+
+Press `,` or click the gear at the bottom of the sidebar. Changes apply as you
+make them. Settings are grouped into six areas.
+
+- **Keyboard.** Every mail key can be changed. Press Backspace on a row to put
+  its default back, or use *Reset all keys*.
+- **Reading.** The typeface, text size, line spacing and list density, with a
+  live sample.
+- **Behaviour.** Whether moving through the list opens the message, when a
+  message counts as read (on open, after 3 seconds or never), and whether
+  remote images are asked about or always loaded.
+- **Notifications.** On or off for each account, quiet hours, whether the
+  notification shows a verification code, and whether the code is copied when
+  the mail arrives.
+- **Writing.** A signature for each account.
+- **Other.** The download folder, how long the backend stays connected after
+  the window closes (0, 10 or 30 minutes), which accounts are left out of the
+  bar count, and the daily update check.
+
+The choices are saved in `~/.config/omamail/settings.json`. Without that file
+Omamail behaves as it always did.
 
 ## Updates
 
@@ -193,7 +220,7 @@ changes besides enabling the plugin.
 |---|---|
 | **Network** | `imap.gmail.com:993` and `smtp.gmail.com:465`, TLS only. A daily `git fetch` of this repository for the update check, and downloading the checksum-verified release binary from this repository during install. |
 | **Secrets** | The app password lives only in the keyring (`secret-tool`): never in argv, a file or a log. Notifications go straight to D-Bus and codes are piped to `wl-copy`, so senders, subjects and codes never appear in process arguments. |
-| **Files** | Backend in `~/.local/lib/omamail/`, account settings in `~/.config/omamail/`, image, build and update caches in `~/.cache/omamail/`, service state and saved headers in `~/.local/state/omamail/` (including `unread.json`, the INBOX unread count per account, which only you can read), the window's socket in `$XDG_RUNTIME_DIR/omamail/` (only you can open it), attachments in `$XDG_DOWNLOAD_DIR` (or `~/Downloads`). |
+| **Files** | Backend in `~/.local/lib/omamail/`, account settings and `settings.json` in `~/.config/omamail/`, image, build and update caches in `~/.cache/omamail/`, service state and saved headers in `~/.local/state/omamail/` (including `unread.json`, the INBOX unread count per account, which only you can read), the window's socket in `$XDG_RUNTIME_DIR/omamail/` (only you can open it), attachments in `$XDG_DOWNLOAD_DIR` (or `~/Downloads`). |
 | **Desktop** | Launcher entry and icon in `~/.local/share/`; `omamail-watch.service`, `omamail-update-check.service` and `.timer` in `~/.config/systemd/user/`. |
 
 How mail is handled:
@@ -204,7 +231,8 @@ How mail is handled:
 - **Links** open only for `http(s)` and `mailto`; the target shows in the
   status bar on hover.
 - **Remote images** stay blocked until you press *Load images*, so opening a
-  mail does not ping trackers. They are then fetched from public addresses
+  mail does not ping trackers. If you choose to always load them in Settings,
+  they load as soon as you open a mail. They are then fetched from public addresses
   only (no LAN, localhost or Tailscale), at most 40 images of 5 MB each. As
   in any mail client, the sender's server sees your IP, and `http://`
   images travel unencrypted.

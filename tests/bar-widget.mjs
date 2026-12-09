@@ -54,3 +54,25 @@ test('account_line_escapes_email_and_ignores_placeholders_in_it', () => {
   const line = w().accountLine('%1: %2 unread', '<b>%2@x', 5);
   assert.equal(line, '&lt;b&gt;%2@x: 5 unread');
 });
+
+test('hidden_accounts_leave_the_total', () => {
+  const text = '{"accounts":[{"email":"a@x.test","unread":5},{"email":"b@x.test","unread":7}]}';
+  const r = w().parseUnread(text, ['b@x.test']);
+  assert.equal(r.total, 5);
+  assert.equal(r.accounts.length, 1);
+  assert.equal(r.accounts[0].email, 'a@x.test');
+});
+
+test('hidden_match_ignores_case', () => {
+  const text = '{"accounts":[{"email":"A@X.test","unread":5},{"email":"b@x.test","unread":7}]}';
+  const r = w().parseUnread(text, parseHiddenOf('{"bar":{"hidden":["a@x.TEST"]}}'));
+  assert.equal(r.total, 7);
+});
+
+function parseHiddenOf(text) { return w().parseHidden(text); }
+
+test('hidden_list_is_read_defensively', () => {
+  for (const s of ['', '{', 'null', '[]', '{}', '{"bar":null}', '{"bar":{"hidden":"a"}}'])
+    assert.deepEqual(plain(parseHiddenOf(s)), [], s);
+  assert.deepEqual(plain(parseHiddenOf('{"bar":{"hidden":["A@x",3,null,"b@y"]}}')), ['a@x', 'b@y']);
+});
