@@ -28,6 +28,8 @@ Item {
   property int requestSeq: 0
   property string pendingQuery: ""
   property var activeField: null
+  property var suggestionsField: null
+  property string suggestionsQuery: ""
   readonly property bool suggestionsOpen: suggestions.length > 0
 
   // The address being typed: text after the last comma or semicolon, without leading spaces.
@@ -53,36 +55,75 @@ Item {
     debounce.stop()
     requestSeq += 1
     suggestions = []
+    suggestionsField = null
+    suggestionsQuery = ""
     activeIndex = 0
   }
 
-  // Replies for anything but the newest request are dropped.
-  function requestSuggestions(query) {
+  // The address being typed, or null while the cursor is inside earlier text.
+  function typedToken(field) {
+    if (field.cursorPosition !== field.text.length || field.preeditText) return null
+    return lastToken(field.text).token
+  }
+
+  // The backend's rule: the address, the name or a word of it starts with the query.
+  function personMatches(person, token) {
+    var q = token.trim().toLowerCase()
+    var name = (person.name || "").toLowerCase()
+    if ((person.email || "").toLowerCase().indexOf(q) === 0 || name.indexOf(q) === 0) return true
+    var words = name.split(/\s+/)
+    for (var i = 0; i < words.length; i++) if (words[i].indexOf(q) === 0) return true
+    return false
+  }
+
+  // Replies for anything but the newest request, or for text that has
+  // changed since, are dropped.
+  function requestSuggestions(field, query) {
     requestSeq += 1
     var mine = requestSeq
     root.app.lookupContacts(query, function(list) {
-      if (mine !== requestSeq || !activeField || !activeField.activeFocus) return
+      if (mine !== requestSeq || field !== activeField || !field.activeFocus || typedToken(field) !== query) return
       suggestions = list.slice(0, 6)
+      suggestionsField = field
+      suggestionsQuery = query
       activeIndex = 0
     })
   }
 
+  // Every edit drops pending replies and keeps only the people who still
+  // match, so Tab or Enter can never pick a result for earlier text.
   function fieldEdited(field) {
-    activeField = field
-    var token = lastToken(field.text).token
-    if (token.length < 2) {
+    var token = typedToken(field)
+    if (token === null || token.length < 2) {
+      activeField = field
       closeSuggestions()
-      debounce.stop()
       return
     }
+    requestSeq += 1
+    var kept = []
+    if (suggestionsField === field)
+      for (var i = 0; i < suggestions.length; i++) if (personMatches(suggestions[i], token)) kept.push(suggestions[i])
+    activeField = field
+    suggestions = kept
+    suggestionsField = kept.length > 0 ? field : null
+    suggestionsQuery = kept.length > 0 ? token : ""
+    activeIndex = 0
     pendingQuery = token
     debounce.restart()
+  }
+
+  // Moving the cursor into earlier text closes the list, so Tab moves on again.
+  function cursorMoved(field) {
+    if (field === activeField && suggestions.length > 0 && typedToken(field) === null) closeSuggestions()
   }
 
   function acceptSuggestion(index) {
     var person = suggestions[index]
     var field = activeField
-    if (!person || !field) return
+    if (!person || !field || field !== suggestionsField || typedToken(field) !== suggestionsQuery) {
+      closeSuggestions()
+      return
+    }
     field.text = applySuggestion(field.text, person)
     field.cursorPosition = field.text.length
     closeSuggestions()
@@ -162,7 +203,7 @@ Item {
   Timer {
     id: debounce
     interval: 150
-    onTriggered: root.requestSuggestions(root.pendingQuery)
+    onTriggered: if (root.activeField) root.requestSuggestions(root.activeField, root.pendingQuery)
   }
 
   // zenity is a GTK file chooser; it prints one path per line.
@@ -216,6 +257,7 @@ Item {
         id: toField
         onTextEdited: root.fieldEdited(toField)
         onActiveFocusChanged: if (!activeFocus && root.activeField === toField) root.closeSuggestions()
+        onCursorPositionChanged: root.cursorMoved(toField)
         Keys.onPressed: function(event) { root.fieldKey(event) }
         width: parent.width - copiesButton.width - parent.spacing
         placeholderText: "To"
@@ -234,6 +276,7 @@ Item {
       id: ccField
       onTextEdited: root.fieldEdited(ccField)
       onActiveFocusChanged: if (!activeFocus && root.activeField === ccField) root.closeSuggestions()
+      onCursorPositionChanged: root.cursorMoved(ccField)
       Keys.onPressed: function(event) { root.fieldKey(event) }
       visible: root.showCopies
       width: parent.width
@@ -246,6 +289,7 @@ Item {
       id: bccField
       onTextEdited: root.fieldEdited(bccField)
       onActiveFocusChanged: if (!activeFocus && root.activeField === bccField) root.closeSuggestions()
+      onCursorPositionChanged: root.cursorMoved(bccField)
       Keys.onPressed: function(event) { root.fieldKey(event) }
       visible: root.showCopies
       width: parent.width
