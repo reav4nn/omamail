@@ -8,6 +8,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Format.js" as Fmt
+import "Keys.js" as KeyTable
 import "components"
 
 // Omamail: a three-pane Gmail window hosted by omarchy-shell as a panel
@@ -46,12 +47,19 @@ Item {
     closingFromHost = false
   }
 
+  // Also runs from inside the window's own visibility change: showing it
+  // again right there can leave it unmapped while it reports visible, so
+  // the window comes back once that handler has returned.
   function requestClose() {
-    if (sending || busy || confirming) { window.visible = true; return }
+    if (sending || busy || confirming) { Qt.callLater(showWindow); return }
     if (draft) {
-      window.visible = true
+      Qt.callLater(showWindow)
       askConfirm("Discard this draft and close Omamail?", "Discard", function() { draft = null; hideWindow() })
     } else hideWindow()
+  }
+
+  function showWindow() {
+    if (opened) window.visible = true
   }
 
   function hideWindow() {
@@ -94,7 +102,7 @@ Item {
     }
   }
 
-  property string phase: "loading"   // loading | signin | mail
+  property string phase: "loading"   // loading | setup | signin | accounts | mail | settings
   property string email: ""
   property var accounts: []
   property string accountId: ""
@@ -171,6 +179,8 @@ Item {
   // reassigned, never edited in place, so the rows repaint.
   property var marked: []
   property string version: ""
+  // The backend's normalized settings.json; the defaults until it answers.
+  property var settings: KeyTable.defaultSettings()
 
   // `undo`: offer that move back for as long as the message shows.
   function flash(text, undo) {
@@ -223,7 +233,42 @@ Item {
     version = data.version; configured = data.configured; signInError = data.error || ""
     loginAddress = email
     phase = configured ? "mail" : "signin"
-    if (configured) pollTimer.restart()
+    if (configured) {
+      pollTimer.restart()
+      loadSettings()
+    }
+  }
+
+  // ---- settings ------------------------------------------------------------
+  // A failed read keeps what the window has.
+  function loadSettings() {
+    backend.request("settings", {}, function(ok, data) {
+      if (ok && data && typeof data === "object") settings = data
+    })
+  }
+
+  function saveSetting(key, value, done) {
+    backend.request("set_setting", {key: key, value: value}, function(ok, data) {
+      if (ok && data && typeof data === "object") {
+        settings = data
+        flash("Saved")
+      } else {
+        ok = false
+        flash(typeof data === "string" && data.length > 0 ? data : "Could not save the setting")
+      }
+      if (done) done(ok)
+    })
+  }
+
+  // Shown over the mailbox, which stays loaded and keeps refreshing.
+  function openSettings() {
+    if (phase !== "mail" || busy || confirming || draft) return
+    aboutOpen = false
+    phase = "settings"
+  }
+
+  function mailboxLive() {
+    return phase === "mail" || phase === "settings"
   }
 
   function loadMailbox() {
@@ -554,7 +599,7 @@ Item {
   // The IDLE connection reports any change, including our own flag edits:
   // refresh what is cheap (one count, one page), not every folder.
   function onServerChange(changedFolder) {
-    if (phase !== "mail") return
+    if (!mailboxLive()) return
     backend.request("unread", { folder: changedFolder }, function(ok, data) {
       if (ok) setUnread(changedFolder, function() { return data })
     })
@@ -568,7 +613,7 @@ Item {
     if (!refreshPending) return
     refreshPending = false
     var session = backend.session
-    Qt.callLater(function() { if (session === backend.session && phase === "mail" && !mailApp.loadingList && mailApp.query.length === 0) mailApp.loadList(false) })
+    Qt.callLater(function() { if (session === backend.session && mailboxLive() && !mailApp.loadingList && mailApp.query.length === 0) mailApp.loadList(false) })
   }
 
   function refreshAll() {
@@ -1077,7 +1122,7 @@ Item {
   function handleKey(event) {
     if (confirming) return confirmDialog.handleKey(event)
     if (busy) return true
-    if (event.key === Qt.Key_Escape && phase === "accounts") { backToMailbox(); return true }
+    if (event.key === Qt.Key_Escape && (phase === "accounts" || phase === "settings")) { backToMailbox(); return true }
     if (aboutOpen && phase === "mail") {
       if (event.key === Qt.Key_Escape || event.key === Qt.Key_Question || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) aboutOpen = false
       return true
@@ -1092,52 +1137,56 @@ Item {
     }
     // Leave Ctrl/Alt/Super combinations to the system and text fields.
     if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return false
-    var shift = event.modifiers & Qt.ShiftModifier
     switch (event.key) {
-    case Qt.Key_J:
-      if (shift) selectFolderBy(1); else moveCursor(1)
-      return true
     case Qt.Key_Down: moveCursor(1); return true
-    case Qt.Key_K:
-      if (shift) selectFolderBy(-1); else moveCursor(-1)
-      return true
     case Qt.Key_Up: moveCursor(-1); return true
     case Qt.Key_Return:
     case Qt.Key_Enter: openCurrent(false); return true
-    case Qt.Key_Space:
-      if (readerLoader.item) readerLoader.item.scrollBy(shift ? -300 : 300)
-      return true
-    case Qt.Key_PageDown:
-      if (readerLoader.item) readerLoader.item.scrollBy(300)
-      return true
-    case Qt.Key_PageUp:
-      if (readerLoader.item) readerLoader.item.scrollBy(-300)
-      return true
-    case Qt.Key_Slash:
-      if (listView()) listView().searchField.forceActiveFocus()
-      return true
-    case Qt.Key_C: compose("new"); return true
-    case Qt.Key_R:
-      if (shift) refreshAll(); else compose("reply")
-      return true
-    case Qt.Key_A: compose("reply_all"); return true
-    case Qt.Key_F: compose("forward"); return true
-    case Qt.Key_E: moveCurrent("all"); return true
-    case Qt.Key_NumberSign:
-    case Qt.Key_Delete: moveCurrent("trash"); return true
-    case Qt.Key_S: toggleStar(); return true
-    case Qt.Key_U: toggleSeen(); return true
-    case Qt.Key_X: toggleMark(); return true
-    case Qt.Key_I: loadImages(); return true
-    case Qt.Key_Z: undoLast(); return true
-    case Qt.Key_Question: showAbout(); return true
     case Qt.Key_Escape:
       if (marked.length > 0) clearMarks()
       else if (query.length > 0) search("")
       else requestClose()
       return true
     }
-    return false
+    var name = KeyTable.keyName(event.key, event.text, event.modifiers)
+    if (name === ",") { openSettings(); return true }
+    return runAction(KeyTable.lookup(settings.keys, name))
+  }
+
+  // An action from Keys.js; false for none.
+  function runAction(id) {
+    switch (id) {
+    case "next": moveCursor(1); break
+    case "prev": moveCursor(-1); break
+    case "nextFolder": selectFolderBy(1); break
+    case "prevFolder": selectFolderBy(-1); break
+    case "scrollDown":
+    case "pageDown":
+      if (readerLoader.item) readerLoader.item.scrollBy(300)
+      break
+    case "scrollUp":
+    case "pageUp":
+      if (readerLoader.item) readerLoader.item.scrollBy(-300)
+      break
+    case "search":
+      if (listView()) listView().searchField.forceActiveFocus()
+      break
+    case "compose": compose("new"); break
+    case "reply": compose("reply"); break
+    case "replyAll": compose("reply_all"); break
+    case "forward": compose("forward"); break
+    case "archive": moveCurrent("all"); break
+    case "trash": moveCurrent("trash"); break
+    case "star": toggleStar(); break
+    case "toggleRead": toggleSeen(); break
+    case "mark": toggleMark(); break
+    case "loadImages": loadImages(); break
+    case "undo": undoLast(); break
+    case "refresh": refreshAll(); break
+    case "about": showAbout(); break
+    default: return false
+    }
+    return true
   }
 
   Timer {
@@ -1170,7 +1219,7 @@ Item {
     id: pollTimer
     interval: 3 * 60 * 1000
     repeat: true
-    running: mailApp.phase === "mail"
+    running: mailApp.mailboxLive()
     onTriggered: {
       mailApp.loadFolders()
       if (mailApp.query.length === 0 && !mailApp.loadingList) mailApp.loadList(false, true)
@@ -1299,7 +1348,7 @@ Item {
           anchors.top: parent.top
           anchors.bottom: parent.bottom
           width: Math.max(Style.space(300), Math.min(Style.space(380), mailView.width * 0.32))
-          active: mailApp.phase === "mail"
+          active: mailApp.mailboxLive()
           sourceComponent: MessageList { app: mailApp }
         }
 
@@ -1318,7 +1367,7 @@ Item {
           anchors.right: parent.right
           anchors.top: parent.top
           anchors.bottom: parent.bottom
-          active: mailApp.phase === "mail"
+          active: mailApp.mailboxLive()
           visible: !mailApp.draft
           sourceComponent: Reader { app: mailApp }
         }

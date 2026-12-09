@@ -1,0 +1,229 @@
+// Run with node --test tests/keys.mjs. Loads Keys.js (the key table and its
+// helpers) the way the panel uses it, with Qt's key codes supplied.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const Qt = {
+  Key_Space: 0x20, Key_NumberSign: 0x23, Key_Comma: 0x2c, Key_Slash: 0x2f, Key_Question: 0x3f,
+  Key_A: 0x41, Key_E: 0x45, Key_J: 0x4a, Key_R: 0x52, Key_Z: 0x5a,
+  Key_Escape: 0x01000000, Key_Tab: 0x01000001, Key_Backtab: 0x01000002, Key_Backspace: 0x01000003,
+  Key_Return: 0x01000004, Key_Enter: 0x01000005, Key_Delete: 0x01000007, Key_Home: 0x01000010,
+  Key_End: 0x01000011, Key_Left: 0x01000012, Key_Up: 0x01000013, Key_Right: 0x01000014,
+  Key_Down: 0x01000015, Key_PageUp: 0x01000016, Key_PageDown: 0x01000017,
+  NoModifier: 0, ShiftModifier: 0x02000000, ControlModifier: 0x04000000, AltModifier: 0x08000000,
+  MetaModifier: 0x10000000, KeypadModifier: 0x20000000,
+};
+
+function loadKeys() {
+  const context = vm.createContext({Qt});
+  const source = fs.readFileSync(new URL('../Keys.js', import.meta.url), 'utf8').replace(/^\.pragma library$/m, '');
+  vm.runInContext(source, context);
+  return context;
+}
+
+const K = loadKeys();
+const plain = v => JSON.parse(JSON.stringify(v));
+
+test('defaults_match_today', () => {
+  const map = K.effectiveMap({});
+  assert.equal(map.e, 'archive'); assert.equal(map['#'], 'trash'); assert.equal(map.Delete, 'trash');
+  assert.equal(map['Shift+r'], 'refresh'); assert.equal(map['?'], 'about'); assert.equal(map['Shift+Space'], 'scrollUp');
+  assert.equal(map.j, 'next'); assert.equal(map['Shift+j'], 'nextFolder'); assert.equal(map['/'], 'search');
+  assert.deepEqual(plain(K.actions.map(a => a.id)), ['next','prev','nextFolder','prevFolder','scrollDown','scrollUp',
+    'pageDown','pageUp','search','compose','reply','replyAll','forward','archive','trash','star','toggleRead','mark',
+    'loadImages','undo','refresh','about']);
+  for (const a of K.actions) assert.match(a.label, /^[A-Z][a-z ]+$/);
+  assert.deepEqual(plain(K.unbound({})), []); assert.deepEqual(plain(K.conflicts({})), []);
+});
+
+test('key_names', () => {
+  assert.equal(K.keyName(Qt.Key_J, 'J', Qt.ShiftModifier), 'Shift+j');
+  assert.equal(K.keyName(Qt.Key_J, 'j', 0), 'j');
+  assert.equal(K.keyName(Qt.Key_NumberSign, '#', Qt.ShiftModifier), '#');
+  assert.equal(K.keyName(Qt.Key_A, 'a', Qt.ControlModifier), null);
+  assert.equal(K.keyName(Qt.Key_A, 'a', Qt.AltModifier), null);
+  assert.equal(K.keyName(Qt.Key_Delete, '', 0), 'Delete');
+  assert.equal(K.keyName(Qt.Key_Space, ' ', Qt.ShiftModifier), 'Shift+Space');
+  assert.equal(K.keyName(Qt.Key_PageDown, '', 0), 'PageDown');
+  assert.equal(K.keyName(Qt.Key_Backtab, '', Qt.ShiftModifier), 'Shift+Tab');
+  assert.equal(K.keyName(Qt.Key_Escape, '\u001b', 0), 'Escape');
+  assert.equal(K.keyName(Qt.Key_Down, '', Qt.ShiftModifier), 'Down');
+  assert.equal(K.keyName(Qt.Key_Left, '', 0), null);
+  assert.equal(K.keyName(Qt.Key_Comma, ',', 0), ',');
+  assert.equal(K.keyName(0x01000020, '', Qt.ShiftModifier), null); // Shift alone
+});
+
+test('assign_moves_a_taken_key', () => {
+  const o = K.assign({}, 'star', 'e');
+  assert.deepEqual(plain(o), {star:['e'], archive:[]});
+  assert.deepEqual(plain(K.keysFor(o, 'star')), ['e']); assert.deepEqual(plain(K.keysFor(o, 'archive')), []);
+  assert.deepEqual(plain(K.unbound(o)), ['archive']);
+  assert.equal(K.effectiveMap(o).e, 'star'); assert.equal(K.effectiveMap(o).s, undefined);
+  // One of two keys taken: the other stays.
+  const t = K.assign({}, 'undo', 'Delete');
+  assert.deepEqual(plain(K.keysFor(t, 'trash')), ['#']); assert.deepEqual(plain(K.unbound(t)), []);
+});
+
+test('fixed_and_modified_keys_cannot_be_bound', () => {
+  for (const name of ['Escape', 'Return', 'Enter', 'Up', 'Down', ',', 'Shift+Up', null, '']) assert.equal(K.isFixed(name), true, String(name));
+  for (const name of ['e', 'Shift+e', 'Delete', '#']) assert.equal(K.isFixed(name), false, name);
+  const o = {star:['x']};
+  assert.equal(K.assign(o, 'archive', 'Escape'), o);
+  assert.equal(K.assign(o, 'archive', ','), o);
+  assert.equal(K.assign(o, 'nope', 'q'), o);
+});
+
+test('reset_restores_defaults', () => {
+  const o = K.assign({}, 'star', 'e');
+  const r = K.reset(o, 'archive');
+  assert.deepEqual(plain(K.keysFor(r, 'archive')), ['e']);
+  assert.deepEqual(plain(K.keysFor(r, 'star')), []);
+  assert.deepEqual(plain(o), {star:['e'], archive:[]}, 'reset returns a new object');
+  // Moving a key back to its own action leaves nothing to store.
+  assert.deepEqual(plain(K.reset(K.assign({}, 'star', 'q'), 'star')), {});
+});
+
+test('an empty list means no key; a hand-edited file cannot hand one key to two actions', () => {
+  assert.deepEqual(plain(K.keysFor({archive:[]}, 'archive')), []);
+  assert.equal(K.effectiveMap({archive:[]}).e, undefined);
+  // An override wins over another action's default; two overrides on one key is a conflict.
+  const o = {star:['e'], undo:['e'], refresh:'x', bogus:['q']};
+  assert.equal(K.effectiveMap(o).e, 'star');
+  assert.deepEqual(plain(K.conflicts(o)), ['undo']);
+  assert.deepEqual(plain(K.keysFor(o, 'refresh')), ['Shift+r']);
+  assert.deepEqual(plain(K.unbound(o)), ['archive', 'undo']);
+  assert.equal(K.effectiveMap({archive:['Escape']}).Escape, undefined);
+  for (const bad of [null, undefined, [], 'x']) assert.equal(K.effectiveMap(bad).e, 'archive');
+});
+
+test('lookup lets Shift with an unbound key act as the key alone', () => {
+  assert.equal(K.lookup({}, 'Shift+e'), 'archive');
+  assert.equal(K.lookup({}, 'Shift+j'), 'nextFolder');
+  assert.equal(K.lookup({archive:['Shift+e']}, 'e'), '');
+  assert.equal(K.lookup({archive:['Shift+e']}, 'Shift+e'), 'archive');
+  assert.equal(K.lookup({}, null), ''); assert.equal(K.lookup({}, 'w'), '');
+});
+
+test('default settings match the backend with no file', () => {
+  const s = K.defaultSettings();
+  assert.deepEqual(plain(s), {v:1,keys:{},reading:{font:'',size:'m',spacing:'normal',density:'comfortable'},
+    openOnMove:true,markRead:'open',remoteImages:'ask',
+    notify:{off:[],quiet:{on:false,from:'22:00',to:'08:00'},showCode:true,copyCode:false},
+    signatures:{},downloads:'',linger:10,bar:{hidden:[]}});
+  s.keys.x = 1; assert.deepEqual(plain(K.defaultSettings().keys), {});
+});
+
+// ---- the panel ------------------------------------------------------------
+function controller(file, state) {
+  const context = vm.createContext(state);
+  const source = fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+  for (const [fn] of source.matchAll(/^  function \w+\([^\n]*\) \{[\s\S]*?^  \}/gm)) vm.runInContext(fn, context);
+  return context;
+}
+
+function panel(keys) {
+  const calls = [], requests = [], later = [];
+  const settings = K.defaultSettings(); settings.keys = keys || {};
+  const p = controller('Panel.qml', {Qt: {...Qt, callLater: f => later.push(f)}, KeyTable: K, settings,
+    busy:false, confirming:false, sending:false, configured:true, phase:'mail', aboutOpen:false, draft:null,
+    marked:[], query:'', status:'', opened:true, email:'a@example.test', loginAddress:'', signInError:'',
+    window:{visible:false}, statusTimer:{interval:0, restart(){}, stop(){}}, keySink:{forceActiveFocus(){}},
+    confirmDialog:{handleKey:()=>true}, composerLoader:{item:null},
+    readerLoader:{item:{scrollBy:n => calls.push(['scroll', n])}},
+    listLoader:{item:{searchField:{text:'', forceActiveFocus:() => calls.push(['search'])}}},
+    backend:{session:'one', request:(cmd, args, cb) => requests.push({cmd, args, cb})}});
+  for (const [name, args] of [['moveCurrent'], ['selectFolderBy'], ['moveCursor'], ['compose'], ['refreshAll'],
+    ['toggleStar'], ['toggleSeen'], ['toggleMark'], ['loadImages'], ['undoLast'], ['showAbout'], ['openCurrent'],
+    ['markAll'], ['clearMarks'], ['hideWindow']])
+    p[name] = (...a) => calls.push([name, ...a]);
+  return {p, calls, requests, later};
+}
+
+const press = (p, key, text, modifiers = 0) => p.handleKey({key, text, modifiers});
+
+test('with no settings every key does what it did before', () => {
+  const cases = [
+    [Qt.Key_J, 'j', 0, ['moveCursor', 1]], [Qt.Key_J, 'J', Qt.ShiftModifier, ['selectFolderBy', 1]],
+    [0x4b, 'K', Qt.ShiftModifier, ['selectFolderBy', -1]], [0x4b, 'k', 0, ['moveCursor', -1]],
+    [Qt.Key_Down, '', 0, ['moveCursor', 1]], [Qt.Key_Up, '', 0, ['moveCursor', -1]],
+    [Qt.Key_Return, '\r', 0, ['openCurrent', false]], [Qt.Key_Enter, '\r', 0, ['openCurrent', false]],
+    [Qt.Key_Space, ' ', 0, ['scroll', 300]], [Qt.Key_Space, ' ', Qt.ShiftModifier, ['scroll', -300]],
+    [Qt.Key_PageDown, '', 0, ['scroll', 300]], [Qt.Key_PageUp, '', 0, ['scroll', -300]],
+    [Qt.Key_Slash, '/', 0, ['search']], [0x43, 'c', 0, ['compose', 'new']],
+    [Qt.Key_R, 'r', 0, ['compose', 'reply']], [Qt.Key_R, 'R', Qt.ShiftModifier, ['refreshAll']],
+    [Qt.Key_A, 'a', 0, ['compose', 'reply_all']], [0x46, 'f', 0, ['compose', 'forward']],
+    [Qt.Key_E, 'e', 0, ['moveCurrent', 'all']], [Qt.Key_E, 'E', Qt.ShiftModifier, ['moveCurrent', 'all']],
+    [Qt.Key_NumberSign, '#', Qt.ShiftModifier, ['moveCurrent', 'trash']], [Qt.Key_Delete, '', 0, ['moveCurrent', 'trash']],
+    [0x53, 's', 0, ['toggleStar']], [0x55, 'u', 0, ['toggleSeen']], [0x58, 'x', 0, ['toggleMark']],
+    [0x49, 'i', 0, ['loadImages']], [Qt.Key_Z, 'z', 0, ['undoLast']],
+    [Qt.Key_Question, '?', Qt.ShiftModifier, ['showAbout']], [Qt.Key_A, '\u0001', Qt.ControlModifier, ['markAll']],
+    [Qt.Key_Escape, '\u001b', 0, ['hideWindow']],
+  ];
+  for (const [key, text, modifiers, expected] of cases) {
+    const {p, calls} = panel();
+    assert.equal(press(p, key, text, modifiers), true, text || String(key));
+    assert.deepEqual(calls, [expected], text || String(key));
+  }
+  const {p, calls} = panel();
+  assert.equal(press(p, 0x57, 'w', 0), false); assert.equal(press(p, Qt.Key_E, '\u0005', Qt.ControlModifier), false);
+  assert.deepEqual(calls, []);
+});
+
+test('a key from the settings replaces the default', () => {
+  const {p, calls} = panel({archive:['Shift+e']});
+  assert.equal(press(p, Qt.Key_E, 'E', Qt.ShiftModifier), true);
+  assert.deepEqual(calls, [['moveCurrent', 'all']]);
+  calls.length = 0;
+  assert.equal(press(p, Qt.Key_E, 'e', 0), false);
+  assert.deepEqual(calls, []);
+  const off = panel({trash:[]});
+  assert.equal(press(off.p, Qt.Key_Delete, '', 0), false); assert.equal(press(off.p, Qt.Key_NumberSign, '#', 0), false);
+  assert.deepEqual(off.calls, []);
+});
+
+test('comma opens settings, Esc returns to mail, nothing else acts there', () => {
+  const {p, calls} = panel();
+  p.marked = [5];
+  assert.equal(press(p, Qt.Key_Comma, ',', 0), true); assert.equal(p.phase, 'settings');
+  assert.equal(press(p, Qt.Key_E, 'e', 0), false); assert.equal(press(p, Qt.Key_J, 'j', 0), false);
+  assert.equal(press(p, Qt.Key_Escape, '\u001b', 0), true);
+  assert.equal(p.phase, 'mail'); assert.deepEqual(calls, []); assert.deepEqual(p.marked, [5]);
+  // Not over a draft or a dialog.
+  p.draft = {}; p.openSettings(); assert.equal(p.phase, 'mail');
+  p.draft = null; p.confirming = true; p.openSettings(); assert.equal(p.phase, 'mail');
+});
+
+test('settings load after sign-in and a failed load keeps them', () => {
+  const {p, requests} = panel();
+  Object.assign(p, {accounts:[], accountId:'', version:'', configured:false, pollTimer:{restart(){}}, resetMailbox(){}});
+  p.applyAccount({configured:true, session:'one', account:'A', accounts:[], email:'a@example.test'});
+  const load = requests.find(r => r.cmd === 'settings'); assert.ok(load);
+  const next = K.defaultSettings(); next.linger = 30;
+  load.cb(true, next); assert.equal(p.settings.linger, 30);
+  p.loadSettings(); requests.pop().cb(false, 'broken'); assert.equal(p.settings.linger, 30);
+  requests.length = 0;
+  p.applyAccount({configured:false, session:'one', account:'', accounts:[], email:''});
+  assert.deepEqual(requests, []);
+});
+
+test('saving a setting takes the backend reply or shows its error', () => {
+  const {p, requests} = panel(); const results = [];
+  p.saveSetting('linger', 30, ok => results.push(ok));
+  const save = requests.pop(); assert.equal(save.cmd, 'set_setting'); assert.deepEqual(plain(save.args), {key:'linger', value:30});
+  const next = K.defaultSettings(); next.linger = 30;
+  save.cb(true, next); assert.equal(p.settings.linger, 30); assert.equal(p.status, 'Saved');
+  p.saveSetting('linger', 5, ok => results.push(ok)); requests.pop().cb(false, 'Choose off, 10 or 30 minutes');
+  assert.equal(p.settings.linger, 30); assert.equal(p.status, 'Choose off, 10 or 30 minutes');
+  assert.deepEqual(results, [true, false]);
+});
+
+test('closing with a draft shows the window again only after the close handler', () => {
+  const {p, later} = panel(); p.draft = {owner:'A'};
+  p.requestClose();
+  assert.equal(p.window.visible, false); assert.equal(p.confirming, true); assert.equal(later.length, 1);
+  later.shift()(); assert.equal(p.window.visible, true);
+  // The host closed it meanwhile: stay hidden.
+  p.window.visible = false; p.requestClose(); p.opened = false; later.shift()(); assert.equal(p.window.visible, false);
+});
