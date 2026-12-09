@@ -5,8 +5,14 @@
 
 use crate::mailbox::{Folder, Page, Person, Summary};
 use crate::message;
+use crate::settings::Settings;
 use serde_json::{Value, json};
+use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The demo's settings live in memory: the screenshots never read or write
+/// the real settings file.
+static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(Mutex::default);
 
 const ME: (&str, &str) = ("Alex Rivera", "alex@example.com");
 
@@ -310,6 +316,13 @@ pub fn dispatch(req: &Value, email: &str) -> Result<Value, String> {
                 .map(|d| json!(d))
                 .ok_or_else(|| "No such message".into())
         }
+        "settings" => Ok(json!(*SETTINGS.lock().unwrap_or_else(|e| e.into_inner()))),
+        "set_setting" => {
+            let key = req.get("key").and_then(Value::as_str).ok_or("missing key")?;
+            let mut settings = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+            settings.apply(key, req.get("value").unwrap_or(&Value::Null))?;
+            Ok(json!(*settings))
+        }
         "flag" | "move" | "undo" => Ok(Value::Null),
         // Demo bodies are built in memory: nothing to read ahead.
         "prefetch" => Ok(json!([])),
@@ -343,6 +356,19 @@ mod tests {
             );
         }
         assert_eq!(page["messages"].as_array().unwrap().len(), INBOX.len());
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let ask = |req: Value| dispatch(&req, ME.1);
+        assert_eq!(ask(json!({"cmd": "settings"})).unwrap()["linger"], 10);
+        let changed = ask(json!({"cmd": "set_setting", "key": "reading.size", "value": "xl"}))
+            .unwrap();
+        assert_eq!(changed["reading"]["size"], "xl");
+        assert_eq!(ask(json!({"cmd": "settings"})).unwrap(), changed);
+        assert!(ask(json!({"cmd": "set_setting", "key": "linger", "value": 5})).is_err());
+        assert!(ask(json!({"cmd": "set_setting", "value": 10})).is_err());
+        assert_eq!(ask(json!({"cmd": "settings"})).unwrap(), changed);
     }
 
     #[test]

@@ -63,6 +63,13 @@ impl Server {
                 .map_err(fail)?;
             self.accounts = next;
             drop(lock);
+            // Best effort: what is left behind only names an address.
+            let mut settings = Settings::load();
+            let before = settings.clone();
+            settings.forget(&entry.account.email);
+            if settings != before {
+                let _ = settings.save();
+            }
             crate::unread::refresh();
             if changed {
                 self.end_session();

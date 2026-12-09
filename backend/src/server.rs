@@ -19,6 +19,7 @@ use crate::liveness;
 use crate::mailbox::{MailError, Mailbox};
 use crate::message;
 use crate::send::{self, Outgoing};
+use crate::settings::Settings;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -530,6 +531,18 @@ impl Server {
                 message::draft(&raw, &mode, &me)
                     .map(|d| json!(d))
                     .ok_or_else(|| fail("Could not read the message"))
+            }
+            "settings" => Ok(json!(Settings::load())),
+            "set_setting" => {
+                let key = str_arg(req, "key")?;
+                let mut settings = Settings::load();
+                settings
+                    .apply(key, req.get("value").unwrap_or(&Value::Null))
+                    .map_err(fail)?;
+                settings
+                    .save()
+                    .map_err(|e| fail(format!("Could not save the settings: {e}")))?;
+                Ok(json!(settings))
             }
             other => Err(fail(format!("unknown command {other}"))),
         }
