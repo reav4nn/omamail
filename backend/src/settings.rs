@@ -29,7 +29,7 @@ const MAX_PATH_BYTES: usize = 4096;
 const SIZES: &[&str] = &["s", "m", "l", "xl"];
 const SPACINGS: &[&str] = &["compact", "normal", "airy"];
 const DENSITIES: &[&str] = &["compact", "comfortable"];
-const MARK_READ: &[&str] = &["open", "delay"];
+const MARK_READ: &[&str] = &["open", "delay", "never"];
 const REMOTE_IMAGES: &[&str] = &["ask", "always"];
 const LINGER_MINUTES: &[u64] = &[0, 10, 30];
 
@@ -571,7 +571,10 @@ mod tests {
         assert_eq!(s.linger, 30, "a rejected value leaves the old one");
         assert!(s.apply("markRead", &json!("delay")).is_ok());
         assert_eq!(s.mark_read, "delay");
-        assert!(s.apply("markRead", &json!("never")).is_err());
+        assert!(s.apply("markRead", &json!("never")).is_ok());
+        assert_eq!(s.mark_read, "never");
+        assert!(s.apply("markRead", &json!("sometimes")).is_err());
+        assert_eq!(s.mark_read, "never");
         assert!(s.apply("downloads", &json!("relative/dir")).is_err());
         assert!(
             s.apply("downloads", &json!(dir.path().join("missing")))
@@ -661,6 +664,20 @@ mod tests {
         );
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"from\": \"23:15\""), "{text}");
+    }
+
+    #[test]
+    fn every_mark_read_choice_loads_back() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.json");
+        for choice in ["open", "delay", "never"] {
+            let mut s = Settings::default();
+            s.apply("markRead", &json!(choice)).unwrap();
+            s.save_to(&path).unwrap();
+            assert_eq!(Settings::load_from(&path).mark_read, choice);
+        }
+        fs::write(&path, json!({"markRead": "never"}).to_string()).unwrap();
+        assert_eq!(Settings::load_from(&path).mark_read, "never");
     }
 
     #[test]
