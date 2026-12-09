@@ -26,6 +26,7 @@ var icons = {
   open: "\u{f03cc}",
   logout: "\u{f0343}",
   about: "\u{f02fd}",
+  settings: "\u{f0493}",
   close: "\u{f0156}"
 }
 

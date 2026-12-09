@@ -7,30 +7,31 @@
 //
 // A key name is a lowercase letter, a named key (Space, PageUp, PageDown,
 // Delete, Backspace, Home, End, Tab) or a character as typed ("#", "?").
-// Letters and named keys take an optional "Shift+".
+// Letters and named keys take an optional "Shift+". `group` heads the
+// action's section on the settings screen.
 var actions = [
-  { id: "next", label: "Next message", keys: ["j"] },
-  { id: "prev", label: "Previous message", keys: ["k"] },
-  { id: "nextFolder", label: "Next folder", keys: ["Shift+j"] },
-  { id: "prevFolder", label: "Previous folder", keys: ["Shift+k"] },
-  { id: "scrollDown", label: "Scroll down", keys: ["Space"] },
-  { id: "scrollUp", label: "Scroll up", keys: ["Shift+Space"] },
-  { id: "pageDown", label: "Page down", keys: ["PageDown"] },
-  { id: "pageUp", label: "Page up", keys: ["PageUp"] },
-  { id: "search", label: "Search", keys: ["/"] },
-  { id: "compose", label: "Compose", keys: ["c"] },
-  { id: "reply", label: "Reply", keys: ["r"] },
-  { id: "replyAll", label: "Reply to all", keys: ["a"] },
-  { id: "forward", label: "Forward", keys: ["f"] },
-  { id: "archive", label: "Archive", keys: ["e"] },
-  { id: "trash", label: "Delete", keys: ["#", "Delete"] },
-  { id: "star", label: "Star", keys: ["s"] },
-  { id: "toggleRead", label: "Mark read or unread", keys: ["u"] },
-  { id: "mark", label: "Select", keys: ["x"] },
-  { id: "loadImages", label: "Load images", keys: ["i"] },
-  { id: "undo", label: "Undo", keys: ["z"] },
-  { id: "refresh", label: "Refresh", keys: ["Shift+r"] },
-  { id: "about", label: "About", keys: ["?"] }
+  { id: "next", label: "Next message", keys: ["j"], group: "Moving" },
+  { id: "prev", label: "Previous message", keys: ["k"], group: "Moving" },
+  { id: "nextFolder", label: "Next folder", keys: ["Shift+j"], group: "Moving" },
+  { id: "prevFolder", label: "Previous folder", keys: ["Shift+k"], group: "Moving" },
+  { id: "scrollDown", label: "Scroll down", keys: ["Space"], group: "Moving" },
+  { id: "scrollUp", label: "Scroll up", keys: ["Shift+Space"], group: "Moving" },
+  { id: "pageDown", label: "Page down", keys: ["PageDown"], group: "Moving" },
+  { id: "pageUp", label: "Page up", keys: ["PageUp"], group: "Moving" },
+  { id: "search", label: "Search", keys: ["/"], group: "Moving" },
+  { id: "compose", label: "Compose", keys: ["c"], group: "Writing" },
+  { id: "reply", label: "Reply", keys: ["r"], group: "Writing" },
+  { id: "replyAll", label: "Reply to all", keys: ["a"], group: "Writing" },
+  { id: "forward", label: "Forward", keys: ["f"], group: "Writing" },
+  { id: "archive", label: "Archive", keys: ["e"], group: "Acting on mail" },
+  { id: "trash", label: "Delete", keys: ["#", "Delete"], group: "Acting on mail" },
+  { id: "star", label: "Star", keys: ["s"], group: "Acting on mail" },
+  { id: "toggleRead", label: "Mark read or unread", keys: ["u"], group: "Acting on mail" },
+  { id: "mark", label: "Select", keys: ["x"], group: "Acting on mail" },
+  { id: "loadImages", label: "Load images", keys: ["i"], group: "Acting on mail" },
+  { id: "undo", label: "Undo", keys: ["z"], group: "Acting on mail" },
+  { id: "refresh", label: "Refresh", keys: ["Shift+r"], group: "Window" },
+  { id: "about", label: "About", keys: ["?"], group: "Window" }
 ]
 
 var fixed = ["Escape", "Return", "Enter", "Up", "Down", "Left", "Right", ","]
@@ -128,14 +129,69 @@ function keysFor(overrides, id) {
   return wanted(overrides, id).filter(function(k) { return map[k] === id })
 }
 
+// The action that has this key by default, or null.
+function defaultOwner(name) {
+  for (var i = 0; i < actions.length; i++) if (actions[i].keys.indexOf(name) >= 0) return actions[i]
+  return null
+}
+
 // The action a pressed key runs, or "". Shift with a key that has no binding
-// of its own does what the key does alone (Shift+E archives, as it always has).
+// of its own does what the key does alone (Shift+E archives, as it always
+// has), but only while that key is still with its default action and the
+// action keeps its default keys: once either is changed, Shift+key does
+// nothing until it is bound itself.
 function lookup(overrides, name) {
   if (!name) return ""
   var map = effectiveMap(overrides)
   if (Object.prototype.hasOwnProperty.call(map, name)) return map[name]
-  if (name.indexOf("Shift+") === 0 && Object.prototype.hasOwnProperty.call(map, name.slice(6))) return map[name.slice(6)]
-  return ""
+  if (name.indexOf("Shift+") !== 0 || defaultOwner(name)) return ""
+  var owner = defaultOwner(name.slice(6))
+  if (!owner || isOverride(overrides, owner.id) || map[name.slice(6)] !== owner.id) return ""
+  return owner.id
+}
+
+// A key name as people read it: Shift+j is "J".
+function display(name) {
+  var shift = name.indexOf("Shift+") === 0
+  var base = shift ? name.slice(6) : name
+  if (/^[a-z]$/.test(base)) return shift ? base.toUpperCase() : base
+  var words = { PageUp: "Page Up", PageDown: "Page Down" }
+  return (shift ? "Shift+" : "") + (words[base] || base)
+}
+
+// The first key of an action as people read it, or "" when it has none.
+function shortcut(overrides, id) {
+  var keys = keysFor(overrides, id)
+  return keys.length > 0 ? display(keys[0]) : ""
+}
+
+// Words after the keys in the mail view's hint line; an action without a
+// key drops out of it.
+var hints = [
+  [["next", "prev"], "move"], [["nextFolder", "prevFolder"], "folder"], [["search"], "search"],
+  [["compose"], "compose"], [["reply"], "reply"], [["replyAll"], "all"], [["forward"], "forward"],
+  [["archive"], "archive"], [["trash"], "delete"], [["star"], "star"], [["toggleRead"], "unread"]
+]
+
+function hint(overrides) {
+  var parts = []
+  for (var i = 0; i < hints.length; i++) {
+    var keys = hints[i][0].map(function(id) { return shortcut(overrides, id) }).filter(function(k) { return k })
+    if (keys.length > 0) parts.push(keys.join("/") + " " + hints[i][1])
+  }
+  return parts.join(" · ")
+}
+
+// The About card's line on marking.
+function markingHint(overrides) {
+  var mark = shortcut(overrides, "mark")
+  var acts = ["archive", "trash", "star", "toggleRead"].map(function(id) { return shortcut(overrides, id) })
+    .filter(function(k) { return k })
+  var parts = []
+  if (mark) parts.push(mark + " marks")
+  parts.push("Ctrl+A marks all")
+  if (acts.length > 0) parts.push(acts.join(" ") + " act on marks")
+  return parts.join(" · ")
 }
 
 function copy(overrides) {
@@ -196,6 +252,15 @@ function conflicts(overrides) {
   return actions.filter(function(a) {
     return isOverride(overrides, a.id) && wanted(overrides, a.id).some(function(k) { return map[k] !== a.id })
   }).map(function(a) { return a.id })
+}
+
+// The keys a file gives this action that another action holds:
+// [{key, by}], for actions set in the file.
+function taken(overrides, id) {
+  if (!action(id) || !isOverride(overrides, id)) return []
+  var map = effectiveMap(overrides)
+  return wanted(overrides, id).filter(function(k) { return map[k] !== id })
+    .map(function(k) { return { key: k, by: map[k] } })
 }
 
 function unbound(overrides) {

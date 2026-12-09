@@ -277,10 +277,12 @@ Item {
   }
 
   // Shown over the mailbox, which stays loaded and keeps refreshing.
+  // Keys come to the screen from here, not from the search field.
   function openSettings() {
     if (phase !== "mail" || busy || confirming || draft) return
     aboutOpen = false
     phase = "settings"
+    keySink.forceActiveFocus()
   }
 
   function mailboxLive() {
@@ -1197,6 +1199,7 @@ Item {
   function handleKey(event) {
     if (confirming) return confirmDialog.handleKey(event)
     if (busy) return true
+    if (phase === "settings" && settingsLoader.item && settingsLoader.item.route(event)) return true
     if (event.key === Qt.Key_Escape && (phase === "accounts" || phase === "settings")) { backToMailbox(); return true }
     if (aboutOpen && phase === "mail") {
       if (event.key === Qt.Key_Escape || event.key === Qt.Key_Question || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) aboutOpen = false
@@ -1397,6 +1400,16 @@ Item {
         sourceComponent: Accounts { app: mailApp }
       }
 
+      Loader {
+        id: settingsLoader
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: statusBar.top
+        active: mailApp.phase === "settings"
+        sourceComponent: Settings { app: mailApp }
+      }
+
       Item {
         id: mailView
         enabled: !mailApp.busy
@@ -1467,8 +1480,10 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        height: mailApp.phase === "mail" ? Style.space(24) : 0
-        visible: mailApp.phase === "mail"
+        // Also under the settings screen: "Saved" and save errors show here.
+        readonly property bool shown: mailApp.phase === "mail" || mailApp.phase === "settings"
+        height: shown ? Style.space(24) : 0
+        visible: shown
         color: Util.alpha(Commons.Color.foreground, 0.03)
 
         Rectangle {
@@ -1487,9 +1502,9 @@ Item {
           color: Qt.darker(Commons.Color.foreground, 1.6)
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
-          text: mailApp.draft
-            ? "Ctrl+Enter send · Tab next field · Esc discard"
-            : "j/k move · J/K folder · / search · c compose · r reply · a all · f forward · e archive · # delete · s star · u unread"
+          text: mailApp.phase === "settings" ? (settingsLoader.item ? settingsLoader.item.hint : "")
+            : mailApp.draft ? "Ctrl+Enter send · Tab next field · Esc discard"
+            : KeyTable.hint(mailApp.settings.keys)
         }
 
         Text {
@@ -1506,7 +1521,7 @@ Item {
           font.pixelSize: Style.font.caption
           text: mailApp.hoveredLink.length > 0 ? mailApp.hoveredLink
             : mailApp.status.length > 0 ? mailApp.status
-            : mailApp.marked.length > 0 ? mailApp.marked.length + " selected" : ""
+            : mailApp.marked.length > 0 && mailApp.phase === "mail" ? mailApp.marked.length + " selected" : ""
 
           MouseArea {
             anchors.fill: parent

@@ -6,11 +6,18 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "../Format.js" as Fmt
+import "../Keys.js" as KeyTable
 
 Item {
   id: root
 
   required property var app
+
+  // "Refresh (R)": the key in brackets follows the settings.
+  function tip(label, id) {
+    var key = KeyTable.shortcut(app.settings.keys, id)
+    return key ? label + " (" + key + ")" : label
+  }
 
   Column {
     id: header
@@ -45,7 +52,7 @@ Item {
       leftAlign: true
       iconText: Fmt.icons.compose
       text: "Compose"
-      tooltipText: "c"
+      tooltipText: KeyTable.shortcut(root.app.settings.keys, "compose")
       onClicked: root.app.compose("new")
     }
   }
@@ -127,8 +134,14 @@ Item {
 
     Button {
       iconText: Fmt.icons.refresh
-      tooltipText: "Refresh (R)"
+      tooltipText: root.tip("Refresh", "refresh")
       onClicked: root.app.refreshAll()
+    }
+
+    Button {
+      iconText: Fmt.icons.settings
+      tooltipText: "Settings (,)"
+      onClicked: root.app.openSettings()
     }
 
     Button {
@@ -139,7 +152,7 @@ Item {
 
     Button {
       iconText: Fmt.icons.about
-      tooltipText: "About (?)"
+      tooltipText: root.tip("About", "about")
       onClicked: root.app.showAbout()
     }
   }

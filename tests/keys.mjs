@@ -101,9 +101,58 @@ test('an empty list means no key; a hand-edited file cannot hand one key to two 
 test('lookup lets Shift with an unbound key act as the key alone', () => {
   assert.equal(K.lookup({}, 'Shift+e'), 'archive');
   assert.equal(K.lookup({}, 'Shift+j'), 'nextFolder');
+  assert.equal(K.lookup({}, 'Shift+Delete'), 'trash');
   assert.equal(K.lookup({archive:['Shift+e']}, 'e'), '');
   assert.equal(K.lookup({archive:['Shift+e']}, 'Shift+e'), 'archive');
   assert.equal(K.lookup({}, null), ''); assert.equal(K.lookup({}, 'w'), '');
+  // Other actions' keys don't matter.
+  assert.equal(K.lookup({star:['q']}, 'Shift+e'), 'archive');
+});
+
+test('the Shift fallback stops once the key\'s own action has been changed', () => {
+  // e moved to Star: Shift+E is not Star, and not Archive either.
+  const moved = K.assign({}, 'star', 'e');
+  assert.equal(K.lookup(moved, 'e'), 'star'); assert.equal(K.lookup(moved, 'Shift+e'), '');
+  assert.equal(K.lookup({archive:['q']}, 'Shift+e'), '');
+  // A key no action had by default never had a Shift meaning.
+  assert.equal(K.lookup({star:['w']}, 'Shift+w'), '');
+  // Shift+J was Next folder's own key: once that moves, it is not j.
+  assert.equal(K.lookup({nextFolder:['n']}, 'Shift+j'), '');
+  // A hand-edited file giving e to Star without touching Archive.
+  assert.equal(K.lookup({star:['e']}, 'Shift+e'), '');
+});
+
+test('key names read as they are typed', () => {
+  assert.equal(K.display('Shift+j'), 'J'); assert.equal(K.display('e'), 'e'); assert.equal(K.display('#'), '#');
+  assert.equal(K.display('Space'), 'Space'); assert.equal(K.display('Shift+Space'), 'Shift+Space');
+  assert.equal(K.display('PageDown'), 'Page Down'); assert.equal(K.display('Shift+Delete'), 'Shift+Delete');
+  assert.equal(K.shortcut({}, 'refresh'), 'R'); assert.equal(K.shortcut({}, 'trash'), '#');
+  assert.equal(K.shortcut({refresh:[]}, 'refresh'), ''); assert.equal(K.shortcut({}, 'nope'), '');
+});
+
+test('the hint lines follow the keys', () => {
+  assert.equal(K.hint({}), 'j/k move · J/K folder · / search · c compose · r reply · a all · f forward · e archive · # delete · s star · u unread');
+  assert.equal(K.markingHint({}), 'x marks · Ctrl+A marks all · e # s u act on marks');
+  const moved = K.assign({}, 'star', 'e');
+  assert.equal(K.hint(moved), 'j/k move · J/K folder · / search · c compose · r reply · a all · f forward · # delete · e star · u unread');
+  assert.equal(K.markingHint(moved), 'x marks · Ctrl+A marks all · # e u act on marks');
+  assert.match(K.hint({prev:[]}), /^j move · /);
+  assert.equal(K.markingHint({mark:[], archive:[], trash:[], star:[], toggleRead:[]}), 'Ctrl+A marks all');
+});
+
+test('every action belongs to a group, and groups are contiguous', () => {
+  const seen = [];
+  for (const a of K.actions) {
+    assert.ok(a.group, a.id);
+    if (seen[seen.length - 1] !== a.group) { assert.ok(!seen.includes(a.group), a.group); seen.push(a.group); }
+  }
+  assert.deepEqual(seen, ['Moving', 'Writing', 'Acting on mail', 'Window']);
+});
+
+test('a key a hand-edited file gives to two actions is reported on the loser', () => {
+  assert.deepEqual(plain(K.taken({star:['e'], undo:['e']}, 'undo')), [{key:'e', by:'star'}]);
+  assert.deepEqual(plain(K.taken({star:['e'], undo:['e']}, 'star')), []);
+  assert.deepEqual(plain(K.taken({star:['e']}, 'archive')), [], 'a default lost to an override is not a conflict');
 });
 
 test('default settings match the backend with no file', () => {
@@ -128,6 +177,7 @@ function panel(keys) {
   const settings = K.defaultSettings(); settings.keys = keys || {};
   const p = controller('Panel.qml', {Qt: {...Qt, callLater: f => later.push(f)}, KeyTable: K, settings,
     busy:false, confirming:false, sending:false, configured:true, phase:'mail', aboutOpen:false, draft:null,
+    settingsLoader:{item:null},
     marked:[], query:'', status:'', opened:true, email:'a@example.test', loginAddress:'', signInError:'',
     window:{visible:false}, statusTimer:{interval:0, restart(){}, stop(){}}, keySink:{forceActiveFocus(){}},
     confirmDialog:{handleKey:()=>true}, composerLoader:{item:null}, settingsLoaded:false, markPending:null,
@@ -181,6 +231,16 @@ test('a key from the settings replaces the default', () => {
   const off = panel({trash:[]});
   assert.equal(press(off.p, Qt.Key_Delete, '', 0), false); assert.equal(press(off.p, Qt.Key_NumberSign, '#', 0), false);
   assert.deepEqual(off.calls, []);
+});
+
+test('in settings, keys go to the settings screen first', () => {
+  const {p, calls} = panel(); const routed = [];
+  p.openSettings(); assert.equal(p.phase, 'settings');
+  p.settingsLoader.item = {route: e => { routed.push(e.key); return e.key !== Qt.Key_Escape; }};
+  assert.equal(press(p, Qt.Key_J, 'j', 0), true); assert.equal(press(p, Qt.Key_A, '\u0001', Qt.ControlModifier), true);
+  assert.deepEqual(routed, [Qt.Key_J, Qt.Key_A]); assert.deepEqual(calls, []);
+  // Whatever the screen leaves, Esc still goes back to mail.
+  assert.equal(press(p, Qt.Key_Escape, '\u001b', 0), true); assert.equal(p.phase, 'mail');
 });
 
 test('comma opens settings, Esc returns to mail, nothing else acts there', () => {
