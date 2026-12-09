@@ -44,9 +44,20 @@ pub fn parse_recipients(field: &str) -> Result<Vec<Mailbox>, String> {
     // Split on commas outside quotes so `"Doe, John" <j@x.az>` stays whole.
     let mut parts = Vec::new();
     let mut current = String::new();
+    // Inside quotes, `\"` and `\\` are escapes, as the composer writes them.
     let mut quoted = false;
+    let mut escaped = false;
     for ch in field.chars() {
+        if escaped {
+            escaped = false;
+            current.push(ch);
+            continue;
+        }
         match ch {
+            '\\' if quoted => {
+                escaped = true;
+                current.push(ch);
+            }
             '"' => {
                 quoted = !quoted;
                 current.push(ch);
@@ -200,6 +211,20 @@ mod tests {
         assert_eq!(list[1].email.to_string(), "a@b.az");
         assert!(parse_recipients("not an address").is_err());
         assert!(parse_recipients("a@b.az\r\nBcc: x@y.az").is_err());
+    }
+
+    #[test]
+    fn escaped_quotes_stay_inside_a_quoted_name() {
+        // The composer writes a suggested name with `"` or `,` as
+        // `"Doe \", Jr" <j@x.az>`; the escaped quote does not end the name.
+        let list = parse_recipients(r#""Doe \", Jr" <j@x.az>, a@b.az"#).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].email.to_string(), "j@x.az");
+        assert_eq!(list[0].name.as_deref(), Some(r#"Doe ", Jr"#));
+        assert_eq!(list[1].email.to_string(), "a@b.az");
+        let list = parse_recipients(r#""Back\\slash, Ann" <ann@x.az>"#).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].email.to_string(), "ann@x.az");
     }
 
     #[test]
