@@ -31,6 +31,11 @@ AreaPage {
 
   Component.onCompleted: readTimer()
 
+  // Builds on a change still being saved, so a quick second one keeps it.
+  function setCounted(email, on) {
+    app.saveSetting("bar.hidden", Fmt.withAddress(app.pendingOr("bar.hidden", settings.bar.hidden), email, !on))
+  }
+
   function readTimer() {
     timerReading = true
     timerReader.running = true
@@ -152,7 +157,7 @@ AreaPage {
       title: email
       description: checked ? "" : "Not counted in the bar"
       checked: Fmt.accountsWithout([email], root.settings.bar.hidden).length > 0
-      onToggled: function(on) { root.app.saveSetting("bar.hidden", Fmt.withAddress(root.settings.bar.hidden, email, !on)) }
+      onToggled: function(on) { root.setCounted(email, on) }
     }
   }
 }

@@ -133,6 +133,7 @@ function keyboard(keys = {}) {
   const app = {
     settings: {...K.defaultSettings(), keys}, saves: [], flashes: [], confirms: [],
     saveSetting(key, value, done) { this.saves.push({key, value: plain(value), done}); },
+    pendingOr(key, current) { return current; },
     flash(text) { this.flashes.push(text); },
     askConfirm(message, confirmText, action) { this.confirms.push({message, confirmText, action}); },
   };
@@ -247,6 +248,85 @@ const Fmt = (() => {
   vm.runInContext(source, context);
   return context;
 })();
+
+// ---- saves built on saves not answered yet (Panel.qml) -----------------------
+// The real panel's saveSetting and pendingOr, with the transport replaced.
+function panel(settings = K.defaultSettings()) {
+  const requests = [];
+  const p = controller('Panel.qml', {Qt, KeyTable: K, settings, settingsLoaded: true, pendingSettings: {}, settingsSeq: 0,
+    markPending: null, status: '', undoId: 0, statusTimer: {interval: 0, restart() {}, stop() {}},
+    backend: {session: 'one', request: (cmd, args, cb) => requests.push({cmd, args: plain(args), cb})}});
+  const saves = () => requests.filter(r => r.cmd === 'set_setting');
+  // The backend's answer: the stored settings with that one change.
+  const answer = (r, ok = true) => {
+    if (!ok) return r.cb(false, 'Could not save');
+    const next = plain(p.settings);
+    const [head, tail] = r.args.key.split('.');
+    if (tail) next[head][tail] = r.args.value; else next[head] = r.args.value;
+    r.cb(true, next);
+  };
+  return {p, saves, answer};
+}
+
+test('a second key chosen before the first is saved keeps the first', () => {
+  const {p, saves, answer} = panel();
+  const k = controller('components/settings/KeyboardArea.qml', {Qt, KeyTable: K, app: p, current: 0, capturing: false,
+    count: K.actions.length + 1});
+  k.current = row('star'); k.activate(); k.take(ev(Qt.Key_Q, 'q'));
+  k.current = row('refresh'); k.activate(); k.take(ev(Qt.Key_Z, 'Z', Qt.ShiftModifier));
+  assert.deepEqual(saves().map(r => r.args.value), [{star: ['q']}, {star: ['q'], refresh: ['Shift+z']}]);
+  // The first reply leaves the newer value pending; the second settles it.
+  answer(saves()[0]);
+  assert.deepEqual(plain(p.pendingOr('keys', p.settings.keys)), {star: ['q'], refresh: ['Shift+z']});
+  answer(saves()[1]);
+  assert.deepEqual(plain(p.settings.keys), {star: ['q'], refresh: ['Shift+z']});
+  assert.deepEqual(plain(p.pendingSettings), {});
+  // Backspace and Reset all read the pending value too.
+  k.current = row('star'); k.take(ev(Qt.Key_Backspace));
+  assert.deepEqual(saves()[2].args.value, {refresh: ['Shift+z']});
+  k.current = row('refresh'); k.take(ev(Qt.Key_Backspace));
+  assert.deepEqual(saves()[3].args.value, {});
+  const asked = [];
+  p.askConfirm = (message, confirmText, action) => asked.push(action);
+  k.current = k.count - 1; k.activate();
+  assert.equal(asked.length, 0, 'every key is already on its way back to the default');
+});
+
+test('a failed save drops its pending value and the stored one shows again', () => {
+  const {p, saves, answer} = panel();
+  p.saveSetting('notify.off', ['a@x.com']);
+  assert.deepEqual(plain(p.pendingOr('notify.off', p.settings.notify.off)), ['a@x.com']);
+  let result = null;
+  p.saveSetting('bar.hidden', ['a@x.com'], ok => { result = ok; });
+  answer(saves()[0], false);
+  assert.deepEqual(plain(p.pendingOr('notify.off', p.settings.notify.off)), []);
+  assert.deepEqual(plain(p.pendingOr('bar.hidden', p.settings.bar.hidden)), ['a@x.com'], 'other keys stay pending');
+  answer(saves()[1]); assert.equal(result, true);
+  assert.deepEqual(plain(p.settings.bar.hidden), ['a@x.com'], 'now stored, not pending');
+  assert.deepEqual(plain(p.pendingSettings), {});
+  // An older failure leaves a newer request pending.
+  p.saveSetting('notify.off', ['a@x.com']); p.saveSetting('notify.off', ['a@x.com', 'b@y.com']);
+  answer(saves()[2], false);
+  assert.deepEqual(plain(p.pendingOr('notify.off', [])), ['a@x.com', 'b@y.com']);
+  // A new session forgets requests whose replies will never come.
+  Object.assign(p, {listToken: 0, messages: {clear() {}}, openTimer: p.statusTimer, markTimer: p.statusTimer, dropView() {}, setQuery() {}});
+  p.resetMailbox();
+  assert.deepEqual(plain(p.pendingSettings), {});
+});
+
+test('account lists and quiet hours build on the change not answered yet', () => {
+  const {p, saves} = panel();
+  p.accounts = [{email: 'a@x.com'}, {email: 'b@y.com'}];
+  const n = controller('components/settings/NotificationsArea.qml', {Qt, Fmt, app: p,
+    get notify() { return p.settings.notify; }, get quiet() { return p.settings.notify.quiet; }});
+  n.setNotifies('a@x.com', false); n.setNotifies('b@y.com', false);
+  assert.deepEqual(saves().map(r => r.args.value), [['a@x.com'], ['a@x.com', 'b@y.com']]);
+  n.saveQuiet({on: true}); n.saveQuiet({from: '23:00'});
+  assert.deepEqual(saves()[3].args.value, {on: true, from: '23:00', to: '08:00'});
+  const o = controller('components/settings/OtherArea.qml', {Qt, Fmt, app: p, get settings() { return p.settings; }});
+  o.setCounted('a@x.com', false); o.setCounted('b@y.com', false); o.setCounted('a@x.com', true);
+  assert.deepEqual(saves().slice(4).map(r => r.args.value), [['a@x.com'], ['a@x.com', 'b@y.com'], ['b@y.com']]);
+});
 
 test('quiet hours are read as H:MM or HH:MM and nothing else', () => {
   assert.equal(Fmt.parseTime('7:30'), 450);

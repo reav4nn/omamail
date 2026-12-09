@@ -187,6 +187,11 @@ Item {
   // {folder, uid}: the open message, unread, that is to be marked read once
   // the settings allow it (later, after a delay, or now they are known).
   property var markPending: null
+  // Setting key to {value, seq}: what was last asked to be saved and has
+  // no answer yet. A second change made before the answer builds on it
+  // (pendingOr), or it would undo the first one.
+  property var pendingSettings: ({})
+  property int settingsSeq: 0
 
   // `undo`: offer that move back for as long as the message shows.
   function flash(text, undo) {
@@ -229,6 +234,7 @@ Item {
     syncStage = ""; syncNote = ""; freshAbove = -1; preview = null; warm = []
     total = 0; selectedUid = -1; cursor = -1; refreshPending = false
     undoId = 0; pendingSelectUid = -1; pendingSelectFolder = ""; pendingSelectValidity = 0; markPending = null
+    pendingSettings = ({})
     status = ""; hoveredLink = ""; aboutOpen = false; confirming = false; confirmAction = null
   }
 
@@ -255,15 +261,36 @@ Item {
     })
   }
 
-  // The first answer decides about a message opened while waiting for it.
+  // The first answer decides about a message opened while waiting for it:
+  // it is marked as chosen, and its blocked images load if they always do.
   function settingsKnown() {
     if (settingsLoaded) return
     settingsLoaded = true
     scheduleMark()
+    if (settings.remoteImages === "always") loadImages()
+  }
+
+  // The value a new change to `key` starts from: the one still being saved,
+  // else `current` (the stored one).
+  function pendingOr(key, current) {
+    var p = pendingSettings[key]
+    return p ? p.value : current
   }
 
   function saveSetting(key, value, done) {
+    var seq = ++settingsSeq
+    var pending = {}
+    for (var k in pendingSettings) pending[k] = pendingSettings[k]
+    pending[key] = {value: value, seq: seq}
+    pendingSettings = pending
     backend.request("set_setting", {key: key, value: value}, function(ok, data) {
+      // Only the latest request for a key settles it. A failed one is
+      // dropped too, so the stored value shows again.
+      if (pendingSettings[key] && pendingSettings[key].seq === seq) {
+        var left = {}
+        for (var k in pendingSettings) if (k !== key) left[k] = pendingSettings[k]
+        pendingSettings = left
+      }
       if (ok && data && typeof data === "object") {
         settings = data
         settingsKnown()
@@ -760,6 +787,8 @@ Item {
         markPending = { folder: path, uid: uid }
         scheduleMark()
       }
+      // Asked for before the settings said "always", which they now do.
+      if (!withImages && settingsLoaded && settings.remoteImages === "always") loadImages()
     })
   }
 
@@ -974,14 +1003,15 @@ Item {
     if (marked.length > 0) {
       var rows = markedRows()
       if (rows.length === 0) { marked = []; return }
-      cancelPendingMark(folder, uidsOf(rows))
+      // A refused toggle changes nothing, the mark still to come included.
       if (refuseStaleRow(true)) return
+      cancelPendingMark(folder, uidsOf(rows))
       return bulkSeen(rows)
     }
     var t = target()
     if (!t) return
-    cancelPendingMark(t.folder, [t.uid])
     if (refuseStaleRow(true)) return
+    cancelPendingMark(t.folder, [t.uid])
     var i = rowFor(t.folder, t.uid)
     var on = i >= 0 ? !messages.get(i).seen : false
     backend.request("flag", { folder: t.folder, uids: [t.uid], flag: "seen", on: on, uidvalidity: generationFor(t.folder, t.uid) }, function(ok, data, code) {

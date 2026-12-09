@@ -180,7 +180,7 @@ function panel(keys) {
     settingsLoader:{item:null},
     marked:[], query:'', status:'', opened:true, email:'a@example.test', loginAddress:'', signInError:'',
     window:{visible:false}, statusTimer:{interval:0, restart(){}, stop(){}}, keySink:{forceActiveFocus(){}},
-    confirmDialog:{handleKey:()=>true}, composerLoader:{item:null}, settingsLoaded:false, markPending:null,
+    confirmDialog:{handleKey:()=>true}, composerLoader:{item:null}, settingsLoaded:false, markPending:null, pendingSettings:{}, settingsSeq:0,
     readerLoader:{item:{scrollBy:n => calls.push(['scroll', n])}},
     listLoader:{item:{searchField:{text:'', forceActiveFocus:() => calls.push(['search'])}}},
     backend:{session:'one', request:(cmd, args, cb) => requests.push({cmd, args, cb})}});
@@ -277,6 +277,7 @@ test('saving a setting takes the backend reply or shows its error', () => {
   p.saveSetting('linger', 5, ok => results.push(ok)); requests.pop().cb(false, 'Choose off, 10 or 30 minutes');
   assert.equal(p.settings.linger, 30); assert.equal(p.status, 'Choose off, 10 or 30 minutes');
   assert.deepEqual(results, [true, false]);
+  assert.deepEqual(plain(p.pendingSettings), {}, 'answered saves leave nothing pending');
 });
 
 test('closing with a draft shows the window again only after the close handler', () => {

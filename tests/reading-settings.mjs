@@ -81,7 +81,7 @@ function wire(change = {}, extra = {}) {
   const p = controller('Panel.qml', {busy:false, confirming:false, sending:false, configured:true, phase:'mail',
     accounts:[{id:'A',email:'a@example.test'}], accountId:'A', email:'a@example.test', draft:null, sendError:'',
     backend:{session:'one', request:(cmd, args, cb) => requests.push({cmd, args, cb})},
-    settings, settingsLoaded:true, markPending:null, markTimer:timer(), openTimer:timer(),
+    settings, settingsLoaded:true, markPending:null, pendingSettings:{}, settingsSeq:0, markTimer:timer(), openTimer:timer(),
     pollTimer:{restart(){}}, noteTimer:{restart(){},stop(){}}, statusTimer:{stop(){},restart(){}}, aboutOpen:false,
     messages:model([row(5, false), row(6, false), row(7, true)]),
     folders:[{path:'INBOX',name:'Inbox',role:'inbox',unread:2}], folder:'INBOX', query:'', listToken:4, viewToken:3,
@@ -144,6 +144,24 @@ test('a manual u before the delay cancels it for that message', () => {
   sent('flag')[0].cb(true, null);
   p.markOpenedMessage();
   assert.equal(sent('flag').length, 1);
+});
+
+test('a u refused while the list updates leaves the delayed mark alone', () => {
+  for (const bulk of [false, true]) {
+    const {p, sent, reply} = wire({markRead:'delay'});
+    p.openCurrent(false); reply(sent('open')[0]);
+    assert.equal(p.markTimer.running, true);
+    // The list is being read again: the row's seen state is not known.
+    p.listLive = false; p.loadingList = true;
+    if (bulk) p.marked = [5];
+    p.toggleSeen();
+    assert.equal(sent('flag').length, 0, String(bulk));
+    assert.equal(p.status, 'Updating the list…');
+    assert.equal(p.markTimer.running, true, String(bulk));
+    assert.deepEqual({...p.markPending}, {folder:'INBOX', uid:5});
+    p.markOpenedMessage();
+    assert.equal(sent('flag').length, 1, String(bulk));
+  }
 });
 
 test('never leaves opened mail unread', () => {
@@ -219,6 +237,40 @@ test('an open before the settings arrive waits for them to mark or load images',
   p.loadSettings(); sent('settings')[0].cb(true, K.defaultSettings());
   p.openCurrent(false);
   assert.equal(sent('open')[0].args.mark, true);
+});
+
+test('images blocked before the settings arrived load once they say always', () => {
+  // The message came first.
+  const {p, sent, reply} = wire({}, {settingsLoaded:false});
+  p.showMessage('INBOX', 5, false, 1);
+  reply(sent('open')[0], {remote_images:2, images_loaded:false});
+  p.loadSettings();
+  sent('settings')[0].cb(true, {...K.defaultSettings(), remoteImages:'always', markRead:'never'});
+  assert.equal(sent('open').length, 2);
+  assert.equal(sent('open')[1].args.images, true); assert.equal(sent('open')[1].args.uid, 5);
+  reply(sent('open')[1], {remote_images:2, images_loaded:true});
+  assert.equal(p.view.images_loaded, true);
+  // A later answer loads nothing again.
+  p.loadSettings(); sent('settings')[1].cb(true, {...K.defaultSettings(), remoteImages:'always'});
+  assert.equal(sent('open').length, 2);
+
+  // The settings came while the message was still on its way.
+  const late = wire({}, {settingsLoaded:false});
+  late.p.showMessage('INBOX', 5, false, 1);
+  late.p.loadSettings();
+  late.sent('settings')[0].cb(true, {...K.defaultSettings(), remoteImages:'always'});
+  assert.equal(late.sent('open').length, 1);
+  late.reply(late.sent('open')[0], {remote_images:2, images_loaded:false});
+  assert.equal(late.sent('open').length, 2); assert.equal(late.sent('open')[1].args.images, true);
+
+  // Ask, or nothing blocked: nothing more is fetched.
+  for (const [choice, blocked] of [['ask', 2], ['always', 0]]) {
+    const w = wire({}, {settingsLoaded:false});
+    w.p.showMessage('INBOX', 5, false, 1);
+    w.reply(w.sent('open')[0], {remote_images:blocked, images_loaded:false});
+    w.p.loadSettings(); w.sent('settings')[0].cb(true, {...K.defaultSettings(), remoteImages:choice});
+    assert.equal(w.sent('open').length, 1, choice);
+  }
 });
 
 test('the signature of the sending account goes into the draft', () => {

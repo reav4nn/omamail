@@ -16,10 +16,16 @@ AreaPage {
   readonly property var quiet: notify.quiet
   readonly property color muted: Qt.darker(Commons.Color.foreground, 1.4)
 
+  // Changes build on one still being saved, so a quick second one keeps it.
   function saveQuiet(change, done) {
-    var next = { on: quiet.on, from: quiet.from, to: quiet.to }
+    var base = app.pendingOr("notify.quiet", quiet)
+    var next = { on: base.on, from: base.from, to: base.to }
     for (var key in change) next[key] = change[key]
     app.saveSetting("notify.quiet", next, done)
+  }
+
+  function setNotifies(email, on) {
+    app.saveSetting("notify.off", Fmt.withAddress(app.pendingOr("notify.off", notify.off), email, !on))
   }
 
   // A time typed in a field: stored as HH:MM, or refused with an example.
@@ -50,7 +56,7 @@ AreaPage {
       title: email
       description: checked ? "" : "No notifications for this account"
       checked: Fmt.accountsWithout([email], root.notify.off).length > 0
-      onToggled: function(on) { root.app.saveSetting("notify.off", Fmt.withAddress(root.notify.off, email, !on)) }
+      onToggled: function(on) { root.setNotifies(email, on) }
     }
   }
 

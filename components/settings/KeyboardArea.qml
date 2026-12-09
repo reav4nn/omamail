@@ -77,7 +77,7 @@ Item {
       return true
     }
     capturing = false
-    var keys = app.settings.keys
+    var keys = storedKeys()
     var id = KeyTable.actions[current].id
     var holder = KeyTable.effectiveMap(keys)[name]
     var next = KeyTable.assign(keys, id, name)
@@ -94,17 +94,22 @@ Item {
   function resetCurrent() {
     if (current >= KeyTable.actions.length) return
     var action = KeyTable.actions[current]
-    var keys = app.settings.keys
+    var keys = storedKeys()
     var next = KeyTable.reset(keys, action.id)
     if (sameKeys(next, keys)) app.flash(action.label + " already has its default " + (action.keys.length > 1 ? "keys" : "key"))
     else app.saveSetting("keys", next)
   }
 
   function resetAll() {
-    if (sameKeys(app.settings.keys, {})) return app.flash("Every key is already the default")
+    if (sameKeys(storedKeys(), {})) return app.flash("Every key is already the default")
     app.askConfirm("Put every key back to its default? The keys you chose are forgotten.", "Reset", function() {
       app.saveSetting("keys", {})
     })
+  }
+
+  // Including a change still being saved, so a quick second one keeps it.
+  function storedKeys() {
+    return app.pendingOr("keys", app.settings.keys)
   }
 
   function sameKeys(a, b) {
