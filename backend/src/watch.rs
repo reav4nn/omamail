@@ -82,10 +82,16 @@ fn now_secs() -> u64 {
 }
 
 fn load_state(entry: &Entry) -> State {
-    let mut state: State = std::fs::read(accounts::state(&entry.id).join("watch.json")).ok()
-        .and_then(|bytes| serde_json::from_slice::<State>(&bytes).ok())
-        .filter(|s| s.email == entry.account.email).unwrap_or_default();
-    state.account = entry.id.clone();
+    let bytes = std::fs::read(accounts::state(&entry.id).join("watch.json")).unwrap_or_default();
+    parse_state(&bytes, &entry.id, &entry.account.email)
+}
+
+/// The saved state of account `id`, or a fresh one when the file is
+/// unreadable or belongs to another address.
+fn parse_state(bytes: &[u8], id: &str, email: &str) -> State {
+    let mut state: State = serde_json::from_slice::<State>(bytes).ok()
+        .filter(|s| s.email == email).unwrap_or_default();
+    state.account = id.to_string();
     state
 }
 
@@ -123,6 +129,69 @@ fn action_argv(cmd: &str, state: &State, uid: u32) -> String {
     serde_json::json!([omamail_bin(), cmd, state.account, state.uidvalidity.to_string(), uid.to_string()]).to_string()
 }
 
+/// `text` with every appearance of `code` turned into dots of the same
+/// length, also where spaces, hyphens or invisible characters split it
+/// ("482 913"), as the code finder reads it.
+fn mask_code(text: &str, code: &str) -> String {
+    let code: Vec<char> = code.chars().collect();
+    let chars: Vec<char> = text.chars().collect();
+    let gap = |c: char| matches!(c, ' ' | '-' | '\u{a0}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{ad}');
+    let same = |a: char, b: char| a.eq_ignore_ascii_case(&b);
+    // Where the code starting at `i` ends, if it does start there.
+    let ends_at = |i: usize| -> Option<usize> {
+        let (mut j, mut k) = (i, 0);
+        while k < code.len() {
+            match chars.get(j) {
+                Some(&c) if same(c, code[k]) => k += 1,
+                Some(&c) if k > 0 && gap(c) => {}
+                _ => return None,
+            }
+            j += 1;
+        }
+        Some(j)
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        match ends_at(i).filter(|_| !code.is_empty()) {
+            Some(end) => {
+                out.extend(std::iter::repeat_n('•', code.len()));
+                i = end;
+            }
+            None => {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// What a plain new-mail notification says (summary, body) and the UID a
+/// click opens; nothing when notifications are off. A code that could not
+/// get its own notification is still hidden when codes are.
+fn plain_note(delivery: &Delivery, mail: &[&Summary]) -> Option<(String, String, Option<u32>)> {
+    if !delivery.post {
+        return None;
+    }
+    let hide = |s: &Summary, text: String| match otp::find_code(&s.subject, "") {
+        Some(code) if !delivery.show_code => mask_code(&text, &code),
+        _ => text,
+    };
+    match mail {
+        [] => None,
+        [one] => Some((hide(one, sender(one)), markup_escape(&hide(one, one.subject.clone())), Some(one.uid))),
+        many => {
+            let lines: Vec<String> = many
+                .iter()
+                .take(3)
+                .map(|s| markup_escape(&hide(s, format!("{}: {}", sender(s), s.subject))))
+                .collect();
+            Some((format!("{} new messages", many.len()), lines.join("\n"), None))
+        }
+    }
+}
+
 fn notify(state: &State, summary: String, body: String, open_uid: Option<u32>) {
     let argv = action_argv("open", state, open_uid.unwrap_or(0));
     let body = format!("{}\n{}", markup_escape(&state.email), body);
@@ -148,26 +217,40 @@ fn post(summary: String, body: String, hints: Vec<(String, String)>) {
     });
 }
 
-/// A notification whose click copies `code` instead of opening the mail.
+/// A notification whose click copies a code instead of opening the mail.
 /// `omarchy-exec-argv` carries only an account ID, UIDVALIDITY and UID;
 /// `copy` reads the code from the `0600` state file and pipes it to `wl-copy`.
-fn notify_code(state: &State, sender: String, domain: &str, subject: &str, code: &str, show_code: bool, uid: u32) {
-    let argv = action_argv("copy", state, uid);
-    let body = code_body(code, domain, subject, show_code);
-    let hints = vec![("omarchy-glyph".to_string(), GLYPH.to_string()), ("omarchy-exec-argv".to_string(), argv)];
-    post(sender, format!("{}\n{}", markup_escape(&state.email), body), hints);
+#[derive(Debug, PartialEq)]
+struct CodeNote {
+    summary: String,
+    body: String,
+    uid: u32,
 }
 
-/// The display name is the sender's to choose ("Your Bank"); the domain
-/// shows where the mail really came from. With the code hidden, the body
-/// only says there is one to copy.
-fn code_body(code: &str, domain: &str, subject: &str, show_code: bool) -> String {
+fn notify_code(state: &State, note: CodeNote) {
+    let argv = action_argv("copy", state, note.uid);
+    let hints = vec![("omarchy-glyph".to_string(), GLYPH.to_string()), ("omarchy-exec-argv".to_string(), argv)];
+    post(note.summary, note.body, hints);
+}
+
+/// The (summary, body) of a code notification. The display name is the
+/// sender's to choose ("Your Bank"); the domain shows where the mail really
+/// came from. With the code hidden, the body only says there is one to copy,
+/// and the code is masked wherever else it appears (most subjects state it).
+fn code_note(email: &str, sender: &str, domain: &str, subject: &str, code: &str, show_code: bool) -> (String, String) {
     let lead = if show_code {
         format!("<b>{}</b>  ·  click to copy", markup_escape(code))
     } else {
         "Verification code  ·  click to copy".to_string()
     };
-    format!("{lead}\n{}  ·  {}", markup_escape(domain), markup_escape(subject))
+    let hide = |text: &str| if show_code { text.to_string() } else { mask_code(text, code) };
+    let body = format!(
+        "{}\n{lead}\n{}  ·  {}",
+        markup_escape(&hide(email)),
+        markup_escape(&hide(domain)),
+        markup_escape(&hide(subject))
+    );
+    (hide(sender), body)
 }
 
 /// What the settings allow for one account's new mail right now.
@@ -195,8 +278,11 @@ fn in_quiet(on: bool, from: u32, to: u32, minutes: u32) -> bool {
 
 /// Minutes since local midnight.
 fn local_minutes() -> u32 {
+    // SAFETY: time accepts a null pointer and then only returns the time.
     let now = unsafe { libc::time(std::ptr::null_mut()) };
+    // SAFETY: libc::tm is plain integers (and a pointer that may be null), so all zeros is valid.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers come from live locals; localtime_r is the thread-safe form and writes only to tm.
     if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
         return 0;
     }
@@ -505,39 +591,53 @@ fn domain_of(s: &Summary) -> String {
 }
 
 fn notify_plain(state: &State, delivery: &Delivery, mail: &[&Summary]) {
-    if !delivery.post {
-        return;
-    }
-    match mail {
-        [] => {}
-        [one] => notify(state, sender(one), markup_escape(&one.subject), Some(one.uid)),
-        many => {
-            let lines: Vec<String> =
-                many.iter().take(3).map(|s| markup_escape(&format!("{}: {}", sender(s), s.subject))).collect();
-            notify(state, format!("{} new messages", many.len()), lines.join("\n"), None);
-        }
+    if let Some((summary, body, open_uid)) = plain_note(delivery, mail) {
+        notify(state, summary, body, open_uid);
     }
 }
 
+/// Remembers the codes and returns the notifications to post and the code
+/// to put on the clipboard. Codes are kept even when nothing is posted, so
+/// a later click (or one on a notification still on screen) can copy them.
+fn plan_codes(
+    state: &mut State,
+    delivery: &Delivery,
+    found: &[(&Summary, String)],
+    now: u64,
+) -> (Vec<CodeNote>, Option<String>) {
+    for (s, code) in found {
+        state.remember_code(s.uid, code.clone(), now);
+    }
+    let notes = if delivery.post {
+        found
+            .iter()
+            .map(|(s, code)| {
+                let (summary, body) =
+                    code_note(&state.email, &sender(s), &domain_of(s), &s.subject, code, delivery.show_code);
+                CodeNote { summary, body, uid: s.uid }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // One clipboard: the newest code wins.
+    let copy = found.last().filter(|_| delivery.copy_code).map(|(_, code)| code.clone());
+    (notes, copy)
+}
+
 /// Codes go to the 0600 state file before their notification: clicking it
-/// reads the code from there, so they are kept even when nothing is posted.
+/// reads the code from there.
 fn notify_codes(state: &mut State, delivery: &Delivery, found: &[(&Summary, String)]) {
     if found.is_empty() {
         return;
     }
-    let now = now_secs();
-    for (s, code) in found {
-        state.remember_code(s.uid, code.clone(), now);
-    }
+    let (notes, copy) = plan_codes(state, delivery, found, now_secs());
     save_state(state);
-    if delivery.post {
-        for (s, code) in found {
-            notify_code(state, sender(s), &domain_of(s), &s.subject, code, delivery.show_code, s.uid);
-        }
+    for note in notes {
+        notify_code(state, note);
     }
-    // One clipboard: the newest code wins.
-    if delivery.copy_code && let Some((_, code)) = found.last() {
-        pipe_to_wl_copy(code);
+    if let Some(code) = copy {
+        pipe_to_wl_copy(&code);
     }
 }
 
@@ -730,13 +830,82 @@ mod tests {
         assert_eq!(delivery(&s, "a@x.com", 600), Delivery { post: true, show_code: false, copy_code: true });
     }
 
+    fn mail(uid: u32, name: &str, subject: &str) -> Summary {
+        Summary {
+            uid,
+            from: vec![crate::mailbox::Person { name: name.into(), email: "noreply@bank.com".into() }],
+            to: Vec::new(),
+            subject: subject.into(),
+            timestamp: 0,
+            seen: false,
+            flagged: false,
+            attachment: false,
+        }
+    }
+
     #[test]
-    fn code_body_hides_digits() {
-        let hidden = code_body("482913", "bank.com", "Your code", false);
-        assert!(hidden.contains("Verification code"));
-        assert!(hidden.contains("click to copy"));
-        assert!(!hidden.contains("482913"));
-        assert!(code_body("482913", "bank.com", "Your code", true).contains("<b>482913</b>"));
+    fn a_hidden_code_shows_nowhere_in_the_notification() {
+        for subject in ["Your code is 482913", "Your code is 482 913", "Your code is 482-913", "Code 48\u{200b}2913"] {
+            let (summary, body) = code_note("me@x.com", "Bank 482913", "bank.com", subject, "482913", false);
+            for text in [&summary, &body] {
+                let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+                assert!(!digits.contains("482913"), "{subject}: {text}");
+                assert!(!text.contains("482"), "{subject}: {text}");
+            }
+            assert!(body.contains("••••••"), "{body}");
+            assert!(body.contains("Verification code"));
+        }
+        let (_, body) = code_note("me@x.com", "Bank", "bank.com", "Code: aB12cD", "aB12cD", false);
+        assert!(!body.contains("aB12cD"), "{body}");
+        let (summary, body) = code_note("me@x.com", "Bank", "bank.com", "Your code is 482913", "482913", true);
+        assert_eq!(summary, "Bank");
+        assert!(body.contains("<b>482913</b>"));
+        assert!(body.contains("Your code is 482913"));
+    }
+
+    #[test]
+    fn codes_are_kept_for_a_click_when_nothing_is_posted() {
+        let mut state = State { account: "acct".into(), email: "me@x.com".into(), uidvalidity: 7, ..State::default() };
+        let quiet = Delivery { post: false, show_code: true, copy_code: false };
+        let m = mail(42, "Bank", "Your code is 482913");
+        let (notes, copy) = plan_codes(&mut state, &quiet, &[(&m, "482913".into())], 1000);
+        assert!(notes.is_empty());
+        assert_eq!(copy, None);
+        // What save_state writes, as click("copy", …) reads it back.
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let mut stored = parse_state(&bytes, "acct", "me@x.com");
+        assert_eq!(stored.uidvalidity, 7);
+        assert_eq!(stored.code_for(42, 1001).as_deref(), Some("482913"));
+        assert_eq!(parse_state(&bytes, "acct", "other@x.com").code_for(42, 1001), None);
+    }
+
+    #[test]
+    fn posted_codes_follow_show_and_copy() {
+        let mut state = State { account: "acct".into(), email: "me@x.com".into(), uidvalidity: 7, ..State::default() };
+        let hidden = Delivery { post: true, show_code: false, copy_code: true };
+        let (a, b) = (mail(1, "Bank", "Your code is 111222"), mail(2, "Shop", "Code 333444"));
+        let (notes, copy) = plan_codes(&mut state, &hidden, &[(&a, "111222".into()), (&b, "333444".into())], 1000);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].uid, 1);
+        assert!(!notes[0].body.contains("111222") && !notes[1].body.contains("333444"));
+        assert_eq!(copy.as_deref(), Some("333444"), "the newest code wins the clipboard");
+        assert_eq!(state.code_for(1, 1000).as_deref(), Some("111222"));
+    }
+
+    #[test]
+    fn plain_mail_hides_a_code_it_could_not_announce() {
+        let hidden = Delivery { post: true, show_code: false, copy_code: false };
+        let m = mail(5, "Bank", "Your code is 482913");
+        let (_, body, uid) = plain_note(&hidden, &[&m]).unwrap();
+        assert_eq!(uid, Some(5));
+        assert!(!body.contains("482913"), "{body}");
+        let many = [&m, &m];
+        let (_, body, uid) = plain_note(&hidden, &many).unwrap();
+        assert_eq!(uid, None);
+        assert!(!body.contains("482913"), "{body}");
+        let shown = Delivery { show_code: true, ..hidden };
+        assert!(plain_note(&shown, &[&m]).unwrap().1.contains("482913"));
+        assert!(plain_note(&Delivery { post: false, ..shown }, &[&m]).is_none());
     }
 
     #[test]

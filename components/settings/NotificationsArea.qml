@@ -97,7 +97,7 @@ AreaPage {
 
   ToggleRow {
     title: "Show the code in the notification"
-    description: checked ? "" : "The notification only says there is a code. A click still copies it."
+    description: checked ? "" : "The notification only says there is a code and hides it in the subject. A click still copies it."
     checked: root.notify.showCode
     onToggled: function(on) { root.app.saveSetting("notify.showCode", on) }
   }
@@ -177,7 +177,8 @@ AreaPage {
 
       Text {
         textFormat: Text.PlainText
-        text: "northwind.example  ·  Your sign-in code"
+        // Most subjects state the code; with it hidden it is masked there too.
+        text: "northwind.example  ·  Your sign-in code is " + (root.notify.showCode ? "482913" : "••••••")
         color: root.muted
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall
