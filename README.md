@@ -68,16 +68,17 @@ and uses about 7 MB of memory.
   replies. Starring or moving a saved row waits until that reply confirms
   the mailbox. Removing an account deletes its file.
 - **Quick to open again.** After you close the window the backend stays
-  signed in for ten minutes by default, so opening it again skips the Gmail login and
-  the last mails you read open at once. Only the headers of new mail are
+  signed in for a while (ten minutes unless you change it in Settings), so
+  opening it again skips the Gmail login and the last mails you read open at
+  once. Only the headers of new mail are
   fetched; the rest of the list comes from the saved copy.
 - **Easy to read.** Mail is set in a proportional face at a comfortable
   size and line height, newsletters keep an even rhythm between their
   sections, and the small print at the bottom (address, legal line,
   unsubscribe links) is set small and quiet.
-- **Light.** A ~5 MB Rust backend using about 7 MB of RAM. By default, ten minutes
-  after the window closes it ends; only the notification service keeps
-  running.
+- **Light.** A ~5 MB Rust backend using about 7 MB of RAM. Ten minutes after
+  the window closes it ends (you can change this in Settings), and only the
+  notification service keeps running.
 - **Careful with mail.** HTML is sanitized, remote images load only when
   you ask, and attachments never overwrite a file or run as a program. See
   [Privacy and safety](#privacy-and-safety).
@@ -220,7 +221,7 @@ changes besides enabling the plugin.
 |---|---|
 | **Network** | `imap.gmail.com:993` and `smtp.gmail.com:465`, TLS only. A daily `git fetch` of this repository for the update check, and downloading the checksum-verified release binary from this repository during install. |
 | **Secrets** | The app password lives only in the keyring (`secret-tool`): never in argv, a file or a log. Notifications go straight to D-Bus and codes are piped to `wl-copy`, so senders, subjects and codes never appear in process arguments. |
-| **Files** | Backend in `~/.local/lib/omamail/`, account settings and `settings.json` in `~/.config/omamail/`, image, build and update caches in `~/.cache/omamail/`, service state and saved headers in `~/.local/state/omamail/` (including `unread.json`, the INBOX unread count per account, which only you can read), the window's socket in `$XDG_RUNTIME_DIR/omamail/` (only you can open it), attachments in `$XDG_DOWNLOAD_DIR` (or `~/Downloads`). |
+| **Files** | Backend in `~/.local/lib/omamail/`, account settings and `settings.json` in `~/.config/omamail/`, image, build and update caches in `~/.cache/omamail/`, service state and saved headers in `~/.local/state/omamail/` (including `unread.json`, the INBOX unread count per account, which only you can read), the window's socket in `$XDG_RUNTIME_DIR/omamail/` (only you can open it), attachments in `$XDG_DOWNLOAD_DIR` (or `~/Downloads`) unless you choose another folder in Settings. |
 | **Desktop** | Launcher entry and icon in `~/.local/share/`; `omamail-watch.service`, `omamail-update-check.service` and `.timer` in `~/.config/systemd/user/`. |
 
 How mail is handled:
@@ -231,11 +232,11 @@ How mail is handled:
 - **Links** open only for `http(s)` and `mailto`; the target shows in the
   status bar on hover.
 - **Remote images** stay blocked until you press *Load images*, so opening a
-  mail does not ping trackers. If you choose to always load them in Settings,
-  they load as soon as you open a mail. They are then fetched from public addresses
+  mail does not ping trackers. They are then fetched from public addresses
   only (no LAN, localhost or Tailscale), at most 40 images of 5 MB each. As
   in any mail client, the sender's server sees your IP, and `http://`
-  images travel unencrypted.
+  images travel unencrypted. If you choose to always load them in Settings,
+  they load as soon as you open a mail, with the same limits.
 - **Attachments** are saved under a sanitized name and never overwrite a
   file. *Save and open* opens only common document, image and media types,
   checked by extension and by content: a JAR named `invoice.pdf` is saved,

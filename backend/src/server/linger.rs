@@ -5,8 +5,9 @@
 //! user's runtime directory and copies its stdin and stdout over it,
 //! starting `omamail serve --linger` first when nothing answers. That
 //! backend serves one window at a time (a newer one replaces the old) and
-//! exits ten minutes after the last window closed, or at once when a
-//! window from another version attaches, so an update takes effect.
+//! exits once the last window has been closed for the linger time chosen
+//! in the settings (ten minutes by default), or at once when a window from
+//! another version attaches, so an update takes effect.
 //!
 //! The socket lives in a 0700 directory owned by the user, and every peer
 //! is checked to be the same user (SO_PEERCRED), so mail never crosses to
