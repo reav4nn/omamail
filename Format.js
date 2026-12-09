@@ -142,3 +142,80 @@ function withSignature(body, signature) {
   var block = "\n\n-- \n" + signature
   return text.length > 0 && text.charAt(0) !== "\n" ? block + "\n\n" + text : block + text
 }
+
+// ---- settings screen -------------------------------------------------------
+// "7:30" or "07:30" to minutes since midnight; null for anything else.
+function parseTime(text) {
+  var match = /^(\d{1,2}):(\d{2})$/.exec(String(text === null || text === undefined ? "" : text).trim())
+  if (!match) return null
+  var h = parseInt(match[1], 10), m = parseInt(match[2], 10)
+  return h < 24 && m < 60 ? h * 60 + m : null
+}
+
+// Minutes since midnight as "HH:MM", the form the settings file keeps.
+function formatTime(minutes) {
+  var two = function(n) { return (n < 10 ? "0" : "") + n }
+  return two(Math.floor(minutes / 60) % 24) + ":" + two(minutes % 60)
+}
+
+// The addresses of `list` (accounts or addresses) that `hidden` does not
+// name; addresses match whatever their case.
+function accountsWithout(list, hidden) {
+  var drop = (hidden || []).map(function(e) { return String(e).toLowerCase() })
+  var out = []
+  for (var i = 0; i < (list || []).length; i++) {
+    var item = list[i]
+    var email = item && typeof item === "object" ? String(item.email || "") : String(item)
+    if (email.length > 0 && drop.indexOf(email.toLowerCase()) < 0) out.push(email)
+  }
+  return out
+}
+
+// `list` with `email` in it (present) or out of it; other entries stay.
+function withAddress(list, email, present) {
+  var out = accountsWithout(list, [email])
+  if (!present) return out
+  var all = accountsWithout(list, [])
+  return all.length > out.length ? all : out.concat([email])
+}
+
+// The reading face choices: "Default" (the reader's own face), then the
+// installed families without symbol and emoji faces. The chosen face stays
+// listed whatever its name.
+function fontChoices(families, chosen) {
+  var symbols = /emoji|symbol|dingbat|wingding|webding|awesome|icons|^D050000L$/i
+  var seen = {}
+  var names = []
+  for (var i = 0; i < (families || []).length; i++) {
+    var name = String(families[i])
+    if (name.length === 0 || seen[name] || (symbols.test(name) && name !== chosen)) continue
+    seen[name] = true
+    names.push(name)
+  }
+  names.sort(function(a, b) { return a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0 })
+  return [{ value: "", label: "Default" }].concat(names.map(function(n) { return { value: n, label: n } }))
+}
+
+// ---- the daily update check (a systemd user timer) -------------------------
+var updateTimer = "omamail-update-check.timer"
+
+function timerStateCommand() {
+  return ["systemctl", "--user", "is-enabled", updateTimer]
+}
+
+// The commands that turn the timer on or off, run one after another. Turning
+// it off first leaves install.sh's marker, so a reinstall keeps it off.
+function timerSteps(on) {
+  if (on) return [["systemctl", "--user", "enable", "--now", updateTimer]]
+  var marker = "m=\"${XDG_STATE_HOME:-$HOME/.local/state}/omamail/update-timer-enabled\"; "
+    + "[ -e \"$m\" ] || install -Dm600 /dev/null \"$m\"; chmod 600 \"$m\""
+  return [["sh", "-c", marker], ["systemctl", "--user", "disable", "--now", updateTimer]]
+}
+
+// What `systemctl --user is-enabled` printed: on, off, missing or unknown.
+function timerState(output) {
+  var word = String(output || "").trim()
+  if (word === "enabled" || word === "enabled-runtime") return "on"
+  if (word === "not-found") return "missing"
+  return word.length > 0 ? "off" : "unknown"
+}

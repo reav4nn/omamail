@@ -25,11 +25,11 @@ Item {
 
   readonly property var areas: [
     { title: "Keyboard", about: "The keys of the mail view. Enter on a row, then press the new key. Backspace gives an action its default key back." },
-    { title: "Reading", about: "" },
-    { title: "Behaviour", about: "" },
-    { title: "Notifications", about: "" },
-    { title: "Writing", about: "" },
-    { title: "Other", about: "" }
+    { title: "Reading", about: "How mail reads: the typeface, size and spacing of the text, and the height of the list's rows." },
+    { title: "Behaviour", about: "What moving through the list does, when mail counts as read, and remote images." },
+    { title: "Notifications", about: "Which accounts tell you about new mail, the hours they keep quiet, and verification codes." },
+    { title: "Writing", about: "A signature for each account, added under \"-- \" above any quoted text when you write, reply or forward." },
+    { title: "Other", about: "Downloads, staying connected after the window closes, the update check and the bar's count." }
   ]
   property int areaIndex: 0
   // Whether j/k and Enter go to the chosen area or to the list of areas.
@@ -214,13 +214,58 @@ Item {
       // Reaches past the title's right edge by the rows' inner padding, so
       // the keys line up with the end of the description.
       width: title.width + Style.space(10)
-      sourceComponent: root.areaIndex === 0 ? keyboardArea : null
+      sourceComponent: [keyboardArea, readingArea, behaviourArea, notificationsArea, writingArea, otherArea][root.areaIndex] || null
     }
   }
 
   Component {
     id: keyboardArea
     KeyboardArea {
+      app: root.app
+      hasCursor: root.inArea
+      onPicked: root.inArea = true
+    }
+  }
+
+  Component {
+    id: readingArea
+    ReadingArea {
+      app: root.app
+      hasCursor: root.inArea
+      onPicked: root.inArea = true
+    }
+  }
+
+  Component {
+    id: behaviourArea
+    BehaviourArea {
+      app: root.app
+      hasCursor: root.inArea
+      onPicked: root.inArea = true
+    }
+  }
+
+  Component {
+    id: notificationsArea
+    NotificationsArea {
+      app: root.app
+      hasCursor: root.inArea
+      onPicked: root.inArea = true
+    }
+  }
+
+  Component {
+    id: writingArea
+    WritingArea {
+      app: root.app
+      hasCursor: root.inArea
+      onPicked: root.inArea = true
+    }
+  }
+
+  Component {
+    id: otherArea
+    OtherArea {
       app: root.app
       hasCursor: root.inArea
       onPicked: root.inArea = true

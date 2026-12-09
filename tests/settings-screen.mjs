@@ -6,6 +6,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import os from 'node:os';
+import path from 'node:path';
+import {spawnSync} from 'node:child_process';
 
 const Qt = {
   Key_Space: 0x20, Key_NumberSign: 0x23, Key_Comma: 0x2c, Key_Slash: 0x2f, Key_Question: 0x3f,
@@ -235,4 +238,140 @@ test('the cursor stays on the rows and holds still while capturing', () => {
   k.move(-1); assert.equal(k.current, 0);
   k.move(100); assert.equal(k.current, k.count - 1);
   k.current = 2; k.activate(); k.move(1); assert.equal(k.current, 2);
+});
+
+// ---- helpers of the other areas (Format.js) -----------------------------------
+const Fmt = (() => {
+  const context = vm.createContext({Qt});
+  const source = fs.readFileSync(new URL('../Format.js', import.meta.url), 'utf8').replace(/^\.pragma library$/m, '');
+  vm.runInContext(source, context);
+  return context;
+})();
+
+test('quiet hours are read as H:MM or HH:MM and nothing else', () => {
+  assert.equal(Fmt.parseTime('7:30'), 450);
+  assert.equal(Fmt.parseTime('07:30'), 450);
+  assert.equal(Fmt.parseTime(' 22:00 '), 1320);
+  assert.equal(Fmt.parseTime('0:00'), 0);
+  assert.equal(Fmt.parseTime('23:59'), 1439);
+  for (const bad of ['25:00', '24:00', '7', '', '7:60', '7:5', '123:00', 'ab:cd', '7:30pm', '-1:30', null, undefined])
+    assert.equal(Fmt.parseTime(bad), null, String(bad));
+});
+
+test('minutes are written back as HH:MM', () => {
+  assert.equal(Fmt.formatTime(0), '00:00');
+  assert.equal(Fmt.formatTime(450), '07:30');
+  assert.equal(Fmt.formatTime(1439), '23:59');
+  assert.equal(Fmt.formatTime(Fmt.parseTime('9:05')), '09:05');
+});
+
+test('accountsWithout keeps the accounts not listed, whatever the case', () => {
+  const accounts = [{email: 'a@x.com'}, {email: 'B@y.com'}, {email: 'c@z.com'}];
+  assert.deepEqual(plain(Fmt.accountsWithout(accounts, ['b@Y.com'])), ['a@x.com', 'c@z.com']);
+  assert.deepEqual(plain(Fmt.accountsWithout(accounts, [])), ['a@x.com', 'B@y.com', 'c@z.com']);
+  assert.deepEqual(plain(Fmt.accountsWithout(['a@x.com', 'd@w.com'], ['A@X.COM'])), ['d@w.com']);
+  assert.deepEqual(plain(Fmt.accountsWithout(null, ['a@x.com'])), []);
+  assert.deepEqual(plain(Fmt.accountsWithout(accounts, null)), ['a@x.com', 'B@y.com', 'c@z.com']);
+});
+
+test('an address goes into or out of a list without touching the others', () => {
+  assert.deepEqual(plain(Fmt.withAddress(['a@x.com'], 'b@y.com', true)), ['a@x.com', 'b@y.com']);
+  assert.deepEqual(plain(Fmt.withAddress(['a@x.com'], 'A@x.com', true)), ['a@x.com'], 'already there');
+  assert.deepEqual(plain(Fmt.withAddress(['a@x.com', 'gone@old.com'], 'A@X.com', false)), ['gone@old.com']);
+  assert.deepEqual(plain(Fmt.withAddress(null, 'a@x.com', true)), ['a@x.com']);
+});
+
+test('the font list starts with Default and leaves out symbol and emoji faces', () => {
+  const choices = plain(Fmt.fontChoices(['Noto Sans', 'Noto Color Emoji', 'Inter', 'Symbols Nerd Font', 'Inter', 'Noto Sans Symbols2', 'Font Awesome 6 Free', 'D050000L']));
+  assert.deepEqual(choices[0], {value: '', label: 'Default'});
+  assert.deepEqual(choices.slice(1).map(c => c.value), ['Inter', 'Noto Sans']);
+  assert.ok(choices.every(c => c.label === (c.value || 'Default')));
+  // A chosen face that the filter would hide stays choosable.
+  assert.ok(plain(Fmt.fontChoices(['Inter', 'Noto Color Emoji'], 'Noto Color Emoji')).some(c => c.value === 'Noto Color Emoji'));
+});
+
+test('the update check is driven through systemctl, never anything else', () => {
+  assert.deepEqual(plain(Fmt.timerStateCommand()), ['systemctl', '--user', 'is-enabled', 'omamail-update-check.timer']);
+  assert.deepEqual(plain(Fmt.timerSteps(true)), [['systemctl', '--user', 'enable', '--now', 'omamail-update-check.timer']]);
+  const off = plain(Fmt.timerSteps(false));
+  assert.equal(off.length, 2);
+  // The marker first, so a reinstall leaves the timer off even if disabling fails half way.
+  assert.deepEqual(off[0].slice(0, 2), ['sh', '-c']);
+  assert.match(off[0][2], /\$\{XDG_STATE_HOME:-\$HOME\/\.local\/state\}\/omamail\/update-timer-enabled/);
+  assert.match(off[0][2], /install -Dm600 \/dev\/null/);
+  assert.match(off[0][2], /chmod 600/);
+  assert.deepEqual(off[1], ['systemctl', '--user', 'disable', '--now', 'omamail-update-check.timer']);
+});
+
+test('the marker script makes a private empty file and keeps an existing one', () => {
+  const script = Fmt.timerSteps(false)[0][2];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omamail-marker-'));
+  try {
+    const run = env => spawnSync('sh', ['-c', script], {env: {...env, PATH: process.env.PATH}});
+    assert.equal(run({XDG_STATE_HOME: dir, HOME: '/nonexistent'}).status, 0);
+    const marker = dir + '/omamail/update-timer-enabled';
+    assert.equal(fs.statSync(marker).mode & 0o777, 0o600);
+    assert.equal(fs.readFileSync(marker, 'utf8'), '');
+    fs.chmodSync(marker, 0o644);
+    assert.equal(run({XDG_STATE_HOME: dir, HOME: '/nonexistent'}).status, 0);
+    assert.equal(fs.statSync(marker).mode & 0o777, 0o600);
+    // Without XDG_STATE_HOME it goes under HOME, as install.sh's does.
+    assert.equal(run({HOME: dir}).status, 0);
+    assert.ok(fs.existsSync(dir + '/.local/state/omamail/update-timer-enabled'));
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('the timer state is read from is-enabled', () => {
+  assert.equal(Fmt.timerState('enabled\n'), 'on');
+  assert.equal(Fmt.timerState('enabled-runtime\n'), 'on');
+  assert.equal(Fmt.timerState('disabled\n'), 'off');
+  assert.equal(Fmt.timerState('masked\n'), 'off');
+  assert.equal(Fmt.timerState('not-found\n'), 'missing');
+  assert.equal(Fmt.timerState(''), 'unknown');
+});
+
+// ---- the frame of the other areas (components/settings/AreaPage.qml) ---------
+function areaPage(rowCount = 3) {
+  const log = [];
+  const rows = Array.from({length: rowCount}, (_, i) => ({
+    name: 'row' + i,
+    activated() { log.push(['activated', i]); },
+    releaseRequested() { log.push(['release', i]); },
+  }));
+  const page = controller('components/settings/AreaPage.qml', {Qt, current: 0, stops: rows, count: rows.length, editingRow: null});
+  Object.defineProperty(page, 'currentRow', {get() { return rows[page.current] || null; }});
+  return {page, rows, log};
+}
+
+test('the cursor walks the rows and holds still during an edit', () => {
+  const {page, rows} = areaPage();
+  page.move(1); page.move(1); page.move(1); assert.equal(page.current, 2);
+  page.move(-5); assert.equal(page.current, 0);
+  page.editingRow = rows[0]; page.move(1); assert.equal(page.current, 0);
+});
+
+test('Enter runs the row under the cursor, not while a row is being edited', () => {
+  const {page, rows, log} = areaPage();
+  page.current = 1; page.activate();
+  page.editingRow = rows[1]; page.activate();
+  assert.deepEqual(log, [['activated', 1]]);
+});
+
+test('Esc ends an edit first and is left to the screen otherwise', () => {
+  const {page, rows, log} = areaPage();
+  assert.equal(page.cancel(), false);
+  page.editingRow = rows[2];
+  assert.equal(page.cancel(), true);
+  assert.deepEqual(log, [['release', 2]]);
+});
+
+test('during an edit every key that reaches the screen is the field\'s', () => {
+  const {page, rows} = areaPage();
+  for (const e of [ev(Qt.Key_J, 'j'), ev(Qt.Key_H, 'h'), ev(Qt.Key_Tab, '\t'), ev(Qt.Key_Return, '\r'), ev(Qt.Key_Down)])
+    assert.equal(page.take(e), false, 'nothing taken outside an edit');
+  page.editingRow = rows[0];
+  for (const e of [ev(Qt.Key_J, 'j'), ev(Qt.Key_H, 'h'), ev(Qt.Key_Tab, '\t'), ev(Qt.Key_Return, '\r'), ev(Qt.Key_Down)])
+    assert.equal(page.take(e), true);
 });
