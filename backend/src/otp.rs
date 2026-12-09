@@ -123,7 +123,10 @@ fn keyword_positions(lower: &[char]) -> Vec<(usize, usize)> {
             if lower[i..i + k.len()] == k[..] {
                 // Word start only: "pin" must not match inside "shopping".
                 let before_ok = i == 0 || !lower[i - 1].is_alphanumeric();
-                if before_ok {
+                // Most keywords take endings ("kodunuz", "confirmation"),
+                // but "pin" is also the start of "ping", "pink", "pinned".
+                let after_ok = *kw != "pin" || lower.get(i + k.len()).is_none_or(|c| !c.is_alphanumeric());
+                if before_ok && after_ok {
                     spots.push((i, i + k.len()));
                 }
                 i += k.len();
@@ -266,6 +269,21 @@ mod tests {
         ] {
             assert_eq!(find_code(subject, ""), None, "{subject}");
         }
+    }
+
+    #[test]
+    fn pin_is_a_word_not_a_prefix() {
+        for subject in [
+            "Ping timeout on api.example.az: 5000 ms",
+            "Pink Friday: 2500 items on sale",
+            "Pinned message in #general from 1234 users",
+            "Spotify: 4821 new pins",
+        ] {
+            assert_eq!(find_code(subject, ""), None, "{subject}");
+            assert!(!super::has_keyword(subject), "{subject}");
+        }
+        assert_eq!(find_code("Your PIN: 4821", ""), Some("4821".into()));
+        assert_eq!(find_code("PIN-kodunuz 4821", ""), Some("4821".into()));
     }
 
     #[test]
