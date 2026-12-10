@@ -44,6 +44,7 @@ function wire(uids = [10, 11, 12], extra = {}) {
     currentFlagged:false, warm:[], syncStage:'', refreshPending:false, pendingSelectUid:-1,
     Fmt:{person:()=> 'n'}, Qt:{callLater(){}, Key_Escape:1, Key_A:2, Key_X:3, ControlModifier:4, AltModifier:8, MetaModifier:16, ShiftModifier:32},
     listLoader:{item:null}, confirmDialog:{}, keySink:{forceActiveFocus(){}}, composerLoader:{item:{focusFirst(){}}},
+    settings:{openOnMove:true, markRead:'open', remoteImages:'ask'}, settingsLoaded:true, markPending:null, markTimer:{stop(){},restart(){}},
     ...extra});
   p.mailApp = p;
   return {p, requests};

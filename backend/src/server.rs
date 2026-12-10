@@ -14,11 +14,12 @@ mod linger;
 mod demo_commands;
 
 use crate::accounts::{self, Accounts};
-use crate::config::{self, Account};
+use crate::config::Account;
 use crate::liveness;
 use crate::mailbox::{MailError, Mailbox};
 use crate::message;
 use crate::send::{self, Outgoing};
+use crate::settings::Settings;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -531,6 +532,18 @@ impl Server {
                     .map(|d| json!(d))
                     .ok_or_else(|| fail("Could not read the message"))
             }
+            "settings" => Ok(json!(Settings::load())),
+            "set_setting" => {
+                let key = str_arg(req, "key")?;
+                let mut settings = Settings::load();
+                settings
+                    .apply(key, req.get("value").unwrap_or(&Value::Null))
+                    .map_err(fail)?;
+                settings
+                    .save()
+                    .map_err(|e| fail(format!("Could not save the settings: {e}")))?;
+                Ok(json!(settings))
+            }
             other => Err(fail(format!("unknown command {other}"))),
         }
     }
@@ -631,7 +644,7 @@ impl Server {
         let raw = self.raw(&folder, uid, false, optional_u32(req, "uidvalidity"))?;
         let (name, bytes) =
             message::attachment(&raw, index).ok_or_else(|| fail("Attachment not found"))?;
-        let path = write_unique(&config::download_dir(), &name, &bytes)
+        let path = write_unique(&Settings::load().download_dir(), &name, &bytes)
             .map_err(|e| fail(format!("Could not save {name}: {e}")))?;
         let opened = open && safe_to_open(&path) && content_is_viewable(&path);
         if opened {

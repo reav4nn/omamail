@@ -26,18 +26,21 @@ test('late replies and IDLE are ignored, requests are not queued across a restar
 });
 
 function panel() {
-  const requests = [];
+  // Settings reads are kept apart: these tests follow the mailbox requests.
+  const requests = [], settingsLoads = [];
   const p = controller('Panel.qml', {busy:false, confirming:false, sending:false, configured:true, phase:'mail',
     accounts:[{id:'A',email:'a@example.test'},{id:'B',email:'b@example.test'}],
     accountId:'A', email:'a@example.test', draft:{owner:'A',from:'a@example.test'},
-    backend:{session:'one',request:(cmd,args,cb)=>requests.push({cmd,args,cb})},
+    backend:{session:'one',request:(cmd,args,cb)=>(cmd==='settings'?settingsLoads:requests).push({cmd,args,cb})},
     pollTimer:{restart(){}},openTimer:{stop(){}},statusTimer:{stop(){},restart(){}},messages:{count:0,clear(){}},folders:[1],listToken:4,viewToken:3,
-    Qt:{callLater(){}}, listLoader:{item:null},confirmDialog:{},keySink:{forceActiveFocus(){}}, composerLoader:{item:{focusFirst(){}}}});
-  p.mailApp=p; return {p,requests};
+    Qt:{callLater(){}}, listLoader:{item:null},confirmDialog:{},keySink:{forceActiveFocus(){}}, composerLoader:{item:{focusFirst(){}}},
+    settings:{markRead:'open',remoteImages:'ask',openOnMove:true,signatures:{}}, settingsLoaded:true, markPending:null,
+    markTimer:{stop(){},restart(){}}, Fmt:{markOnOpen:m=>m==='open'}});
+  p.mailApp=p; return {p,requests,settingsLoads};
 }
 
 test('cancel or failed switch preserves draft and session; successful switch clears mailbox state', () => {
-  const {p,requests}=panel();
+  const {p,requests,settingsLoads}=panel();
   Object.assign(p,{folder:'Sent',query:'old',view:{uid:42},undoId:9,refreshPending:true,pendingSelectUid:42});
   p.changeAccount('select',{account:'B'},true); assert.equal(requests.length,0); p.finishConfirm(false);
   assert.equal(p.draft.owner,'A'); assert.equal(requests.length,0);
@@ -48,6 +51,7 @@ test('cancel or failed switch preserves draft and session; successful switch cle
   assert.equal(p.folder,'INBOX'); assert.equal(p.query,''); assert.equal(p.undoId,0); assert.equal(p.view,null);
   assert.equal(p.refreshPending,false); assert.equal(p.pendingSelectUid,-1); assert.equal(p.draft,null);
   assert.equal(p.email,'b@example.test'); assert.equal(p.backend.session,'two');
+  assert.equal(settingsLoads.length,1);
 });
 
 test('notification actions never fall back to the active mailbox', () => {

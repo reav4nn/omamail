@@ -13,6 +13,7 @@ mod sanitize;
 mod secret;
 mod send;
 mod server;
+mod settings;
 #[cfg(test)]
 mod test_support;
 mod tls;

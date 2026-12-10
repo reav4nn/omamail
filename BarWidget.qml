@@ -13,17 +13,32 @@ BarWidget {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  // What the file says. total and accounts follow it until something assigns
+  // What the files say. total and accounts follow them until something assigns
   // them directly, as a preview may.
-  property int fileTotal: 0
-  property var fileAccounts: []
-  property int total: fileTotal
-  property var accounts: fileAccounts
+  property string unreadText: ""
+  property var hiddenAddresses: []
+  readonly property var fileUnread: parseUnread(unreadText, hiddenAddresses)
+  property int total: fileUnread.total
+  property var accounts: fileUnread.accounts
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
+  // The settings file is untrusted too: only strings in bar.hidden count, lowercased.
+  function parseHidden(text) {
+    var data
+    try { data = JSON.parse(String(text || "")) } catch (e) { return [] }
+    if (!data || typeof data !== "object" || !data.bar || !Array.isArray(data.bar.hidden)) return []
+    var out = []
+    for (var i = 0; i < data.bar.hidden.length && out.length < 64; i++) {
+      var h = data.bar.hidden[i]
+      if (typeof h === "string") out.push(h.slice(0, 254).toLowerCase())
+    }
+    return out
+  }
+
   // The file is untrusted: counts are clamped, the total is recomputed.
-  function parseUnread(text) {
+  // Hidden addresses (lowercase) are left out of the accounts and the total.
+  function parseUnread(text, hidden) {
     var out = {total: 0, accounts: []}
     var data
     try { data = JSON.parse(String(text || "")) } catch (e) { return out }
@@ -32,6 +47,7 @@ BarWidget {
       var a = data.accounts[i]
       if (!a || typeof a.email !== "string") continue
       var n = (typeof a.unread === "number" && isFinite(a.unread) && Math.floor(a.unread) === a.unread && a.unread > 0) ? a.unread : 0
+      if (Array.isArray(hidden) && hidden.indexOf(a.email.toLowerCase()) >= 0) continue
       out.accounts.push({email: a.email.slice(0, 254), unread: n})
       out.total += n
     }
@@ -51,12 +67,6 @@ BarWidget {
     return String(template).replace("%2", String(n)).replace("%1", function() { return escapeMarkup(email) })
   }
 
-  function apply(text) {
-    var r = parseUnread(text)
-    root.fileTotal = r.total
-    root.fileAccounts = r.accounts
-  }
-
   readonly property string tooltipLines: {
     if (root.accounts.length === 0) return strings.t("tooltip.none")
     var lines = []
@@ -72,8 +82,18 @@ BarWidget {
     watchChanges: true
     printErrors: false
     onFileChanged: reload()
-    onLoaded: root.apply(text())
-    onLoadFailed: root.apply("")
+    onLoaded: root.unreadText = text()
+    onLoadFailed: root.unreadText = ""
+  }
+
+  // Written by the backend only; a missing or broken file hides nothing.
+  FileView {
+    path: (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/omamail/settings.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: root.hiddenAddresses = root.parseHidden(text())
+    onLoadFailed: root.hiddenAddresses = []
   }
 
   WidgetButton {

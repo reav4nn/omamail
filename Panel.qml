@@ -8,6 +8,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Format.js" as Fmt
+import "Keys.js" as KeyTable
 import "components"
 
 // Omamail: a three-pane Gmail window hosted by omarchy-shell as a panel
@@ -46,12 +47,19 @@ Item {
     closingFromHost = false
   }
 
+  // Also runs from inside the window's own visibility change: showing it
+  // again right there can leave it unmapped while it reports visible, so
+  // the window comes back once that handler has returned.
   function requestClose() {
-    if (sending || busy || confirming) { window.visible = true; return }
+    if (sending || busy || confirming) { Qt.callLater(showWindow); return }
     if (draft) {
-      window.visible = true
+      Qt.callLater(showWindow)
       askConfirm("Discard this draft and close Omamail?", "Discard", function() { draft = null; hideWindow() })
     } else hideWindow()
+  }
+
+  function showWindow() {
+    if (opened) window.visible = true
   }
 
   function hideWindow() {
@@ -94,7 +102,7 @@ Item {
     }
   }
 
-  property string phase: "loading"   // loading | signin | mail
+  property string phase: "loading"   // loading | setup | signin | accounts | mail | settings
   property string email: ""
   property var accounts: []
   property string accountId: ""
@@ -171,6 +179,19 @@ Item {
   // reassigned, never edited in place, so the rows repaint.
   property var marked: []
   property string version: ""
+  // The backend's normalized settings.json; the defaults until it answers.
+  property var settings: KeyTable.defaultSettings()
+  // Until the backend has answered, an open neither marks the message read
+  // nor fetches its images: the user's choice is not known yet.
+  property bool settingsLoaded: false
+  // {folder, uid}: the open message, unread, that is to be marked read once
+  // the settings allow it (later, after a delay, or now they are known).
+  property var markPending: null
+  // Setting key to {value, seq}: what was last asked to be saved and has
+  // no answer yet. A second change made before the answer builds on it
+  // (pendingOr), or it would undo the first one.
+  property var pendingSettings: ({})
+  property int settingsSeq: 0
 
   // `undo`: offer that move back for as long as the message shows.
   function flash(text, undo) {
@@ -206,13 +227,14 @@ Item {
   }
 
   function resetMailbox() {
-    openTimer.stop(); statusTimer.stop()
+    openTimer.stop(); statusTimer.stop(); markTimer.stop()
     ++listToken; dropView(); viewFolder = ""; viewValidity = 0; currentFlagged = false
     messages.clear(); marked = []; folders = []; folder = "INBOX"; setQuery("")
     loadingList = false; loadingMore = false; listError = ""; listValidity = 0; listLive = false
     syncStage = ""; syncNote = ""; freshAbove = -1; preview = null; warm = []
     total = 0; selectedUid = -1; cursor = -1; refreshPending = false
-    undoId = 0; pendingSelectUid = -1; pendingSelectFolder = ""; pendingSelectValidity = 0
+    undoId = 0; pendingSelectUid = -1; pendingSelectFolder = ""; pendingSelectValidity = 0; markPending = null
+    pendingSettings = ({})
     status = ""; hoveredLink = ""; aboutOpen = false; confirming = false; confirmAction = null
   }
 
@@ -223,7 +245,75 @@ Item {
     version = data.version; configured = data.configured; signInError = data.error || ""
     loginAddress = email
     phase = configured ? "mail" : "signin"
-    if (configured) pollTimer.restart()
+    if (configured) {
+      pollTimer.restart()
+      loadSettings()
+    }
+  }
+
+  // ---- settings ------------------------------------------------------------
+  // A failed read keeps what the window has (the defaults, the first time:
+  // 1.5.1's behaviour, as with no settings file).
+  function loadSettings() {
+    backend.request("settings", {}, function(ok, data) {
+      if (ok && data && typeof data === "object") settings = data
+      settingsKnown()
+    })
+  }
+
+  // The first answer decides about a message opened while waiting for it:
+  // it is marked as chosen, and its blocked images load if they always do.
+  function settingsKnown() {
+    if (settingsLoaded) return
+    settingsLoaded = true
+    scheduleMark()
+    if (settings.remoteImages === "always") loadImages()
+  }
+
+  // The value a new change to `key` starts from: the one still being saved,
+  // else `current` (the stored one).
+  function pendingOr(key, current) {
+    var p = pendingSettings[key]
+    return p ? p.value : current
+  }
+
+  function saveSetting(key, value, done) {
+    var seq = ++settingsSeq
+    var pending = {}
+    for (var k in pendingSettings) pending[k] = pendingSettings[k]
+    pending[key] = {value: value, seq: seq}
+    pendingSettings = pending
+    backend.request("set_setting", {key: key, value: value}, function(ok, data) {
+      // Only the latest request for a key settles it. A failed one is
+      // dropped too, so the stored value shows again.
+      if (pendingSettings[key] && pendingSettings[key].seq === seq) {
+        var left = {}
+        for (var k in pendingSettings) if (k !== key) left[k] = pendingSettings[k]
+        pendingSettings = left
+      }
+      if (ok && data && typeof data === "object") {
+        settings = data
+        settingsKnown()
+        flash("Saved")
+      } else {
+        ok = false
+        flash(typeof data === "string" && data.length > 0 ? data : "Could not save the setting")
+      }
+      if (done) done(ok)
+    })
+  }
+
+  // Shown over the mailbox, which stays loaded and keeps refreshing.
+  // Keys come to the screen from here, not from the search field.
+  function openSettings() {
+    if (phase !== "mail" || busy || confirming || draft) return
+    aboutOpen = false
+    phase = "settings"
+    keySink.forceActiveFocus()
+  }
+
+  function mailboxLive() {
+    return phase === "mail" || phase === "settings"
   }
 
   function loadMailbox() {
@@ -554,7 +644,7 @@ Item {
   // The IDLE connection reports any change, including our own flag edits:
   // refresh what is cheap (one count, one page), not every folder.
   function onServerChange(changedFolder) {
-    if (phase !== "mail") return
+    if (!mailboxLive()) return
     backend.request("unread", { folder: changedFolder }, function(ok, data) {
       if (ok) setUnread(changedFolder, function() { return data })
     })
@@ -568,7 +658,7 @@ Item {
     if (!refreshPending) return
     refreshPending = false
     var session = backend.session
-    Qt.callLater(function() { if (session === backend.session && phase === "mail" && !mailApp.loadingList && mailApp.query.length === 0) mailApp.loadList(false) })
+    Qt.callLater(function() { if (session === backend.session && mailboxLive() && !mailApp.loadingList && mailApp.query.length === 0) mailApp.loadList(false) })
   }
 
   function refreshAll() {
@@ -578,10 +668,18 @@ Item {
   }
 
   // ---- reading -------------------------------------------------------------
-  function select(index) {
+  // explicit: a click, which opens the row whatever the settings say.
+  function select(index, explicit) {
     if (index < 0 || index >= messages.count) return
     cursor = index
     selectedUid = messages.get(index).uid
+    // Moving alone opens nothing, and the reader closes rather than show a
+    // message other than the row the action keys now act on.
+    if (!explicit && !settings.openOnMove) {
+      openTimer.stop()
+      if (!(view && viewFolder === folder && view.uid === selectedUid)) dropView()
+      return
+    }
     // A body already in memory opens at once; others wait a moment, so
     // skimming with j/k does not fetch every message passed.
     if (isWarm(folder, selectedUid, listValidity)) openCurrent(false)
@@ -651,12 +749,18 @@ Item {
     if (!images) {
       view = null
       viewValidity = 0
+      markPending = null
+      markTimer.stop()
       preview = before >= 0 ? { subject: messages.get(before).subject, fromName: messages.get(before).fromName,
         fromEmail: messages.get(before).fromEmail, timestamp: messages.get(before).timestamp } : null
     }
     // A saved row may say "seen" for mail marked unread since.
-    var mark = before < 0 || !listLive || !messages.get(before).seen
-    backend.request("open", { folder: path, uid: uid, images: images, mark: mark, uidvalidity: validity }, function(ok, data, code) {
+    var unread = before < 0 || !listLive || !messages.get(before).seen
+    var mark = unread && settingsLoaded && Fmt.markOnOpen(settings.markRead)
+    var withImages = images || (settingsLoaded && settings.remoteImages === "always")
+    // The backend never marks an open that fetches images.
+    var markSent = mark && !withImages
+    backend.request("open", { folder: path, uid: uid, images: withImages, mark: mark, uidvalidity: validity }, function(ok, data, code) {
       if (token !== viewToken) return
       loadingView = false
       syncStage = loadingList ? (syncStage === "connecting" ? "checking" : syncStage) : ""
@@ -675,11 +779,51 @@ Item {
       }
       var index = rowFor(path, uid)
       currentFlagged = index >= 0 ? messages.get(index).flagged : false
-      if (!images && index >= 0 && !messages.get(index).seen) {
+      if (!images && markSent && index >= 0 && !messages.get(index).seen) {
         messages.setProperty(index, "seen", true)
         adjustUnread(path, -1)
       }
+      if (!images && unread && !markSent) {
+        markPending = { folder: path, uid: uid }
+        scheduleMark()
+      }
+      // Asked for before the settings said "always", which they now do.
+      if (!withImages && settingsLoaded && settings.remoteImages === "always") loadImages()
     })
+  }
+
+  // Marks the open message read now, after the delay, or never, as the
+  // settings say. Waits while they are not known.
+  function scheduleMark() {
+    if (!markPending || !settingsLoaded) return
+    if (settings.markRead === "open") markOpenedMessage()
+    else if (settings.markRead === "delay") markTimer.restart()
+    else markPending = null
+  }
+
+  // Only the message still open: one the reader has left stays unread.
+  function markOpenedMessage() {
+    var p = markPending
+    markPending = null
+    if (!p || !view || view.uid !== p.uid || viewFolder !== p.folder) return
+    var index = rowFor(p.folder, p.uid)
+    if (index >= 0 && listLive && messages.get(index).seen) return
+    backend.request("flag", { folder: p.folder, uids: [p.uid], flag: "seen", on: true, uidvalidity: generationFor(p.folder, p.uid) }, function(ok, data, code) {
+      if (!ok) return handleError(data, code)
+      var at = rowFor(p.folder, p.uid)
+      if (at >= 0 && !messages.get(at).seen) {
+        messages.setProperty(at, "seen", true)
+        adjustUnread(p.folder, -1)
+      }
+    })
+  }
+
+  // A manual read or unread toggle wins over a mark still to come.
+  function cancelPendingMark(path, uids) {
+    if (markPending && markPending.folder === path && uids.indexOf(markPending.uid) >= 0) {
+      markPending = null
+      markTimer.stop()
+    }
   }
 
   function warmKey(path, validity, uid) {
@@ -859,11 +1003,15 @@ Item {
     if (marked.length > 0) {
       var rows = markedRows()
       if (rows.length === 0) { marked = []; return }
+      // A refused toggle changes nothing, the mark still to come included.
       if (refuseStaleRow(true)) return
+      cancelPendingMark(folder, uidsOf(rows))
       return bulkSeen(rows)
     }
     var t = target()
-    if (!t || refuseStaleRow(true)) return
+    if (!t) return
+    if (refuseStaleRow(true)) return
+    cancelPendingMark(t.folder, [t.uid])
     var i = rowFor(t.folder, t.uid)
     var on = i >= 0 ? !messages.get(i).seen : false
     backend.request("flag", { folder: t.folder, uids: [t.uid], flag: "seen", on: on, uidvalidity: generationFor(t.folder, t.uid) }, function(ok, data, code) {
@@ -983,8 +1131,11 @@ Item {
   function compose(mode, to) {
     if (draft) return
     sendError = ""
+    // The signature is in the body the draft starts from, so a draft with
+    // nothing typed is not taken for a changed one.
     if (mode === "new") {
-      draft = { owner: accountId, from: email, to: to || "", cc: "", subject: "", body: "", in_reply_to: "", references: "",
+      draft = { owner: accountId, from: email, to: to || "", cc: "", subject: "",
+                body: Fmt.withSignature("", Fmt.signatureFor(settings.signatures, email)), in_reply_to: "", references: "",
                 attachments: [], forward_folder: "", forward_uid: 0 }
       return
     }
@@ -999,6 +1150,7 @@ Item {
       data.forward_folder = mode === "forward" ? source : ""
       data.forward_uid = mode === "forward" ? uid : 0
       data.uidvalidity = mode === "forward" ? validity : 0
+      data.body = Fmt.withSignature(data.body, Fmt.signatureFor(settings.signatures, email))
       draft = data
     })
   }
@@ -1077,7 +1229,8 @@ Item {
   function handleKey(event) {
     if (confirming) return confirmDialog.handleKey(event)
     if (busy) return true
-    if (event.key === Qt.Key_Escape && phase === "accounts") { backToMailbox(); return true }
+    if (phase === "settings" && settingsLoader.item && settingsLoader.item.route(event)) return true
+    if (event.key === Qt.Key_Escape && (phase === "accounts" || phase === "settings")) { backToMailbox(); return true }
     if (aboutOpen && phase === "mail") {
       if (event.key === Qt.Key_Escape || event.key === Qt.Key_Question || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) aboutOpen = false
       return true
@@ -1092,58 +1245,69 @@ Item {
     }
     // Leave Ctrl/Alt/Super combinations to the system and text fields.
     if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return false
-    var shift = event.modifiers & Qt.ShiftModifier
     switch (event.key) {
-    case Qt.Key_J:
-      if (shift) selectFolderBy(1); else moveCursor(1)
-      return true
     case Qt.Key_Down: moveCursor(1); return true
-    case Qt.Key_K:
-      if (shift) selectFolderBy(-1); else moveCursor(-1)
-      return true
     case Qt.Key_Up: moveCursor(-1); return true
     case Qt.Key_Return:
     case Qt.Key_Enter: openCurrent(false); return true
-    case Qt.Key_Space:
-      if (readerLoader.item) readerLoader.item.scrollBy(shift ? -300 : 300)
-      return true
-    case Qt.Key_PageDown:
-      if (readerLoader.item) readerLoader.item.scrollBy(300)
-      return true
-    case Qt.Key_PageUp:
-      if (readerLoader.item) readerLoader.item.scrollBy(-300)
-      return true
-    case Qt.Key_Slash:
-      if (listView()) listView().searchField.forceActiveFocus()
-      return true
-    case Qt.Key_C: compose("new"); return true
-    case Qt.Key_R:
-      if (shift) refreshAll(); else compose("reply")
-      return true
-    case Qt.Key_A: compose("reply_all"); return true
-    case Qt.Key_F: compose("forward"); return true
-    case Qt.Key_E: moveCurrent("all"); return true
-    case Qt.Key_NumberSign:
-    case Qt.Key_Delete: moveCurrent("trash"); return true
-    case Qt.Key_S: toggleStar(); return true
-    case Qt.Key_U: toggleSeen(); return true
-    case Qt.Key_X: toggleMark(); return true
-    case Qt.Key_I: loadImages(); return true
-    case Qt.Key_Z: undoLast(); return true
-    case Qt.Key_Question: showAbout(); return true
     case Qt.Key_Escape:
       if (marked.length > 0) clearMarks()
       else if (query.length > 0) search("")
       else requestClose()
       return true
     }
-    return false
+    var name = KeyTable.keyName(event.key, event.text, event.modifiers)
+    if (name === ",") { openSettings(); return true }
+    return runAction(KeyTable.lookup(settings.keys, name))
+  }
+
+  // An action from Keys.js; false for none.
+  function runAction(id) {
+    switch (id) {
+    case "next": moveCursor(1); break
+    case "prev": moveCursor(-1); break
+    case "nextFolder": selectFolderBy(1); break
+    case "prevFolder": selectFolderBy(-1); break
+    case "scrollDown":
+    case "pageDown":
+      if (readerLoader.item) readerLoader.item.scrollBy(300)
+      break
+    case "scrollUp":
+    case "pageUp":
+      if (readerLoader.item) readerLoader.item.scrollBy(-300)
+      break
+    case "search":
+      if (listView()) listView().searchField.forceActiveFocus()
+      break
+    case "compose": compose("new"); break
+    case "reply": compose("reply"); break
+    case "replyAll": compose("reply_all"); break
+    case "forward": compose("forward"); break
+    case "archive": moveCurrent("all"); break
+    case "trash": moveCurrent("trash"); break
+    case "star": toggleStar(); break
+    case "toggleRead": toggleSeen(); break
+    case "mark": toggleMark(); break
+    case "loadImages": loadImages(); break
+    case "undo": undoLast(); break
+    case "refresh": refreshAll(); break
+    case "about": showAbout(); break
+    default: return false
+    }
+    return true
   }
 
   Timer {
     id: openTimer
     interval: 180
     onTriggered: mailApp.openCurrent(false)
+  }
+
+  // markRead "delay": the time a message has to stay open to count as read.
+  Timer {
+    id: markTimer
+    interval: 3000
+    onTriggered: mailApp.markOpenedMessage()
   }
 
   Timer {
@@ -1170,7 +1334,7 @@ Item {
     id: pollTimer
     interval: 3 * 60 * 1000
     repeat: true
-    running: mailApp.phase === "mail"
+    running: mailApp.mailboxLive()
     onTriggered: {
       mailApp.loadFolders()
       if (mailApp.query.length === 0 && !mailApp.loadingList) mailApp.loadList(false, true)
@@ -1266,6 +1430,16 @@ Item {
         sourceComponent: Accounts { app: mailApp }
       }
 
+      Loader {
+        id: settingsLoader
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: statusBar.top
+        active: mailApp.phase === "settings"
+        sourceComponent: Settings { app: mailApp }
+      }
+
       Item {
         id: mailView
         enabled: !mailApp.busy
@@ -1299,7 +1473,7 @@ Item {
           anchors.top: parent.top
           anchors.bottom: parent.bottom
           width: Math.max(Style.space(300), Math.min(Style.space(380), mailView.width * 0.32))
-          active: mailApp.phase === "mail"
+          active: mailApp.mailboxLive()
           sourceComponent: MessageList { app: mailApp }
         }
 
@@ -1318,7 +1492,7 @@ Item {
           anchors.right: parent.right
           anchors.top: parent.top
           anchors.bottom: parent.bottom
-          active: mailApp.phase === "mail"
+          active: mailApp.mailboxLive()
           visible: !mailApp.draft
           sourceComponent: Reader { app: mailApp }
         }
@@ -1336,8 +1510,10 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        height: mailApp.phase === "mail" ? Style.space(24) : 0
-        visible: mailApp.phase === "mail"
+        // Also under the settings screen: "Saved" and save errors show here.
+        readonly property bool shown: mailApp.phase === "mail" || mailApp.phase === "settings"
+        height: shown ? Style.space(24) : 0
+        visible: shown
         color: Util.alpha(Commons.Color.foreground, 0.03)
 
         Rectangle {
@@ -1356,9 +1532,9 @@ Item {
           color: Qt.darker(Commons.Color.foreground, 1.6)
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
-          text: mailApp.draft
-            ? "Ctrl+Enter send · Tab next field · Esc discard"
-            : "j/k move · J/K folder · / search · c compose · r reply · a all · f forward · e archive · # delete · s star · u unread"
+          text: mailApp.phase === "settings" ? (settingsLoader.item ? settingsLoader.item.hint : "")
+            : mailApp.draft ? "Ctrl+Enter send · Tab next field · Esc discard"
+            : KeyTable.hint(mailApp.settings.keys)
         }
 
         Text {
@@ -1375,7 +1551,7 @@ Item {
           font.pixelSize: Style.font.caption
           text: mailApp.hoveredLink.length > 0 ? mailApp.hoveredLink
             : mailApp.status.length > 0 ? mailApp.status
-            : mailApp.marked.length > 0 ? mailApp.marked.length + " selected" : ""
+            : mailApp.marked.length > 0 && mailApp.phase === "mail" ? mailApp.marked.length + " selected" : ""
 
           MouseArea {
             anchors.fill: parent

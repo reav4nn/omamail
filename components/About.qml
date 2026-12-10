@@ -5,6 +5,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "../Format.js" as Fmt
+import "../Keys.js" as KeyTable
 
 // Who made Omamail, where it lives, and which build is running.
 // Built like the shell's ConfirmDialog: a card over a scrim.
@@ -23,7 +24,8 @@ Item {
     { label: "Plugin", value: root.app.pluginId },
     { label: "License", value: "MIT" },
     { label: "Account", value: root.app.email },
-    { label: "Marking", value: "x marks · Ctrl+A marks all · e # s u act on marks" }
+    { label: "Marking", value: KeyTable.markingHint(root.app.settings.keys) },
+    { label: "Settings", value: ", opens settings, where every key can be changed" }
   ]
 
   signal closed()

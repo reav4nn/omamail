@@ -16,6 +16,10 @@ Item {
 
   readonly property color muted: Qt.darker(Commons.Color.foreground, 1.4)
   readonly property color skeleton: Util.alpha(Commons.Color.foreground, 0.09)
+  // Density "compact": shorter rows, with the padding above and below the
+  // two lines trimmed.
+  readonly property bool compact: app.settings.reading.density === "compact"
+  readonly property int trim: compact ? Style.space(4) : 0
   readonly property string syncText: app.syncStage === "connecting" ? "Connecting to Gmail…"
     : app.syncStage === "checking" ? "Checking for new mail…"
     : app.syncStage === "searching" ? "Searching…"
@@ -146,11 +150,11 @@ Item {
       required property bool attachment
 
       width: ListView.view.width
-      height: Style.space(52)
+      height: root.compact ? Style.space(40) : Style.space(52)
       selected: index === root.app.cursor
       marked: root.app.isMarked(uid)
       markedFill: Util.alpha(Commons.Color.accent, 0.14)
-      onClicked: root.app.select(index)
+      onClicked: root.app.select(index, true)
 
       // Mail that came in with the last check lights up, then settles.
       readonly property bool fresh: root.app.freshAbove >= 0 && uid > root.app.freshAbove
@@ -176,7 +180,7 @@ Item {
         anchors.left: parent.left
         anchors.leftMargin: Style.space(7)
         anchors.top: parent.top
-        anchors.topMargin: Style.space(14)
+        anchors.topMargin: Style.space(14) - root.trim
         width: Style.space(6)
         height: width
         radius: width / 2
@@ -190,7 +194,7 @@ Item {
         anchors.right: parent.right
         anchors.rightMargin: Style.space(10)
         anchors.top: parent.top
-        anchors.topMargin: Style.space(8)
+        anchors.topMargin: Style.space(8) - root.trim
         text: Fmt.shortDate(row.timestamp)
         color: row.seen ? root.muted : Commons.Color.accent
         font.family: Style.font.family
@@ -204,7 +208,7 @@ Item {
         anchors.right: date.left
         anchors.rightMargin: Style.space(8)
         anchors.top: parent.top
-        anchors.topMargin: Style.space(7)
+        anchors.topMargin: Style.space(7) - root.trim
         text: row.fromName.length > 0 ? row.fromName : "(no sender)"
         elide: Text.ElideRight
         color: Commons.Color.foreground
@@ -219,7 +223,7 @@ Item {
         anchors.right: parent.right
         anchors.rightMargin: Style.space(10)
         anchors.bottom: parent.bottom
-        anchors.bottomMargin: Style.space(8)
+        anchors.bottomMargin: Style.space(8) - root.trim
         text: (row.attachment ? Fmt.icons.attachment : "") + (row.flagged ? " " + Fmt.icons.flagged : "")
         color: row.flagged ? Commons.Color.accent : root.muted
         font.family: Style.font.family
@@ -233,7 +237,7 @@ Item {
         anchors.right: marks.left
         anchors.rightMargin: Style.space(8)
         anchors.bottom: parent.bottom
-        anchors.bottomMargin: Style.space(8)
+        anchors.bottomMargin: Style.space(8) - root.trim
         text: row.subject.length > 0 ? row.subject : "(no subject)"
         elide: Text.ElideRight
         color: row.seen ? root.muted : Commons.Color.foreground
@@ -250,7 +254,7 @@ Item {
       spacing: 1
       Repeater {
         model: 2
-        SkeletonRow { required property int index; width: parent.width; order: index; tone: root.skeleton }
+        SkeletonRow { required property int index; width: parent.width; order: index; tone: root.skeleton; compact: root.compact }
       }
     }
   }
@@ -266,8 +270,8 @@ Item {
     opacity: root.showSkeleton ? 1 : 0
     Behavior on opacity { NumberAnimation { duration: 180 } }
     Repeater {
-      model: Math.max(1, Math.ceil(list.height / Style.space(53)))
-      SkeletonRow { required property int index; width: parent.width; order: index; tone: root.skeleton }
+      model: Math.max(1, Math.ceil(list.height / (root.compact ? Style.space(41) : Style.space(53))))
+      SkeletonRow { required property int index; width: parent.width; order: index; tone: root.skeleton; compact: root.compact }
     }
   }
 

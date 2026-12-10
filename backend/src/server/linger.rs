@@ -5,8 +5,9 @@
 //! user's runtime directory and copies its stdin and stdout over it,
 //! starting `omamail serve --linger` first when nothing answers. That
 //! backend serves one window at a time (a newer one replaces the old) and
-//! exits ten minutes after the last window closed, or at once when a
-//! window from another version attaches, so an update takes effect.
+//! exits once the last window has been closed for the linger time chosen
+//! in the settings (ten minutes by default), or at once when a window from
+//! another version attaches, so an update takes effect.
 //!
 //! The socket lives in a 0700 directory owned by the user, and every peer
 //! is checked to be the same user (SO_PEERCRED), so mail never crosses to
@@ -14,6 +15,7 @@
 
 use super::{Inbox, Out, VERSION, ingest_requests, start_worker};
 use crate::liveness;
+use crate::settings::Settings;
 use serde_json::{Value, json};
 use std::io::{BufReader, Read, Write};
 use std::net::Shutdown;
@@ -26,8 +28,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long the backend stays signed in after the window closes.
-const LINGER: Duration = Duration::from_secs(10 * 60);
 /// How long `attach` waits for a backend it started.
 const START_WAIT: Duration = Duration::from_secs(5);
 const HELLO_WAIT: Duration = Duration::from_secs(3);
@@ -196,6 +196,22 @@ fn wait_until(done: impl Fn() -> bool) {
 
 // ----------------------------------------------------------------- backend
 
+/// How long the backend stays after the last window leaves, read when the
+/// window detaches so a changed setting applies to the next wait.
+fn linger_wait() -> Duration {
+    linger_wait_from(&crate::settings::path())
+}
+
+/// Before the first window attaches, the backend waits at least as long as
+/// a starting window needs to reach it, whatever the linger setting says.
+fn startup_wait(linger: Duration) -> Duration {
+    linger.max(START_WAIT)
+}
+
+fn linger_wait_from(path: &Path) -> Duration {
+    Settings::load_from(path).linger()
+}
+
 /// `omamail serve --linger`, started by `attach`.
 pub fn linger() {
     let Some(path) = socket_path() else { return };
@@ -220,7 +236,7 @@ pub fn linger() {
     let mut client = 0u64;
     let mut current: Option<UnixStream> = None;
     // When the last window left; None while one is attached.
-    let alone = Arc::new(Mutex::new(Some(Instant::now())));
+    let alone = Arc::new(Mutex::new(Some((Instant::now(), startup_wait(linger_wait())))));
     loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -261,7 +277,7 @@ pub fn linger() {
                 current = Some(stream);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                let gone = alone.lock().ok().and_then(|a| *a).is_some_and(|t| t.elapsed() >= LINGER);
+                let gone = alone.lock().ok().and_then(|a| *a).is_some_and(|(t, wait)| t.elapsed() >= wait);
                 if gone {
                     leave(&path);
                 }
@@ -295,7 +311,7 @@ fn serve_window(
     client: u64,
     tx: Inbox,
     out: Out,
-    alone: Arc<Mutex<Option<Instant>>>,
+    alone: Arc<Mutex<Option<(Instant, Duration)>>>,
 ) {
     let replies = out.for_client(client);
     let mut reader = BufReader::new(stream);
@@ -308,7 +324,7 @@ fn serve_window(
     if sink.client == client
         && let Ok(mut a) = alone.lock()
     {
-        *a = Some(Instant::now());
+        *a = Some((Instant::now(), linger_wait()));
     }
 }
 
@@ -317,6 +333,22 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
+
+    #[test]
+    fn zero_linger_still_waits_for_the_first_window() {
+        assert_eq!(startup_wait(Duration::ZERO), START_WAIT);
+        assert_eq!(startup_wait(Duration::from_secs(1800)), Duration::from_secs(1800));
+    }
+
+    #[test]
+    fn linger_reads_settings() {
+        let dir = crate::test_support::TempDir::new();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, r#"{"linger":0}"#).unwrap();
+        assert_eq!(linger_wait_from(&file), Duration::ZERO);
+        std::fs::write(&file, r#"{"linger":30}"#).unwrap();
+        assert_eq!(linger_wait_from(&file), Duration::from_secs(1800));
+    }
 
     #[test]
     fn serve_window_closes_peer_eof_even_when_linger_keeps_a_clone() {
