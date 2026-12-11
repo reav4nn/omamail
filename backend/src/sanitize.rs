@@ -32,10 +32,12 @@ const TAGS: &[&str] = &[
     "thead", "tr", "tt", "u", "ul", "var",
 ];
 const DROP_WITH_CONTENT: &[&str] = &["script", "style", "title", "noscript", "template", "head", "svg", "math"];
-/// Marker the attribute filter leaves on elements the sender hid with CSS
-/// (newsletter preheaders, tracking blocks). Every other style is dropped, so
-/// once styles are gone the hidden text would otherwise show up.
-const HIDDEN: &str = " style=\"display:none\"";
+/// Marker the attribute filter leaves on elements the sender hid with CSS or
+/// the `hidden` attribute (newsletter preheaders, tracking blocks), as the
+/// value of `style` or `hidden`. Every other style is dropped, so once styles
+/// are gone the hidden text would otherwise show up. No other kept attribute
+/// can have this value: `href` needs a link scheme, the rest are numbers.
+const HIDDEN: &str = "=\"display:none\"";
 // Ammonia checks URL schemes before the filter can write this marker.
 const REMOTE: &str = "omamail-remote:";
 const INLINE: &str = "omamail-inline:";
@@ -100,7 +102,7 @@ pub fn clean_html_resolved(
         .clean_content_tags(DROP_WITH_CONTENT.iter().copied().collect())
         .tag_attributes(tag_attrs)
         .url_schemes(["http", "https", "mailto", "cid"].into())
-        .generic_attributes(["style"].into())
+        .generic_attributes(["style", "hidden"].into())
         .url_relative(ammonia::UrlRelative::Deny)
         .link_rel(None)
         .strip_comments(true)
@@ -127,6 +129,8 @@ pub fn clean_html_resolved(
                     None
                 }
                 (_, "style") => is_hidden_style(value).then_some(Cow::Borrowed("display:none")),
+                // Any value hides the element, "until-found" included.
+                (_, "hidden") => Some(Cow::Borrowed("display:none")),
                 (_, "width" | "colspan" | "rowspan" | "start") => {
                     let digits = value.trim().trim_end_matches("px");
                     digits.parse::<u32>().ok().filter(|n| *n <= 4000).map(|n| n.to_string().into())
@@ -1302,6 +1306,22 @@ mod tests {
         assert!(out.contains("<p>shown</p>") && out.contains("<span>half</span>"), "{out}");
         assert!(!out.contains(">x<") && !out.contains(">b<") && !out.contains(">c<"), "{out}");
         assert!(out.contains("<div>ad</div>"), "{out}");
+    }
+
+    #[test]
+    fn elements_with_the_hidden_attribute_are_removed_with_their_images() {
+        let html = r#"<div hidden>preview <div>nested</div><img src="https://t.example/open.gif"></div>
+            <img hidden src="https://t.example/pixel.gif"><p HIDDEN="until-found">found</p>
+            <p>Hi <span hidden="">x</span><img src="https://cdn.example/b.png"></p>"#;
+        let out = clean(html);
+        assert_eq!(out.remote_images, vec!["https://cdn.example/b.png"]);
+        assert!(!out.html.contains("preview") && !out.html.contains("nested"), "{}", out.html);
+        assert!(!out.html.contains("found") && !out.html.contains(">x<"), "{}", out.html);
+        assert!(!out.html.contains("hidden"), "{}", out.html);
+        assert!(out.html.contains("Hi"), "{}", out.html);
+
+        let text = clean(r#"<p>a hidden="display:none" is text</p><p>keep</p>"#).html;
+        assert!(text.contains("is text") && text.contains("keep"), "{text}");
     }
 
     #[test]
