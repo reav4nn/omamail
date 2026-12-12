@@ -203,6 +203,22 @@ mod tests {
     }
 
     #[test]
+    fn quoted_names_with_specials_are_valid_recipients() {
+        // The composer quotes a suggested name holding any of these.
+        for (field, name) in [
+            (r#""Ali (work)" <a@x.az>"#, "Ali (work)"),
+            (r#""[Ext] Bob" <b@x.az>"#, "[Ext] Bob"),
+            (r#""Team: Ops" <o@x.az>"#, "Team: Ops"),
+            (r#""a\\b" <k@x.az>"#, r"a\b"),
+        ] {
+            let list = parse_recipients(field).unwrap();
+            assert_eq!(list.len(), 1, "{field}");
+            assert_eq!(list[0].name.as_deref(), Some(name), "{field}");
+        }
+        assert!(parse_recipients("Ali (work) <a@x.az>").is_err());
+    }
+
+    #[test]
     fn message_ids_are_unique_and_hide_the_hostname() {
         let a = message_id("me@gmail.com");
         let b = message_id("me@gmail.com");
