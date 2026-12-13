@@ -210,6 +210,63 @@ mod tests {
         assert!(a.starts_with('<') && a.ends_with("@gmail.com>"), "{a}");
     }
 
+    fn to(files: Vec<String>) -> Outgoing {
+        Outgoing { to: "recipient@example.test".into(), files, ..Default::default() }
+    }
+
+    #[test]
+    fn local_files_are_attached_by_name_and_type() {
+        let dir = crate::test_support::TempDir::new();
+        let path = dir.path().join("report.pdf");
+        std::fs::write(&path, b"%PDF-1.4 test").unwrap();
+        let out = to(vec![path.to_string_lossy().into_owned()]);
+        let message = build_message(&Account::gmail("me@example.test"), &out, vec![]).unwrap();
+        let text = String::from_utf8(message.formatted()).unwrap();
+        assert!(text.contains("Content-Type: multipart/mixed"), "{text}");
+        assert!(text.contains("Content-Type: application/pdf"), "{text}");
+        assert!(text.contains("filename=\"report.pdf\""), "{text}");
+    }
+
+    #[test]
+    fn attachments_over_the_gmail_limit_are_refused() {
+        let account = Account::gmail("me@example.test");
+        let dir = crate::test_support::TempDir::new();
+        let file = |name: &str, len: u64| {
+            let path = dir.path().join(name);
+            // Sparse: the size is checked before anything is read.
+            std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let too_large = |out: &Outgoing, forwarded| {
+            build_message(&account, out, forwarded).err().is_some_and(|e| e.contains("too large"))
+        };
+
+        let one = file("one.bin", MAX_ATTACHMENT_BYTES + 1);
+        assert!(too_large(&to(vec![one]), vec![]));
+
+        // Each fits on its own; together they do not.
+        let half = MAX_ATTACHMENT_BYTES / 2 + 1;
+        let (a, b) = (file("a.bin", half), file("b.bin", half));
+        assert!(too_large(&to(vec![a.clone(), b]), vec![]));
+
+        // Forwarded originals count towards the same limit.
+        let original = vec![("old.bin".to_string(), "application/octet-stream".to_string(), vec![0u8; half as usize])];
+        assert!(too_large(&to(vec![a]), original));
+        let all = vec![("big.bin".to_string(), "application/octet-stream".to_string(), vec![0u8; MAX_ATTACHMENT_BYTES as usize + 1])];
+        assert!(too_large(&to(vec![]), all));
+    }
+
+    #[test]
+    fn missing_files_and_folders_are_not_attached() {
+        let account = Account::gmail("me@example.test");
+        let dir = crate::test_support::TempDir::new();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let err = build_message(&account, &to(vec![folder]), vec![]).err().unwrap();
+        assert!(err.ends_with("is not a file"), "{err}");
+        let gone = dir.path().join("gone.pdf").to_string_lossy().into_owned();
+        assert!(build_message(&account, &to(vec![gone.clone()]), vec![]).err().unwrap().starts_with(&gone));
+    }
+
     #[test]
     fn header_fields_reject_line_breaks() {
         assert!(single_line("Hi\r\nBcc: x@y.az", "Subject").is_err());
