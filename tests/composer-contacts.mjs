@@ -44,6 +44,17 @@ test('format_quotes_risky_names', () => {
   assert.equal(c.formatPerson({name: '', email: 'k@x.test'}), 'k@x.test');
 });
 
+test('format_quotes_names_with_any_address_special', () => {
+  // Unquoted, these are not a valid address and the mail cannot be sent.
+  const {c} = composer();
+  assert.equal(c.formatPerson({name: 'Ali (work)', email: 'a@x.test'}), '"Ali (work)" <a@x.test>');
+  assert.equal(c.formatPerson({name: '[Ext] Bob', email: 'b@x.test'}), '"[Ext] Bob" <b@x.test>');
+  assert.equal(c.formatPerson({name: 'Team: Ops', email: 'o@x.test'}), '"Team: Ops" <o@x.test>');
+  assert.equal(c.formatPerson({name: 'a\\b', email: 'k@x.test'}), '"a\\\\b" <k@x.test>');
+  assert.equal(c.formatPerson({name: '.Admin', email: 'd@x.test'}), '".Admin" <d@x.test>');
+  assert.equal(c.formatPerson({name: 'Jo Kim', email: 'jo@x.test'}), 'Jo Kim <jo@x.test>');
+});
+
 test('stale_contact_replies_are_ignored', () => {
   const {c, lookups} = composer();
   const A = {name: 'A', email: 'a@x.test'}, B = {name: 'B', email: 'b@x.test'};
