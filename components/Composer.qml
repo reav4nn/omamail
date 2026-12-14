@@ -43,7 +43,8 @@ Item {
   function formatPerson(person) {
     if (!person.name) return person.email
     var name = person.name
-    if (/[,";<>@]/.test(name)) name = "\"" + name.replace(/[\\"]/g, "\\$&") + "\""
+    // Any RFC 5322 special needs quotes, or the address will not parse when sending.
+    if (/[()<>\[\]:;@\\,."]/.test(name)) name = "\"" + name.replace(/[\\"]/g, "\\$&") + "\""
     return name + " <" + person.email + ">"
   }
 
