@@ -32,6 +32,15 @@ const TAGS: &[&str] = &[
     "thead", "tr", "tt", "u", "ul", "var",
 ];
 const DROP_WITH_CONTENT: &[&str] = &["script", "style", "title", "noscript", "template", "head", "svg", "math"];
+/// Containers Qt has no use for. They are kept through cleaning so the
+/// hidden marker can land on them (`<font hidden>`, `<section
+/// style="display:none">`), then unwrapped; ammonia would unwrap them first
+/// and their hidden content and images would show.
+const UNWRAP: &[&str] = &[
+    "acronym", "address", "article", "aside", "bdi", "bdo", "button", "data", "details", "dfn", "dialog",
+    "fieldset", "figcaption", "figure", "font", "footer", "form", "header", "hgroup", "label", "legend", "main",
+    "mark", "marquee", "menu", "nav", "nobr", "output", "picture", "rp", "rt", "ruby", "section", "summary", "time",
+];
 /// Marker the attribute filter leaves on elements the sender hid with CSS or
 /// the `hidden` attribute (newsletter preheaders, tracking blocks), as the
 /// value of `style` or `hidden`. Every other style is dropped, so once styles
@@ -98,7 +107,7 @@ pub fn clean_html_resolved(
 
     let mut builder = ammonia::Builder::empty();
     builder
-        .tags(TAGS.iter().copied().collect())
+        .tags(TAGS.iter().chain(UNWRAP).copied().collect())
         .clean_content_tags(DROP_WITH_CONTENT.iter().copied().collect())
         .tag_attributes(tag_attrs)
         .url_schemes(["http", "https", "mailto", "cid"].into())
@@ -142,7 +151,7 @@ pub fn clean_html_resolved(
     let candidates = candidates.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default();
     let inline_candidates = inline_candidates.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default();
     let (fitted, remote_images, resolved_inline) =
-        fit_images(&remove_hidden(&cleaned), &inline_candidates, &mut resolve_inline, &candidates, remote);
+        fit_images(&unwrap(&remove_hidden(&cleaned)), &inline_candidates, &mut resolve_inline, &candidates, remote);
     let html = tidy(&fitted, unsubscribe);
     // Hidden elements and images that could not be sized are gone by now.
     // Parts with equal bytes share a file, so the cid must also have been used.
@@ -927,6 +936,18 @@ fn remove_hidden(html: &str) -> String {
     out
 }
 
+/// Drops the tags of the UNWRAP containers left after `remove_hidden`,
+/// keeping their content. They carry no attribute by then (only the hidden
+/// marker is ever kept on them) and text is escaped, so `<font>` can only be
+/// a tag.
+fn unwrap(html: &str) -> String {
+    let mut out = html.to_string();
+    for tag in UNWRAP {
+        out = out.replace(&format!("<{tag}>"), "").replace(&format!("</{tag}>"), "");
+    }
+    out
+}
+
 fn strip_scheme<'a>(value: &'a str, scheme: &str) -> Option<&'a str> {
     value.get(..scheme.len()).filter(|p| p.eq_ignore_ascii_case(scheme)).map(|_| &value[scheme.len()..])
 }
@@ -1322,6 +1343,26 @@ mod tests {
 
         let text = clean(r#"<p>a hidden="display:none" is text</p><p>keep</p>"#).html;
         assert!(text.contains("is text") && text.contains("keep"), "{text}");
+    }
+
+    #[test]
+    fn hidden_elements_outside_the_tag_list_are_removed_with_their_images() {
+        let html = r#"<font hidden>preview <img src="https://t.example/open.gif"></font>
+            <section style="display:none"><div>teaser</div><img src="https://t.example/pixel.gif"></section>
+            <label style="opacity:0">label text</label><article hidden><p>article text</p></article>
+            <button style="display:none">button text<img src="https://t.example/button.gif"></button>
+            <fieldset hidden><legend>legend text</legend></fieldset>
+            <section><p>Hi <font>there</font></p><img src="https://cdn.example/b.png"></section><form>form text</form>"#;
+        let out = clean(html);
+        assert_eq!(out.remote_images, vec!["https://cdn.example/b.png"]);
+        for hidden in ["preview", "teaser", "label text", "article text", "button text", "legend text"] {
+            assert!(!out.html.contains(hidden), "{hidden}: {}", out.html);
+        }
+        assert!(out.html.contains("<p>Hi there</p>"), "{}", out.html);
+        assert!(out.html.contains("form text"), "{}", out.html);
+        for tag in ["section", "font", "form"] {
+            assert!(!out.html.contains(&format!("<{tag}")) && !out.html.contains(&format!("</{tag}")), "{tag}: {}", out.html);
+        }
     }
 
     #[test]
