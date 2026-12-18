@@ -277,6 +277,82 @@ mod tests {
     }
 
     #[test]
+    fn batch_budget_admits_up_to_the_cap_and_never_past_it() {
+        let total = AtomicU64::new(0);
+        assert!(try_reserve(&total, 10, 16));
+        assert!(try_reserve(&total, 6, 16));
+        assert_eq!(total.load(Ordering::Acquire), 16);
+        assert!(!try_reserve(&total, 1, 16));
+        assert_eq!(total.load(Ordering::Acquire), 16);
+
+        let near_max = AtomicU64::new(u64::MAX - 1);
+        assert!(!try_reserve(&near_max, 2, u64::MAX));
+        assert_eq!(near_max.load(Ordering::Acquire), u64::MAX - 1);
+    }
+
+    #[test]
+    fn concurrent_reservations_stay_within_the_batch_cap() {
+        let total = AtomicU64::new(0);
+        let granted = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..WORKERS {
+                scope.spawn(|| {
+                    for _ in 0..1000 {
+                        if try_reserve(&total, 7, 1000) {
+                            granted.fetch_add(7, Ordering::AcqRel);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(total.load(Ordering::Acquire), granted.load(Ordering::Acquire));
+        assert_eq!(total.load(Ordering::Acquire), 994);
+    }
+
+    #[test]
+    fn cached_copies_count_against_the_batch_budget() {
+        let dir = crate::test_support::TempDir::new();
+        let agent = ureq::Agent::with_parts(
+            ureq::Agent::config_builder().proxy(None).build(),
+            DefaultConnector::default(),
+            PublicOnly,
+        );
+        let url = "https://cdn.example/a.png";
+        let cached = dir.path().join(format!("{}.png", hex(&Sha256::digest(url.as_bytes()))));
+        std::fs::write(&cached, vec![0u8; 1000]).unwrap();
+
+        let batch = AtomicU64::new(0);
+        assert_eq!(cached_or_fetch(&agent, url, dir.path(), &batch), Some(cached.clone()));
+        assert_eq!(batch.load(Ordering::Acquire), 1000);
+
+        // A copy that would take the batch past its cap is not served.
+        let full = AtomicU64::new(MAX_BATCH_BYTES - 999);
+        assert_eq!(cached_or_fetch(&agent, url, dir.path(), &full), None);
+        assert_eq!(full.load(Ordering::Acquire), MAX_BATCH_BYTES - 999);
+        let fits = AtomicU64::new(MAX_BATCH_BYTES - 1000);
+        assert_eq!(cached_or_fetch(&agent, url, dir.path(), &fits), Some(cached));
+        assert_eq!(fits.load(Ordering::Acquire), MAX_BATCH_BYTES);
+    }
+
+    #[test]
+    fn cached_symlinks_are_not_served() {
+        let dir = crate::test_support::TempDir::new();
+        let agent = ureq::Agent::with_parts(
+            ureq::Agent::config_builder().proxy(None).build(),
+            DefaultConnector::default(),
+            PublicOnly,
+        );
+        let url = "http://127.0.0.1:9/a.png";
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, b"x").unwrap();
+        let link = dir.path().join(format!("{}.png", hex(&Sha256::digest(url.as_bytes()))));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let batch = AtomicU64::new(0);
+        assert_eq!(cached_or_fetch(&agent, url, dir.path(), &batch), None);
+        assert_eq!(batch.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn resolves_redirects() {
         assert_eq!(resolve_location("https://a.az/p/q", "/img.png").as_deref(), Some("https://a.az/img.png"));
         assert_eq!(resolve_location("https://a.az/p", "//cdn.az/i").as_deref(), Some("https://cdn.az/i"));
