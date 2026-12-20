@@ -863,7 +863,10 @@ fn is_hidden_style(style: &str) -> bool {
         compact.split(';').any(|decl| {
             decl.strip_prefix(prop)
                 .and_then(|v| v.strip_prefix(':'))
-                .is_some_and(|v| matches!(v.trim_end_matches("!important"), "0" | "0px" | "0%"))
+                // Zero in any unit or spelling: "0", "0px", "0.0", ".0", "0em".
+                .map(|v| v.trim_end_matches("!important"))
+                .and_then(|v| v.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%').parse::<f64>().ok())
+                .is_some_and(|n| n == 0.0)
         })
     };
     compact.contains("display:none")
@@ -1189,6 +1192,23 @@ mod tests {
         ]);
         let loaded = clean_html(html, &HashMap::new(), Some(&fetched)).html;
         assert_eq!(loaded, format!(r#"<img src="{}" width="2" height="1">"#, file_url(&b)));
+    }
+
+    #[test]
+    fn zero_written_any_way_hides_the_element() {
+        for style in [
+            "opacity:0.0", "opacity:.0", "opacity:0.00!important", "max-height:0em", "max-height:0rem",
+            "max-height:0.0px", "MAX-HEIGHT: 0PT", "opacity:-0",
+        ] {
+            let html = format!(r#"<div style="{style}"><img src="https://t.example/open.gif">preview</div><p>Hi</p>"#);
+            let out = clean(&html);
+            assert!(out.remote_images.is_empty(), "{style}: {:?}", out.remote_images);
+            assert_eq!(out.html.trim(), "<p>Hi</p>", "{style}");
+        }
+        for style in ["opacity:0.5", "opacity:1", "max-height:10px", "max-height:none", "max-height:0.1em", "opacity:"] {
+            let html = format!(r#"<div style="{style}"><img src="https://cdn.example/b.png"></div>"#);
+            assert_eq!(clean(&html).remote_images, vec!["https://cdn.example/b.png"], "{style}");
+        }
     }
 
     #[test]
