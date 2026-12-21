@@ -183,7 +183,8 @@ fn render_with_cache(
     // KB of crafted nesting would stall the backend for minutes. Gmail clips
     // mail at 102 KB, so anything far above that is shown as text instead.
     let html_part = msg.html_bodies().find(|p| p.is_text_html()).filter(|p| p.len() <= MAX_HTML_BYTES);
-    // Inline parts the reader shows are left out of the attachment list.
+    // Inline parts the reader shows are left out of the attachment list, by
+    // index: another part may carry the same Content-ID.
     let (html, remote_images, images_loaded, shown) = match html_part.and_then(|p| p.text_contents()) {
         Some(source) => {
             let unsubscribe = list_unsubscribe(&msg);
@@ -239,6 +240,9 @@ fn render_with_cache(
                         None,
                         &unsubscribe,
                     );
+                    let shown_parts = |cids: Vec<String>| -> Vec<usize> {
+                        cids.iter().filter_map(|cid| parts.get(cid).map(|p| p.index)).collect()
+                    };
                     let inline_keep: HashSet<PathBuf> = first
                         .inline_shown
                         .iter()
@@ -247,7 +251,7 @@ fn render_with_cache(
                     if load_images && !first.remote_images.is_empty() && cache_root.is_none() {
                         let fetched = images::fetch_all(id, &first.remote_images, &inline_keep);
                         let second = clean_html_with(source, &written, Some(&fetched), &unsubscribe);
-                        (second.html, first.remote_images.len(), true, second.inline_shown)
+                        (second.html, first.remote_images.len(), true, shown_parts(second.inline_shown))
                     } else {
                         if !inline_keep.is_empty() {
                             let base = cache_base.join("accounts").join(id);
@@ -258,12 +262,12 @@ fn render_with_cache(
                                 crate::config::IMAGE_CACHE_FILES,
                             );
                         }
-                        (first.html, first.remote_images.len(), false, first.inline_shown)
+                        (first.html, first.remote_images.len(), false, shown_parts(first.inline_shown))
                     }
                 }
                 None => {
                     let first = clean_html_with(source, &HashMap::new(), None, &unsubscribe);
-                    (first.html, first.remote_images.len(), false, first.inline_shown)
+                    (first.html, first.remote_images.len(), false, vec![])
                 }
             }
         }
@@ -277,7 +281,7 @@ fn render_with_cache(
     let attachments = msg
         .attachments()
         .enumerate()
-        .filter(|(_, part)| !content_id(part).is_some_and(|id| shown.contains(&id)))
+        .filter(|(index, _)| !shown.contains(index))
         .map(|(index, part)| {
             let mime = mime_of(part);
             Attachment {
@@ -304,13 +308,15 @@ fn render_with_cache(
 }
 
 struct InlinePart<'a> {
+    /// Position in `msg.attachments()`, as the attachment list numbers it.
+    index: usize,
     bytes: &'a [u8],
     ext: &'static str,
 }
 
 fn collect_inline_parts<'a>(msg: &'a Message<'a>) -> HashMap<String, InlinePart<'a>> {
     let mut parts = HashMap::new();
-    for part in msg.attachments() {
+    for (index, part) in msg.attachments().enumerate() {
         let Some(id) = content_id(part) else { continue };
         let mime = mime_of(part);
         if !matches!(
@@ -336,7 +342,7 @@ fn collect_inline_parts<'a>(msg: &'a Message<'a>) -> HashMap<String, InlinePart<
         if !crate::sanitize::valid_image_size(size) {
             continue;
         }
-        parts.entry(id).or_insert(InlinePart { bytes, ext });
+        parts.entry(id).or_insert(InlinePart { index, bytes, ext });
     }
     parts
 }
@@ -740,6 +746,33 @@ Content-Transfer-Encoding: base64\r\n\
         assert!(view.html.contains("width=\"4\" height=\"2\""), "{}", view.html);
         let names: Vec<&str> = view.attachments.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, vec!["hidden.png", "unref.png", "corrupt.png", "huge.png"]);
+    }
+
+    #[test]
+    fn a_shown_image_hides_only_its_own_part_when_content_ids_repeat() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let dir = crate::test_support::TempDir::new();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        png.extend_from_slice(&4u32.to_be_bytes());
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let png_b64 = STANDARD.encode(&png);
+        // The logo is shown; a contract and a second image reuse its
+        // Content-ID and must still be listed for saving.
+        let mail = format!(
+            "Subject: contract\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hi</p><img src=\"cid:logo@x\">\r\n\
+--b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Disposition: inline; filename=\"logo.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{png_b64}\r\n\
+--b\r\nContent-Type: application/pdf\r\nContent-ID: <logo@x>\r\nContent-Disposition: attachment; filename=\"contract.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n\
+--b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Disposition: attachment; filename=\"scan.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{png_b64}\r\n\
+--b--\r\n"
+        );
+
+        let view = render_with_cache(mail.as_bytes(), 1, false, Some("acct1"), Some(dir.path()));
+        assert!(view.html.contains("width=\"4\" height=\"2\""), "{}", view.html);
+        let listed: Vec<(usize, &str)> = view.attachments.iter().map(|a| (a.index, a.name.as_str())).collect();
+        assert_eq!(listed, vec![(1, "contract.pdf"), (2, "scan.png")]);
     }
 
     #[test]
