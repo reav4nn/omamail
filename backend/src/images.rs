@@ -164,7 +164,9 @@ fn download(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
 }
 
 fn resolve_location(base: &str, location: &str) -> Option<String> {
-    if location.starts_with("https://") || location.starts_with("http://") {
+    // Schemes are case-insensitive: "HTTPS://cdn…" is an absolute address.
+    let has_scheme = |scheme: &str| location.get(..scheme.len()).is_some_and(|p| p.eq_ignore_ascii_case(scheme));
+    if has_scheme("https://") || has_scheme("http://") {
         return Some(location.to_string());
     }
     let (scheme, rest) = base.split_once("://")?;
@@ -282,5 +284,12 @@ mod tests {
         assert_eq!(resolve_location("https://a.az/p", "//cdn.az/i").as_deref(), Some("https://cdn.az/i"));
         assert_eq!(resolve_location("https://a.az/p", "http://b.az/").as_deref(), Some("http://b.az/"));
         assert_eq!(resolve_location("https://a.az/p", "relative.png"), None);
+    }
+
+    #[test]
+    fn redirect_schemes_are_case_insensitive() {
+        assert_eq!(resolve_location("https://a.az/p", "HTTPS://cdn.az/i.png").as_deref(), Some("HTTPS://cdn.az/i.png"));
+        assert_eq!(resolve_location("https://a.az/p", "Http://cdn.az/i.png").as_deref(), Some("Http://cdn.az/i.png"));
+        assert_eq!(resolve_location("https://a.az/p", "FTP://cdn.az/i.png"), None);
     }
 }
