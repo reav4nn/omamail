@@ -743,6 +743,29 @@ Content-Transfer-Encoding: base64\r\n\
     }
 
     #[test]
+    fn percent_encoded_cid_links_show_their_image() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        // RFC 2392: a cid: URL is the Content-ID with URL escapes, so
+        // <logo@x> may be referenced as "cid:logo%40x".
+        let dir = crate::test_support::TempDir::new();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        png.extend_from_slice(&4u32.to_be_bytes());
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let b64 = STANDARD.encode(&png);
+        let mail = format!(
+            "Subject: inline\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hi</p><img src=\"cid:logo%40x\">\r\n\
+--b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Disposition: inline; filename=\"logo.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64}\r\n\
+--b--\r\n"
+        );
+        let view = render_with_cache(mail.as_bytes(), 1, false, Some("acct1"), Some(dir.path()));
+        assert!(view.html.contains("width=\"4\" height=\"2\""), "{}", view.html);
+        assert!(view.attachments.is_empty(), "{:?}", view.attachments.iter().map(|a| &a.name).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn filenames_cannot_escape() {
         assert_eq!(safe_filename("../../x/.ssh", "f"), "ssh");
         assert_eq!(safe_filename("a\\b\\c.txt", "f"), "c.txt");
