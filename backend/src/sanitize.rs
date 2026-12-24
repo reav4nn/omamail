@@ -115,9 +115,11 @@ pub fn clean_html_resolved(
                         if cid.is_empty() {
                             return None;
                         }
+                        // RFC 2392: "cid:logo%40x" names <logo@x>.
+                        let cid = percent_decode(cid).unwrap_or_else(|| cid.to_string());
                         let mut list = filter_inline.lock().ok()?;
                         let index = list.len();
-                        list.push(cid.to_string());
+                        list.push(cid);
                         return Some(format!("{INLINE}{index}").into());
                     }
                     if is_web(value) {
@@ -939,6 +941,25 @@ fn is_link(value: &str) -> bool {
     is_web(value) || strip_scheme(value, "mailto:").is_some()
 }
 
+/// `%XX` escapes decoded, or None when one is malformed or the result is
+/// not UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let raw = text.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            let hex = raw.get(i + 1..i + 3).filter(|h| h.iter().all(u8::is_ascii_hexdigit))?;
+            bytes.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+            i += 3;
+        } else {
+            bytes.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
 fn file_url(path: &Path) -> String {
     let mut out = String::from("file://");
     for b in path.to_string_lossy().bytes() {
@@ -1196,6 +1217,21 @@ mod tests {
         let out = clean(r#"<img src="file:///etc/passwd"><img src="/x.png"><img src="data:image/png;base64,AA">"#);
         assert!(!out.html.contains("<img"), "{}", out.html);
         assert!(out.remote_images.is_empty());
+    }
+
+    #[test]
+    fn cid_urls_are_percent_decoded() {
+        let mut asked = Vec::new();
+        clean_html_resolved(
+            r#"<img src="cid:logo%40x"><img src="cid:plain@x"><img src="cid:bad%zz"><img src="cid:a%+1"><img src="cid:end%4">"#,
+            |cid| {
+                asked.push(cid.to_string());
+                None
+            },
+            None,
+            &[],
+        );
+        assert_eq!(asked, ["logo@x", "plain@x", "bad%zz", "a%+1", "end%4"]);
     }
 
     #[test]
