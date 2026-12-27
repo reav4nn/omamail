@@ -384,6 +384,8 @@ pub fn dispatch(req: &Value, email: &str) -> Result<Value, String> {
             let mut messages = messages("[Gmail]/All Mail", email);
             messages.retain(|m| TRIP.contains(&m.uid));
             messages.reverse();
+            // The open one has just been read.
+            messages.iter_mut().filter(|m| m.uid == uid).for_each(|m| m.seen = true);
             Ok(json!({"folder": "[Gmail]/All Mail", "uidvalidity": 1, "self": uid, "messages": messages}))
         }
         "thread" => Ok(json!({"messages": []})),

@@ -46,6 +46,11 @@ and uses about 7 MB of memory.
 | ![A sign-in code mail in Rose Pine](docs/images/code.png) | ![Replying to a mail in Gruvbox](docs/images/compose.png) | ![Search results in Kanagawa](docs/images/search.png) |
 | A new mail with a one-time code shows the code in its notification; a click copies it. | `c` to compose, `r`, `a` and `f` to reply, reply all and forward; `Ctrl+Enter` sends. Addresses from your mail are suggested as you type; `Tab` or `Enter` picks one. | `/` searches with Gmail's own syntax, such as `from:x has:attachment`. |
 
+| Conversations | Labels |
+|:---:|:---:|
+| ![A mail with its conversation below it in Nord](docs/images/conversation.png) | ![Moving a mail to a label in Tokyo Night](docs/images/labels.png) |
+| The rest of the conversation is under the open mail, your own replies included; `n` and `p` go through it. | `v` moves mail to a label and `g` goes to a folder: type a few letters of its name and press `Enter`. |
+
 - **Part of the shell.** Built from `omarchy-shell`'s own components and theme
   tokens, so colours, font and rounding change with the theme.
 - **Notifications.** A user service watches each saved inbox independently with IMAP IDLE and
@@ -62,6 +67,12 @@ and uses about 7 MB of memory.
   date (addresses and counts only), so it needs no polling of its own.
 - **Keyboard first.** Move with `j`/`k`, search with `/`, compose with `c`.
   See [Usage](#usage).
+- **Drafts.** `Ctrl+S` keeps a mail in Gmail's Drafts, and `Esc` or closing
+  the window saves it for you. Open one in the Drafts folder to go on with it
+  here, on the phone or in the browser. A mail that
+  could not be sent is kept too.
+- **Spam and undo.** `!` reports spam, and `z` takes back the last move,
+  whether it was to spam, a label, the archive or Trash.
 - **Opens on the last list.** The newest 200 headers of each folder you
   open are kept in `~/.local/state/omamail/accounts/<id>/list.json` (readable only by
   you), so the list is there when the window opens and settles when Gmail
@@ -126,8 +137,8 @@ An existing single-account installation keeps its server settings and keyring en
 ![Gmail account picker in the Tokyo Night theme, showing two demo accounts](docs/images/accounts.png)
 
 Every composer shows **From**. Switching starts at the new inbox, with no
-previous search, open message or undo. If there is a draft, Omamail asks
-before discarding it. During a send, account changes wait. Removing the last
+previous search, open message or undo. A mail being written is saved to its
+account's Drafts first. During a send, account changes wait. Removing the last
 account returns to sign-in; it does not delete messages from Gmail.
 
 ## Usage
@@ -154,13 +165,17 @@ These are the default keys. Every one of them can be changed in Settings (`,`).
 | `Enter` | Open the selected message |
 | `Space` / `Shift+Space` | Scroll the message |
 | `/` | Search (Gmail syntax: `from:x has:attachment`) |
+| `g` | Go to a folder: type part of its name, then `Enter` |
+| `n` / `p` | Next / previous message in the conversation |
 | `c` | Compose |
 | `r` / `a` / `f` | Reply / reply all / forward |
 | `e` | Archive |
 | `#`, `Delete` | Move to Trash |
+| `!` | Report spam |
+| `v` | Move to a label, or back to the inbox |
 | `s` | Star |
 | `u` | Toggle read |
-| `x` | Mark or unmark the message; while any are marked, `e`, `#`/`Delete`, `s` and `u` act on every marked message |
+| `x` | Mark or unmark the message; while any are marked, `e`, `#`/`Delete`, `!`, `v`, `s` and `u` act on every marked message |
 | `Ctrl+A` | Mark every loaded message |
 | `i` | Load remote images |
 | `z` | Undo the last archive or move (while the status bar offers it) |
@@ -169,6 +184,24 @@ These are the default keys. Every one of them can be changed in Settings (`,`).
 | `?` | About: version, author, source and license |
 | `Esc` | Clear marks, then the search, then close |
 | `Ctrl+Enter` | Send (composer) |
+| `Ctrl+S` | Save the draft (composer) |
+| `Esc` | Save the draft and close (composer) |
+
+In the Drafts folder `Enter` or a double click goes on writing the draft. Omamail
+writes plain text: a formatted draft from another program opens as text, and
+keeps only the words once you save it here.
+
+### Mail links
+
+To write with Omamail when you click a mail address in the browser:
+
+```bash
+xdg-mime default omamail-mailto.desktop x-scheme-handler/mailto
+```
+
+The address, copies, subject and text of the link are filled in; nothing is
+sent until you send it. Mail addresses inside a message always open in
+Omamail.
 
 ## Settings
 
@@ -220,9 +253,9 @@ changes besides enabling the plugin.
 | | |
 |---|---|
 | **Network** | `imap.gmail.com:993` and `smtp.gmail.com:465`, TLS only. A daily `git fetch` of this repository for the update check, and downloading the checksum-verified release binary from this repository during install. |
-| **Secrets** | The app password lives only in the keyring (`secret-tool`): never in argv, a file or a log. Notifications go straight to D-Bus and codes are piped to `wl-copy`, so senders, subjects and codes never appear in process arguments. |
+| **Secrets** | The app password lives only in the keyring (`secret-tool`): never in argv, a file or a log. Notifications go straight to D-Bus and codes are piped to `wl-copy`, so senders, subjects and codes never appear in process arguments. The one exception is a mail link you click in another program, which the desktop passes as an argument. |
 | **Files** | Backend in `~/.local/lib/omamail/`, account settings and `settings.json` in `~/.config/omamail/`, image, build and update caches in `~/.cache/omamail/`, service state and saved headers in `~/.local/state/omamail/` (including `unread.json`, the INBOX unread count per account, which only you can read), the window's socket in `$XDG_RUNTIME_DIR/omamail/` (only you can open it), attachments in `$XDG_DOWNLOAD_DIR` (or `~/Downloads`) unless you choose another folder in Settings. |
-| **Desktop** | Launcher entry and icon in `~/.local/share/`; `omamail-watch.service`, `omamail-update-check.service` and `.timer` in `~/.config/systemd/user/`. |
+| **Desktop** | Launcher entry, mail link entry and icon in `~/.local/share/`; `omamail-watch.service`, `omamail-update-check.service` and `.timer` in `~/.config/systemd/user/`. |
 
 How mail is handled:
 
@@ -230,7 +263,10 @@ How mail is handled:
   forms, iframes, inline styles or event handlers. Subjects and names are
   always plain text.
 - **Links** open only for `http(s)` and `mailto`; the target shows in the
-  status bar on hover.
+  status bar on hover. A mail link cannot attach a file or add a hidden
+  recipient.
+- **Unsaved mail** is kept in the memory of the backend, never in a file,
+  until it is in Gmail's Drafts.
 - **Remote images** stay blocked until you press *Load images*, so opening a
   mail does not ping trackers. They are then fetched from public addresses
   only (no LAN, localhost or Tailscale), at most 40 images of 5 MB each. As
@@ -256,7 +292,7 @@ pkill -u "$(id -u)" -xf "$HOME/.local/lib/omamail/omamail serve --linger"
 omarchy plugin remove reavann.omamail
 rm -rf ~/.local/lib/omamail ~/.config/omamail ~/.cache/omamail ~/.local/state/omamail
 rm ~/.config/systemd/user/omamail-watch.service ~/.config/systemd/user/omamail-update-check.{service,timer} \
-   ~/.local/share/applications/omamail.desktop \
+   ~/.local/share/applications/omamail{,-mailto}.desktop \
    ~/.local/share/icons/hicolor/scalable/apps/omamail.svg
 secret-tool clear application omamail
 ```
@@ -287,11 +323,13 @@ For the offline checks, run these from the repository root:
 ```bash
 (cd backend && cargo test --locked && cargo test --locked --features demo && cargo build --locked)
 bash tests/install-script.sh
-node --test tests/account-panel.mjs
+node --test tests/*.mjs
 python3 tests/loopback-imap.py backend/target/debug/omamail
+python3 tests/loopback-gmail.py backend/target/debug/omamail
 ```
 
-The last check uses Python, OpenSSL and a temporary loopback TLS server.
+The last two use Python, OpenSSL and temporary loopback TLS servers. The
+second plays the parts of Gmail that drafts, labels and conversations need.
 The QML controller tests do not render the desktop. On Omarchy, the `demo`
 build starts with two synthetic accounts; use `demo` as the app password to
 exercise adding another. It never signs in to Gmail or uses your keyring.
