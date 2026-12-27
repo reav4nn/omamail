@@ -89,13 +89,13 @@ fn try_servers(account: &mut Account, password: &str, ways: &[bool]) -> Result<(
         result = match send::check(account, password) {
             Err(e) if tls::is_too_old(&e) && !account.tls12 => {
                 account.tls12 = true;
-                let older = send::check(account, password);
-                if older.is_ok() {
+                send::check(account, password).and_then(|()| {
                     // The alert may have been forged on the way.
                     account.tls12 = false;
-                    account.tls12 = send::check(account, password).is_err_and(|e| tls::is_too_old(&e));
-                }
-                older
+                    let strict = send::check(account, password);
+                    account.tls12 = strict.as_ref().is_err_and(|e| tls::is_too_old(e));
+                    if account.tls12 { Ok(()) } else { strict }
+                })
             }
             result => result,
         };

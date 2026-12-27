@@ -26,7 +26,8 @@ Item {
   readonly property string refused: Providers.refused(emailField.text, provider, imapRow.host)
   // The server fields follow the address until something is typed in them,
   // which holds for that domain, or comes from a saved account, which holds
-  // for its address. Else a password could go to another account's server.
+  // for its address, corrected by hand or not. Else a password could go to
+  // another account's server.
   property var serversFor: null
   property var userFor: null
   // The address the saved account in the fields has.
@@ -60,8 +61,8 @@ Item {
     smtpRow.host = f.smtp; smtpRow.port = f.smtpPort
   }
 
-  function serversEdited() { serversFor = Providers.domainOf(emailField.text) }
-  function userEdited() { userFor = Providers.domainOf(emailField.text) }
+  function serversEdited() { serversFor = loaded || Providers.domainOf(emailField.text) }
+  function userEdited() { userFor = loaded || Providers.domainOf(emailField.text) }
 
   function addressEdited() {
     root.app.signInError = ""

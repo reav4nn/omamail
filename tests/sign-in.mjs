@@ -125,6 +125,8 @@ test('each saved address has its own servers, also next to another of its domain
   address('bo@example.org'); address('me@example.org'); assert.deepEqual([hosts()[1], hosts()[3]], ['mail.example.org', 'me']);
   // A server corrected by hand is kept for the address it was corrected for.
   s.imapRow.host = 'new.example.org'; s.serversEdited(); s.leaveAddress(); assert.equal(hosts()[1], 'new.example.org');
+  s.userField.text = 'me2'; s.userEdited(); s.leaveAddress(); assert.equal(hosts()[3], 'me2');
+  address('bob@example.org'); assert.deepEqual([hosts()[1], hosts()[3]], ['mx.b.example', 'bob7']);
 });
 
 test('a service chosen for one domain is not kept for the next', () => {

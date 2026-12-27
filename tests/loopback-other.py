@@ -532,9 +532,30 @@ def a_forged_alert_does_not_allow_older_tls(desk):
         assert len(hits) >= 2 and 'tls12' not in desk.saved()[0], key
 
 
+def a_busy_server_does_not_hide_that_it_needs_older_tls(desk):
+    seen = []
+    class Busy(Smtp):
+        def handle(self):
+            seen.append(self)
+            if len(seen) == 3:
+                self.wfile.write(b'421 4.7.0 Too many connections\r\n')
+            else:
+                super().handle()
+    desk.smtp.tls, desk.smtp.RequestHandlerClass = server_context(desk.certs), Busy
+    desk.smtp.tls.maximum_version = ssl.TLSVersion.TLSv1_2
+    w = desk.window()
+    said = w.error('login', email=ME, password=SECRET, server=desk.server())
+    assert 'Too many connections' in said and not desk.saved(), said
+    w.session = w.ok('login', email=ME, password=SECRET, server=desk.server())['session']
+    assert desk.saved()[0]['tls12'] is True
+    w.ok('send', **DRAFT)
+    assert len(desk.store.sent) == 1
+
+
 def a_refused_copy_is_notified_when_the_window_is_gone(desk):
     path, heard = desk.root / 'bus', []
     class Bus(socketserver.StreamRequestHandler):
+        rbufsize = 0  # BEGIN and the first call may come together
         def handle(self):
             assert self.rfile.read(1) == b'\0'
             while (line := self.rfile.readline()).startswith(b'AUTH') or line.startswith(b'NEGOTIATE'):
