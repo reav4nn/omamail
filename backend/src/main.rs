@@ -72,6 +72,22 @@ mod tests {
         );
     }
 
+    /// Cargo 1.100 warns on every build (`cargo::redundant_homepage`) when a
+    /// workspace member's `homepage` repeats its `repository`, and the
+    /// vendored parser is one: source installs would print it each time.
+    #[test]
+    fn vendored_parser_manifest_has_no_redundant_homepage() {
+        let manifest = include_str!("../vendor/imap-proto/Cargo.toml");
+        let value = |key: &str| {
+            manifest.lines().find_map(|line| {
+                let (k, v) = line.split_once('=')?;
+                (k.trim() == key).then(|| v.trim().trim_matches('"').trim_end_matches('/').to_string())
+            })
+        };
+        let homepage = value("homepage");
+        assert!(homepage.is_none() || homepage != value("repository"), "homepage repeats repository");
+    }
+
     #[test]
     fn pinned_checksum_files_are_valid() {
         let checksum_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../share/checksums");

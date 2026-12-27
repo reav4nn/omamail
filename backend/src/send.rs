@@ -314,6 +314,35 @@ mod tests {
     }
 
     #[test]
+    fn bcc_recipients_get_the_mail_but_stay_out_of_its_headers() {
+        let out = Outgoing {
+            to: "Ann <ann@example.test>".into(),
+            cc: "carl@example.test".into(),
+            bcc: "\"Hidden, Person\" <hidden@example.test>, second@example.test".into(),
+            subject: "Plans".into(),
+            body: "Hi".into(),
+            ..Default::default()
+        };
+        let message = build_message(&Account::gmail("me@example.test"), &out, vec![]).unwrap();
+        let mut envelope: Vec<String> = message.envelope().to().iter().map(|a| a.to_string()).collect();
+        envelope.sort();
+        assert_eq!(envelope, ["ann@example.test", "carl@example.test", "hidden@example.test", "second@example.test"]);
+        let text = String::from_utf8(message.formatted()).unwrap();
+        let headers = text.split("\r\n\r\n").next().unwrap();
+        assert!(headers.lines().any(|l| l == "To: Ann <ann@example.test>"), "{headers}");
+        assert!(headers.lines().any(|l| l == "Cc: carl@example.test"), "{headers}");
+        for hidden in ["bcc:", "hidden@example.test", "Hidden, Person", "second@example.test"] {
+            assert!(!text.to_ascii_lowercase().contains(&hidden.to_ascii_lowercase()), "{hidden} leaked: {text}");
+        }
+
+        // Bcc alone is enough to send.
+        let only_bcc = Outgoing { bcc: "hidden@example.test".into(), ..Default::default() };
+        let message = build_message(&Account::gmail("me@example.test"), &only_bcc, vec![]).unwrap();
+        assert_eq!(message.envelope().to().iter().map(|a| a.to_string()).collect::<Vec<_>>(), ["hidden@example.test"]);
+        assert!(!String::from_utf8(message.formatted()).unwrap().contains("hidden@example.test"));
+    }
+
+    #[test]
     fn header_fields_reject_line_breaks() {
         assert!(single_line("Hi\r\nBcc: x@y.az", "Subject").is_err());
         assert_eq!(single_line(" ok ", "Subject").unwrap(), "ok");

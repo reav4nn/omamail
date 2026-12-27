@@ -7,7 +7,9 @@ Source: the crates.io `imap-proto` 0.10.2 archive (SHA-256
 Upstream commit: `08f269400ec95b176d30cac7b23730820fe94d7e` in
 <https://github.com/djc/tokio-imap> (now <https://github.com/djc/imap-proto>).
 The MIT and Apache licenses come from that upstream commit.
-`Cargo.toml` is the archive's original `Cargo.toml.orig`.
+`Cargo.toml` is the archive's original `Cargo.toml.orig` without its
+`homepage`, which repeated `repository`: Cargo 1.100 warns about that
+(`cargo::redundant_homepage`) on every build of the workspace.
 
 `imap` 2.4 requires this parser's 0.10 API. The `[patch.crates-io]` entry
 keeps that API and all existing parser behavior, removing the trailing
