@@ -10,8 +10,8 @@ pub(super) struct Servers {
     imap_port: u16,
     smtp_host: String,
     smtp_port: u16,
-    #[serde(default)]
-    smtp_starttls: bool,
+    /// Found out when it is not said: only 465 and 587 tell by themselves.
+    smtp_starttls: Option<bool>,
     #[serde(default)]
     user: String,
 }
@@ -24,6 +24,14 @@ impl Servers {
         serde_json::from_value(servers.clone())
             .map(Some)
             .map_err(|_| fail("Enter both servers and their ports"))
+    }
+
+    fn ways(&self) -> &'static [bool] {
+        match (self.smtp_starttls, self.smtp_port) {
+            (Some(true), _) | (None, 25 | 587) => &[true],
+            (Some(false), _) | (None, 465) => &[false],
+            _ => &[false, true],
+        }
     }
 
     pub(super) fn account(self, email: &str) -> Result<Account, Failure> {
@@ -41,43 +49,55 @@ impl Servers {
             imap_port: self.imap_port,
             smtp_host: self.smtp_host,
             smtp_port: self.smtp_port,
-            smtp_starttls: self.smtp_starttls,
+            smtp_starttls: self.smtp_starttls.unwrap_or(self.smtp_port != 465),
             tls12: false,
             user: self.user,
         })
     }
 }
 
-fn connect(account: &Account, password: &str) -> Result<(), MailError> {
+/// Whether the server knows TLS 1.3, once signed in.
+fn connect(account: &Account, password: &str) -> Result<bool, MailError> {
     let mut probe = Mailbox::new(account.clone(), password.into());
     let result = probe.connect();
     probe.close();
-    result
+    result.map(|()| probe.knows_tls13)
 }
 
 /// Signs in to both servers with settings nobody has tried yet. Only here an
-/// account may be marked as one that needs TLS 1.2.
-fn try_servers(account: &mut Account, password: &str) -> Result<(), Failure> {
+/// account may be marked as one that needs TLS 1.2. ways: for STARTTLS or
+/// not, the ones to try.
+fn try_servers(account: &mut Account, password: &str, ways: &[bool]) -> Result<(), Failure> {
     match connect(account, password) {
         // Gmail has TLS 1.3; anything less is not Gmail.
         Err(MailError::Network(e)) if tls::is_too_old(&e) && account.service() != "Gmail" => {
             account.tls12 = true;
-            connect(account, password)?;
+            // The alert may have been forged on the way.
+            account.tls12 = !connect(account, password)?;
         }
-        result => result?,
+        result => {
+            result?;
+        }
     }
     // One password opens both at Gmail.
     if account.service() == "Gmail" {
         return Ok(());
     }
-    match crate::send::check(account, password) {
-        Err(e) if tls::is_too_old(&e) && !account.tls12 => {
-            account.tls12 = true;
-            crate::send::check(account, password)
+    let mut result = Ok(());
+    for starttls in ways {
+        account.smtp_starttls = *starttls;
+        result = match send::check(account, password) {
+            Err(e) if tls::is_too_old(&e.message) && !account.tls12 => {
+                account.tls12 = true;
+                send::check(account, password)
+            }
+            result => result,
+        };
+        if result.as_ref().map_or_else(|e| e.refused, |()| true) {
+            break;
         }
-        result => result,
     }
-    .map_err(fail)
+    result.map_err(|e| fail(e.message))
 }
 
 impl Server {
@@ -95,7 +115,7 @@ impl Server {
                 "imap_host":e.account.imap_host, "imap_port":e.account.imap_port,
                 "smtp_host":e.account.smtp_host, "smtp_port":e.account.smtp_port, "user":e.account.user}})).collect::<Vec<_>>(),
             "session": self.token(), "version":VERSION, "error":self.credential_error,
-            "held": held, "held_saved": held_saved.unwrap_or(false)})
+            "held": held, "held_saved": held_saved.unwrap_or(false), "unfiled": lock(&self.inbox.unfiled).take()})
     }
     pub(super) fn restore(&mut self) {
         self.credential_error.clear();
@@ -194,10 +214,13 @@ impl Server {
                 match servers {
                     Some(servers) => {
                         // The keyring knows the password by this spelling.
+                        let ways = servers.ways();
                         e.account = servers.account(&e.account.email)?;
-                        try_servers(&mut e.account, &p)?;
+                        try_servers(&mut e.account, &p, ways)?;
                     }
-                    None => connect(&e.account, &p)?,
+                    None => {
+                        connect(&e.account, &p)?;
+                    }
                 }
                 match next.accounts.iter_mut().find(|a| a.id == e.id) {
                     Some(saved) => *saved = e.clone(),

@@ -128,8 +128,9 @@ Release binaries are built in CI from `main` with GitHub build provenance
 
 ### Sign in
 
-Type your address and Omamail picks the service by itself, or choose it above
-the address. Most services do not let a mail program use your normal password.
+Type your address and Omamail picks the service by itself. For an address of
+your own domain, choose the service that has its mail, or enter its servers
+under *Other*. Most services do not let a mail program use your normal password.
 They give out an **app password** for it instead, some only once two-step
 verification is on:
 
@@ -138,16 +139,17 @@ verification is on:
 | **Gmail** | [App passwords](https://myaccount.google.com/apppasswords) | For Google Workspace with your own domain, choose *Gmail*. |
 | **iCloud** | [Apple Account](https://account.apple.com/account/manage), *App-Specific Passwords* | With your own domain, choose *iCloud* and enter your iCloud address too. |
 | **Yahoo** | [Account security](https://login.yahoo.com/account/security) | |
-| **Fastmail** | [Privacy & Security](https://app.fastmail.com/settings/security) | The password needs access to IMAP and SMTP. |
-| **Yandex** | [App passwords](https://id.yandex.com/security/app-passwords) | First allow IMAP under *Email clients* in the settings of Yandex Mail. |
-| **Mail.ru** | [Passwords for external apps](https://account.mail.ru/user/2-step-auth/passwords/) | |
+| **Fastmail** | [Privacy & Security](https://app.fastmail.com/settings/security) | The password needs access to IMAP and SMTP. With your own domain or an alias, enter your Fastmail user name too. |
+| **Yandex** | [App passwords](https://id.yandex.com/security/app-passwords) | First allow IMAP under *Email clients* in the settings of Yandex Mail. Accounts of an organisation need a paid Yandex 360 plan. |
+| **Mail.ru** | [Passwords for external apps](https://account.mail.ru/user/2-step-auth/passwords/) | Since June 2026 Mail.ru lets mail programs in only with its paid Mail Space plan. |
 | **Other** | The help pages of your service | Omamail fills in the servers it knows and guesses the rest from your address. |
 
 ![Adding a Fastmail account in the Everforest theme](docs/images/sign-in.png)
 
-The password is kept in the desktop keyring, never in a file. Both servers are
-tried before the account is saved, and only over TLS: port 993 for IMAP, 465
-or, with STARTTLS, 587 for SMTP.
+The password is kept in the desktop keyring, never in a file. An account is
+saved only after signing in to it worked. Everything goes over TLS, usually on
+port 993 for IMAP and 465 or 587 (STARTTLS) for SMTP; a server without TLS is
+refused.
 
 **Outlook.com, Hotmail and Microsoft 365** cannot be added. Microsoft
 [no longer accepts a password](https://support.microsoft.com/en-us/office/f4202ebf-89c6-4a8a-bec3-3d60cf7deaef)

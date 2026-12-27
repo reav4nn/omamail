@@ -169,6 +169,8 @@ impl Inbox {
             self.chore(json!({"cmd": SAVE_HELD, "window_open": out.attached()}));
         }
         wait(SAVE_WAIT, &|| self.busy());
+        // As big as the message was, and on the same line.
+        wait(SEND_WAIT, &|| self.filing.load(Ordering::Acquire) > 0);
     }
 }
 

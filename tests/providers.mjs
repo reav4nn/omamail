@@ -7,7 +7,7 @@ const P = library('Providers.js');
 
 test('an address of a known service picks that service', () => {
   for (const [address, id] of [['a@gmail.com', 'gmail'], ['a@googlemail.com', 'gmail'], [' A@iCloud.com ', 'icloud'], ['a@me.com', 'icloud'],
-    ['a@yahoo.co.uk', 'yahoo'], ['a@yahoo.com', 'yahoo'], ['a@ymail.com', 'yahoo'], ['a@fastmail.com', 'fastmail'], ['a@yandex.ru', 'yandex'],
+    ['a@yahoo.co.uk', 'yahoo'], ['a@yahoo.com', 'yahoo'], ['a@ymail.com', 'yahoo'], ['a@fastmail.com', 'fastmail'], ['a@fastmail.net', 'fastmail'], ['a@fastmail.co.uk', 'fastmail'], ['a@yandex.ru', 'yandex'],
     ['a@ya.ru', 'yandex'], ['a@mail.ru', 'mailru'], ['a@bk.ru', 'mailru'], ['a@aol.com', 'other'], ['a@gmx.de', 'other']])
     assert.equal(P.byAddress(address), id, address);
   for (const address of ['', 'gmail.com', 'a@', 'a@example.org', 'a@notyahoo.com', 'a@yahoo.example.org', 'a@gmail.com.example.org'])
@@ -40,22 +40,25 @@ test('every service on the screen says all the form needs', () => {
 
 test('the servers follow the service', () => {
   assert.deepEqual(plain(P.server('gmail', 'me@example.org')),
-    {imap_host: 'imap.gmail.com', imap_port: 993, smtp_host: 'smtp.gmail.com', smtp_port: 465, smtp_starttls: false, user: ''});
+    {imap_host: 'imap.gmail.com', imap_port: 993, smtp_host: 'smtp.gmail.com', smtp_port: 465, user: ''});
   // Apple takes outgoing mail on 587 only.
   assert.deepEqual(plain(P.server('icloud', 'me@icloud.com')),
-    {imap_host: 'imap.mail.me.com', imap_port: 993, smtp_host: 'smtp.mail.me.com', smtp_port: 587, smtp_starttls: true, user: ''});
+    {imap_host: 'imap.mail.me.com', imap_port: 993, smtp_host: 'smtp.mail.me.com', smtp_port: 587, user: ''});
 });
 
 test('other services: known servers, or a guess to correct', () => {
   assert.deepEqual(plain(P.guess('me@gmx.de')), {imap: 'imap.gmx.net', imapPort: '993', smtp: 'mail.gmx.net', smtpPort: '465', user: ''});
   assert.deepEqual(plain(P.guess('me@example.org')), {imap: 'imap.example.org', imapPort: '993', smtp: 'smtp.example.org', smtpPort: '465', user: ''});
   assert.equal(P.guess('me@free.fr').user, 'me');
+  // Someone who chooses Other for a service in the list gets its servers.
+  assert.deepEqual(plain(P.guess('me@icloud.com')), {imap: 'imap.mail.me.com', imapPort: '993', smtp: 'smtp.mail.me.com', smtpPort: '587', user: ''});
+  assert.equal(P.guess('me@yahoo.co.uk').imap, 'imap.mail.yahoo.com');
+  assert.equal(P.guess('me@yahoo.co.jp').imap, 'imap.mail.yahoo.co.jp');
   for (const unfinished of ['', 'me', 'me@', 'me@example', 'me@.org', 'me@exa mple.org', 'me@example.']) assert.equal(P.guess(unfinished).imap, '', unfinished);
   const typed = {imap: ' imap.example.org ', imapPort: '993', smtp: 'smtp.example.org', smtpPort: '587', user: ' me '};
   assert.deepEqual(plain(P.server('other', 'me@example.org', typed)),
-    {imap_host: 'imap.example.org', imap_port: 993, smtp_host: 'smtp.example.org', smtp_port: 587, smtp_starttls: true, user: 'me'});
+    {imap_host: 'imap.example.org', imap_port: 993, smtp_host: 'smtp.example.org', smtp_port: 587, user: 'me'});
   assert.equal(P.server('other', 'me@example.org', {...typed, user: 'Me@example.org'}).user, '', 'the address needs no user name');
-  assert.equal(P.server('other', 'me@example.org', {...typed, smtpPort: '465'}).smtp_starttls, false);
 });
 
 test('what is missing is said before anything is sent', () => {
@@ -74,7 +77,9 @@ test('what is missing is said before anything is sent', () => {
 test('app passwords lose the spaces they are shown with, other passwords keep theirs', () => {
   assert.equal(P.password('gmail', ' abcd efgh ijkl mnop '), 'abcdefghijklmnop');
   assert.equal(P.password('icloud', 'abcd-efgh-ijkl-mnop'), 'abcd-efgh-ijkl-mnop');
-  assert.equal(P.password('other', ' two words'), ' two words');
+  assert.equal(P.password('other', ' two words', 'mail.example.org'), ' two words');
+  // The same servers, typed in.
+  for (const imap of ['imap.aol.com', ' imap.mail.yahoo.com', 'IMAP.gmail.com']) assert.equal(P.password('other', 'abcd efgh ijkl mnop', imap), 'abcdefghijklmnop');
 });
 
 test('services no password opens are named, with the reason', () => {
@@ -97,18 +102,29 @@ test('a saved account is recognised by its servers', () => {
   assert.equal(P.ofAccount(null), '');
   assert.deepEqual(plain(P.fields(saved('mail.example.org', {imap_port: 1993, user: 'me'}))),
     {imap: 'mail.example.org', imapPort: '1993', smtp: 'smtp.x', smtpPort: '465', user: 'me'});
+  // Only what signs in exactly as the service does is shown as the service.
+  const as = (id, email, extra) => P.formFor({email, server: {...plain(P.server(id, email, {user: ''})), ...extra}});
+  assert.equal(as('gmail', 'me@gmail.com'), 'gmail'); assert.equal(as('gmail', 'me@example.org'), 'gmail');
+  assert.equal(as('icloud', 'me@example.org', {user: 'me@icloud.com'}), 'icloud');
+  assert.equal(as('fastmail', 'alias@fastmail.com', {user: 'me@fastmail.com'}), 'other');
+  assert.equal(as('fastmail', 'me@example.org', {user: 'me@fastmail.com'}), 'fastmail');
+  assert.equal(as('gmail', 'me@gmail.com', {smtp_host: 'relay.example.org'}), 'other');
+  assert.equal(as('gmail', 'me@gmail.com', {smtp_port: 587}), 'other');
+  assert.equal(P.formFor({email: 'me@example.org'}), 'gmail');
   assert.equal(P.serviceName(saved('imap.gmail.com')), 'Gmail');
   assert.equal(P.serviceName(saved('imap.mail.yahoo.com')), 'Yahoo');
   assert.equal(P.serviceName(saved('mail.example.org')), 'mail.example.org');
   assert.equal(P.serviceName(null), 'the mail server');
 });
 
-test('iCloud asks for the Apple address only when the mail has another', () => {
+test('a service asks who one is there only when the mail has another address', () => {
   assert.equal(P.asksUser('icloud', 'me@icloud.com'), false);
   assert.equal(P.asksUser('icloud', 'me@example.org'), true);
   assert.equal(P.asksUser('icloud', 'me@'), false);
   assert.equal(P.asksUser('other', 'me@example.org'), true);
   assert.equal(P.asksUser('gmail', 'me@example.org'), false);
+  assert.equal(P.asksUser('fastmail', 'me@example.org'), true); assert.equal(P.asksUser('fastmail', 'me@fastmail.com'), false);
+  assert.equal(P.missing('fastmail', 'me@example.org', 'secret', {user: ''}), '', 'it may be the address');
   assert.equal(P.server('icloud', 'me@example.org', {user: ' me@icloud.com '}).user, 'me@icloud.com');
   assert.equal(P.server('gmail', 'me@example.org', {user: 'left over'}).user, '');
   assert.match(P.missing('icloud', 'me@example.org', 'secret', {user: ''}), /iCloud address/);

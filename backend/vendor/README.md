@@ -18,6 +18,10 @@ These macros must return their parser result in expression position.
 One addition: `FETCH` replies may carry Gmail's `X-GM-MSGID` and
 `X-GM-THRID` (`GmailMsgId`, `GmailThrId`), which the reader's conversation
 list asks for; the original parser fails on the whole reply.
+A second addition, in `src/parser/mod.rs`: status remarks a server makes on
+its own (`* NO [ALERT] …`, `* OK Searched 34% …`) reach `imap` as an empty
+`FLAGS` reply, because `imap` 2.4 panics on some of them during `SELECT` and
+fails the command on others.
 The crate denies `semicolon_in_expressions_from_macros` to prevent regression.
 
 As a path dependency, this crate no longer receives Cargo's registry lint

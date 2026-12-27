@@ -632,6 +632,8 @@ pub struct Mailbox {
     /// configured but goes nowhere, every reconnect would wait for it.
     preferred: Option<SocketAddr>,
     tls: Option<Arc<ClientConfig>>,
+    /// Whether the last connection was over TLS 1.3.
+    pub knows_tls13: bool,
     capabilities_known: bool,
     read_budget: Arc<Mutex<BudgetState>>,
 }
@@ -664,6 +666,7 @@ impl Mailbox {
             cancel: None,
             preferred: None,
             tls: None,
+            knows_tls13: false,
             capabilities_known: false,
             read_budget: Arc::new(Mutex::new(BudgetState::default())),
         }
@@ -765,6 +768,7 @@ impl Mailbox {
         if conn.is_handshaking() {
             return Err(MailError::Network("TLS handshake timed out".into()));
         }
+        self.knows_tls13 = conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
         let budget = Arc::new(Mutex::new(BudgetState::default()));
         self.read_budget = Arc::clone(&budget);
         let socket = tcp
@@ -1637,22 +1641,23 @@ impl Mailbox {
     ) -> MailResult<Option<Moved>> {
         let set = uid_set(uids)?;
         let target = quote(dest)?;
+        let mut by_hand = MoveByHand::default();
         self.run(|mb| {
             mb.select(path, false)?;
             mb.reject_reused_uids(expected_validity)?;
             if mb.has_capability("MOVE") {
                 let landing = mb.landing(path, dest, &set, uids, expected_validity)?;
-                let raw = mb.move_selected(&set, &target)?;
+                let raw = mb.move_selected(&set, &target, &mut by_hand)?;
                 return Ok(mb.landed(&raw, uids, dest, landing));
             }
-            mb.move_selected(&set, &target)?;
+            mb.move_selected(&set, &target, &mut by_hand)?;
             Ok(None)
         })
     }
 
     /// Moves `set` out of the selected folder. The reply is only there with
     /// the MOVE capability.
-    fn move_selected(&mut self, set: &str, target: &str) -> MailResult<Vec<u8>> {
+    fn move_selected(&mut self, set: &str, target: &str, by_hand: &mut MoveByHand) -> MailResult<Vec<u8>> {
         if self.has_capability("MOVE") {
             // imap 2.4's uid_mv drops the reply; COPYUID can be in it, on
             // an untagged OK before the EXPUNGEs (RFC 6851).
@@ -1661,12 +1666,28 @@ impl Mailbox {
                 .run_command_and_read_response(format!("UID MOVE {set} {target}"))?);
         }
         // uid_copy sends the name as given; "[Gmail]/All Mail" needs quotes.
-        self.session()?.uid_copy(set, target)?;
-        self.session()?.uid_store(set, "+FLAGS.SILENT (\\Deleted)")?;
+        if !by_hand.copied {
+            self.session()?.uid_copy(set, target)?;
+            by_hand.copied = true;
+        }
         if self.has_capability("UIDPLUS") {
+            self.session()?.uid_store(set, "+FLAGS.SILENT (\\Deleted)")?;
             self.session()?.uid_expunge(set)?;
-        } else {
-            self.session()?.expunge()?;
+            return Ok(vec![]);
+        }
+        // EXPUNGE takes every message with the mark, also those another mail
+        // program left there. They lose it meanwhile.
+        let ours: HashSet<&str> = set.split(',').collect();
+        let marked = self.session()?.uid_search("DELETED")?;
+        by_hand.others.extend(marked.into_iter().filter(|uid| !ours.contains(uid.to_string().as_str())));
+        let others = uid_set(&by_hand.others).ok();
+        if let Some(others) = &others {
+            self.session()?.uid_store(others, "-FLAGS.SILENT (\\Deleted)")?;
+        }
+        self.session()?.uid_store(set, "+FLAGS.SILENT (\\Deleted)")?;
+        self.session()?.expunge()?;
+        if let Some(others) = &others {
+            self.session()?.uid_store(others, "+FLAGS.SILENT (\\Deleted)")?;
         }
         Ok(vec![])
     }
@@ -1785,15 +1806,16 @@ impl Mailbox {
     /// an earlier numbering of this one, is left alone.
     pub fn discard_draft(&mut self, draft: &DraftRef) -> MailResult<()> {
         let drafts = self.folder_by_role("drafts")?;
-        let Some(trash) = self.folder_by_role("trash")? else { return Ok(()) };
         if drafts.as_deref() != Some(&draft.folder) || draft.uid == 0 || draft.uidvalidity == 0 {
             return Ok(());
         }
+        let Some(trash) = self.folder_for("trash")? else { return Ok(()) };
         let target = quote(&trash)?;
+        let mut by_hand = MoveByHand::default();
         self.run(|mb| {
             mb.select(&draft.folder, false)?;
             if mb.uidvalidity == draft.uidvalidity {
-                mb.move_selected(&draft.uid.to_string(), &target)?;
+                mb.move_selected(&draft.uid.to_string(), &target, &mut by_hand)?;
             }
             Ok(())
         })
@@ -2074,6 +2096,15 @@ impl Mailbox {
     }
 }
 
+/// How far a move without the MOVE command got, for when the line is cut in
+/// the middle of it and it is tried again.
+#[derive(Default)]
+struct MoveByHand {
+    copied: bool,
+    /// Messages that had the mark for deletion before.
+    others: Vec<u32>,
+}
+
 /// Gives folders without a mark the role their name stands for, one each.
 fn name_roles(folders: &mut [Folder]) {
     for (role, names) in ROLE_NAMES {
@@ -2081,8 +2112,9 @@ fn name_roles(folders: &mut [Folder]) {
             continue;
         }
         let at = names.iter().find_map(|name| {
-            let name = fold(name);
-            folders.iter().position(|f| f.role.is_none() && fold(&f.name) == name)
+            // "arXiv" is a site, not an archive.
+            let fits = |f: &Folder| if *name == "Arxiv" { f.name == *name } else { fold(&f.name) == fold(name) };
+            folders.iter().position(|f| f.role.is_none() && fits(f))
         });
         if let Some(i) = at {
             folders[i].role = Some(role);
@@ -2185,7 +2217,12 @@ fn fold(text: &str) -> String {
 /// A refusal that may be gone at the next try, whatever the password.
 fn is_passing(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
-    ["temporar", "try again", "too many", "unavailable", "timed out", "timeout", "in use"].iter().any(|k| m.contains(k))
+    !m.contains("[authenticationfailed]") && [
+        "temporar", "try again", "too many", "unavailable", "timed out", "timeout", "in use",
+        "[limit]", "rate limit", "maximum number", "[inuse]", "[serverbug]", "internal error",
+    ]
+    .iter()
+    .any(|k| m.contains(k))
 }
 
 /// The words after a response code: `[AUTHENTICATIONFAILED] Wrong password`.
@@ -2296,7 +2333,18 @@ mod tests {
         for refused in ["Authentication failed", "LOGIN invalid credentials or IMAP is disabled", "Application password is REQUIRED"] {
             assert!(!is_passing(refused), "{refused}");
         }
-        assert!(is_passing("Too many simultaneous connections") && is_passing("Service temporarily unavailable"));
+        assert!(!is_passing("[AUTHENTICATIONFAILED] Wrong password. Please try again"));
+        for passing in ["Too many simultaneous connections", "Service temporarily unavailable", "[LIMIT] LOGIN Rate limit hit",
+            "[LIMIT] Maximum number of connections from user+IP exceeded", "[SERVERBUG] Internal error occurred", "[INUSE] Locked"] {
+            assert!(is_passing(passing), "{passing}");
+        }
+    }
+
+    #[test]
+    fn a_folder_for_a_site_is_not_the_archive() {
+        assert_eq!(named(&[("arXiv", None)])[0].1, None);
+        assert_eq!(named(&[("Arxiv", None), ("arXiv", None)])[0].1, Some("archive"));
+        assert_eq!(named(&[("ARCHIVE", None)])[0].1, Some("archive"));
     }
 
     fn named(names: &[(&str, Option<&'static str>)]) -> Vec<(String, Option<&'static str>)> {

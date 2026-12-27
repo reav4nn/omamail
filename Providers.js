@@ -2,8 +2,7 @@
 
 // The mail services one can sign in to, in the order of the sign-in screen.
 // domains, ends: the addresses that belong to the service (ends: a pattern
-// for those with a country at the end). port: of outgoing mail; 465 is TLS
-// from the start, any other STARTTLS. secret: what the password field asks
+// for those with a country at the end). port: of outgoing mail. secret: what the password field asks
 // for. link: the page that makes app passwords.
 //
 // "other" is any IMAP server; its fields are filled from OTHERS or guessed.
@@ -25,7 +24,7 @@ var LIST = [
     address: "you@yahoo.com", secret: "App password",
     help: "Sign in with your Yahoo address and an app password. Yahoo makes them on the Security page of your account.",
     link: "https://login.yahoo.com/account/security" },
-  { id: "fastmail", name: "Fastmail", domains: ["fastmail.com", "fastmail.fm"],
+  { id: "fastmail", name: "Fastmail", domains: ["fastmail.com"], ends: "fastmail\\.(net|org|" + COUNTRY.slice(1),
     imap: "imap.fastmail.com", smtp: "smtp.fastmail.com", port: 465,
     address: "you@fastmail.com", secret: "App password",
     help: "Sign in with your Fastmail address and an app password that may use IMAP and SMTP.",
@@ -38,17 +37,18 @@ var LIST = [
   { id: "mailru", name: "Mail.ru", domains: ["mail.ru", "bk.ru", "inbox.ru", "list.ru", "internet.ru"],
     imap: "imap.mail.ru", smtp: "smtp.mail.ru", port: 465,
     address: "you@mail.ru", secret: "Password for external apps",
-    help: "Sign in with your Mail.ru address and a password for external apps. Mail.ru does not take the usual one here.",
+    help: "Sign in with your Mail.ru address and a password for external apps. Mail.ru lets mail programs in only with its paid Mail Space plan.",
     link: "https://account.mail.ru/user/2-step-auth/passwords/" },
   { id: "other", name: "Other",
-    address: "you@example.com", secret: "Password",
-    help: "Any mail service with IMAP. Many ask for an app password; their help pages name the servers." }
+    address: "you@example.com", secret: "Password or app password",
+    help: "Any mail service with IMAP; its help pages name the servers. If your own domain's mail is at Gmail or another service above, choose that one." }
 ]
 
 // Services whose servers are not imap. and smtp. at their own domain, or that
 // sign in with the name before the @ (name).
 var OTHERS = [
   { domains: ["aol.com", "aim.com"], imap: "imap.aol.com", smtp: "smtp.aol.com" },
+  { domains: ["yahoo.co.jp"], imap: "imap.mail.yahoo.co.jp", smtp: "smtp.mail.yahoo.co.jp" },
   { domains: ["gmx.com", "gmx.us", "gmx.co.uk", "gmx.fr", "gmx.es", "gmx.it", "gmx.ca"], imap: "imap.gmx.com", smtp: "mail.gmx.com" },
   { domains: ["gmx.net", "gmx.de", "gmx.at", "gmx.ch", "gmx.eu"], imap: "imap.gmx.net", smtp: "mail.gmx.net" },
   { domains: ["web.de"], imap: "imap.web.de", smtp: "smtp.web.de", name: true },
@@ -89,6 +89,11 @@ function byId(id) {
   return LIST[0]
 }
 
+// Whether a whole domain is there: example.org, not exam.
+function whole(domain) {
+  return /^[^.\s]+(\.[^.\s]+)+$/.test(domain)
+}
+
 function known(domain) {
   for (var i = 0; i < OTHERS.length; i++) if (OTHERS[i].domains.indexOf(domain) >= 0) return OTHERS[i]
   return null
@@ -114,19 +119,21 @@ function choose(address, picked, pickedFor) {
 
 // The server fields for an address, to be corrected by hand.
 function guess(address) {
-  var domain = domainOf(address), entry = known(domain)
+  var domain = domainOf(address), says = byAddress(address)
+  var entry = known(domain) || (says && says !== "other" ? byId(says) : null)
   var refused = REFUSED.find(function(r) { return matches(r.addresses, domain) })
-  var none = !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(domain)
+  var none = !whole(domain)
   return {
     imap: none ? "" : entry ? entry.imap : refused && refused.server || "imap." + domain, imapPort: "993",
-    smtp: none ? "" : entry ? entry.smtp : refused && refused.server || "smtp." + domain, smtpPort: "465",
-    user: entry && entry.name ? String(address).trim().split("@")[0] : ""
+    smtp: none ? "" : entry ? entry.smtp : refused && refused.server || "smtp." + domain, smtpPort: String(entry && entry.port || 465),
+    user: entry && entry.name === true ? String(address).trim().split("@")[0] : ""
   }
 }
 
-// iCloud Mail with an address of one's own still signs in with Apple's.
+// iCloud Mail with an address of one's own still signs in with Apple's, and
+// Fastmail with the one the account was made with.
 function asksUser(id, address) {
-  return id === "other" || id === "icloud" && domainOf(address).indexOf(".") > 0 && byAddress(address) !== "icloud"
+  return id === "other" || (id === "icloud" || id === "fastmail") && whole(domainOf(address)) && byAddress(address) !== id
 }
 
 function port(text) {
@@ -138,17 +145,18 @@ function port(text) {
 function server(id, address, fields) {
   var p = byId(id), other = id === "other"
   var user = asksUser(id, address) && fields ? fields.user.trim() : ""
-  var smtpPort = other ? port(fields.smtpPort) : p.port
   return {
     imap_host: other ? fields.imap.trim() : p.imap, imap_port: other ? port(fields.imapPort) : 993,
-    smtp_host: other ? fields.smtp.trim() : p.smtp, smtp_port: smtpPort, smtp_starttls: smtpPort !== 465,
+    smtp_host: other ? fields.smtp.trim() : p.smtp, smtp_port: other ? port(fields.smtpPort) : p.port,
     user: user.toLowerCase() === String(address).trim().toLowerCase() ? "" : user
   }
 }
 
 // App passwords are shown in groups; the spaces are not part of them.
-function password(id, text) {
-  return id === "other" ? text : text.replace(/\s+/g, "")
+function password(id, text, imap) {
+  var host = String(imap || "").trim().toLowerCase()
+  var app = id !== "other" || host === "imap.aol.com" || LIST.some(function(p) { return p.imap === host })
+  return app ? text.replace(/\s+/g, "") : text
 }
 
 // What still has to be filled in; "" when nothing is.
@@ -177,6 +185,16 @@ function ofAccount(account) {
   if (!account.server) return "gmail"
   for (var i = 0; i < LIST.length; i++) if (LIST[i].imap === account.server.imap_host) return LIST[i].id
   return "other"
+}
+
+// The service to show the account as when it signs in again: "other" when
+// something in it is not as the service has it, so that nothing gets lost.
+function formFor(account) {
+  var id = ofAccount(account), saved = account.server
+  if (!saved || id === "other") return id
+  var usual = server(id, account.email, { user: saved.user || "" })
+  return usual.imap_port === saved.imap_port && usual.smtp_host === saved.smtp_host && usual.smtp_port === saved.smtp_port
+    && usual.user === (saved.user || "") ? id : "other"
 }
 
 function fields(account) {

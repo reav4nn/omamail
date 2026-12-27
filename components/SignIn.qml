@@ -12,16 +12,23 @@ Item {
 
   required property var app
 
-  // Chosen by hand, when the address said pickedFor.
+  // The service chosen when the address said pickedFor: by hand, or for an
+  // address that says nothing by itself.
   property string picked: ""
   property string pickedFor: ""
+  property bool byHand: false
   readonly property string provider: Providers.choose(emailField.text, picked, pickedFor)
   readonly property var service: Providers.byId(provider)
   readonly property bool other: provider === "other"
   readonly property bool asksUser: Providers.asksUser(provider, emailField.text)
   readonly property string refused: Providers.refused(emailField.text, provider, imapRow.host)
-  // The server fields follow the address until one of them is typed in.
-  property bool typed: false
+  // The server fields follow the address until something is typed in them or
+  // comes from a saved account. That holds for its domain only (for a saved
+  // user name, for its address), or a password could go to another's server.
+  property var serversFor: null
+  property var userFor: null
+  // The address the saved account in the fields has.
+  property string loaded: ""
 
   function focusFirst() {
     if (emailField.text.length === 0) emailField.forceActiveFocus()
@@ -29,25 +36,58 @@ Item {
   }
 
   function begin() {
-    var address = root.app.loginAddress
-    emailField.text = address
-    var saved = root.app.accounts.find(function(a) { return a.email.toLowerCase() === address.toLowerCase() })
-    if (!saved) return showFields(Providers.guess(address))
-    picked = Providers.ofAccount(saved); pickedFor = Providers.byAddress(address)
-    typed = !!saved.server
-    showFields(saved.server ? Providers.fields(saved) : Providers.guess(address))
+    emailField.text = root.app.loginAddress
+    leaveAddress()
   }
 
   function pick(id) {
-    picked = id; pickedFor = Providers.byAddress(emailField.text)
+    picked = id; pickedFor = Providers.byAddress(emailField.text); byHand = true
     root.app.signInError = ""
     focusFirst()
   }
 
-  function showFields(f) {
+  function follow() {
+    var f = Providers.guess(emailField.text)
+    if (serversFor === null) showServers(f)
+    if (userFor === null) userField.text = f.user
+  }
+
+  function showServers(f) {
     imapRow.host = f.imap; imapRow.port = f.imapPort
     smtpRow.host = f.smtp; smtpRow.port = f.smtpPort
-    userField.text = f.user
+  }
+
+  function serversEdited() { serversFor = Providers.domainOf(emailField.text) }
+  function userEdited() { userFor = Providers.domainOf(emailField.text) }
+
+  function addressEdited() {
+    root.app.signInError = ""
+    follow()
+  }
+
+  // The address is there: settles which service and servers it gets. True
+  // when that changes the form.
+  function leaveAddress() {
+    var address = emailField.text.trim().toLowerCase(), domain = Providers.domainOf(address)
+    if (loaded && address === loaded) return false
+    var before = JSON.stringify([provider, fields()])
+    loaded = ""
+    if (serversFor && serversFor !== domain) serversFor = null
+    if (userFor && userFor !== domain) userFor = null
+    var saved = root.app.accounts.find(function(a) { return a.email.toLowerCase() === address })
+    if (saved && !byHand && serversFor === null) {
+      loaded = address
+      picked = Providers.formFor(saved); pickedFor = Providers.byAddress(address)
+      if (saved.server) {
+        showServers(Providers.fields(saved)); userField.text = Providers.fields(saved).user
+        serversFor = domain; userFor = address
+      } else follow()
+    } else {
+      // Not to Gmail unasked: the servers are shown, and Gmail can be chosen.
+      if (!byHand) { picked = !Providers.byAddress(address) && Providers.whole(domain) ? "other" : ""; pickedFor = "" }
+      follow()
+    }
+    return JSON.stringify([provider, fields()]) !== before
   }
 
   function fields() {
@@ -55,11 +95,11 @@ Item {
   }
 
   function submit() {
-    if (root.app.busy) return
+    if (root.app.busy || leaveAddress()) return
     var address = emailField.text.trim(), typedIn = fields()
     var problem = refused || Providers.missing(provider, address, passwordField.text, typedIn)
     if (problem) { root.app.signInError = problem; return }
-    root.app.signIn(address, Providers.password(provider, passwordField.text), Providers.server(provider, address, typedIn))
+    root.app.signIn(address, Providers.password(provider, passwordField.text, imapRow.host), Providers.server(provider, address, typedIn))
   }
 
   Component.onCompleted: { begin(); Qt.callLater(focusFirst) }
@@ -159,7 +199,8 @@ Item {
         width: parent.width
         placeholderText: root.service.address
         inputMethodHints: Qt.ImhEmailCharactersOnly | Qt.ImhNoAutoUppercase
-        onTextEdited: if (!root.typed) root.showFields(Providers.guess(text))
+        onTextEdited: root.addressEdited()
+        onActiveFocusChanged: if (!activeFocus) root.leaveAddress()
         onAccepted: passwordField.forceActiveFocus()
       }
 
@@ -182,7 +223,7 @@ Item {
           visible: root.other
           label: "IMAP server"
           hint: "imap.example.com"
-          onEdited: root.typed = true
+          onEdited: root.serversEdited()
           onAccepted: root.submit()
         }
 
@@ -192,7 +233,7 @@ Item {
           visible: root.other
           label: "SMTP server"
           hint: "smtp.example.com"
-          onEdited: root.typed = true
+          onEdited: root.serversEdited()
           onAccepted: root.submit()
         }
 
@@ -200,13 +241,13 @@ Item {
           width: parent.width
           spacing: Style.space(8)
 
-          Label { id: userLabel; anchors.verticalCenter: parent.verticalCenter; text: root.other ? "User name" : "iCloud address" }
+          Label { id: userLabel; anchors.verticalCenter: parent.verticalCenter; text: root.provider === "icloud" ? "iCloud address" : "User name" }
           TextField {
             id: userField
             width: parent.width - userLabel.width - parent.spacing
-            placeholderText: root.other ? "Only if it is not the address" : "you@icloud.com"
+            placeholderText: root.provider === "icloud" ? "you@icloud.com" : "Only if it is not the address"
             inputMethodHints: Qt.ImhEmailCharactersOnly | Qt.ImhNoAutoUppercase
-            onTextEdited: root.typed = true
+            onTextEdited: root.userEdited()
             onAccepted: root.submit()
           }
         }

@@ -27,9 +27,10 @@ pub fn install_default_provider() {
     let _ = CryptoProvider::install_default(mail_provider());
 }
 
-/// Whether a connection failed because the server does not know TLS 1.3.
+/// Whether a connection failed because the server does not know TLS 1.3. Most
+/// say so; some just answer with what they know.
 pub fn is_too_old(error: &str) -> bool {
-    error.contains("ProtocolVersion") || error.contains("HandshakeFailure")
+    ["ProtocolVersion", "HandshakeFailure", "ServerTlsVersionIsDisabledByOurConfig"].iter().any(|e| error.contains(e))
 }
 
 /// Builds a `rustls` client configuration using the OS trust store and
@@ -37,7 +38,11 @@ pub fn is_too_old(error: &str) -> bool {
 pub fn mail_client_config(tls12: bool) -> Result<Arc<ClientConfig>, rustls::Error> {
     const NEWEST: &[&rustls::SupportedProtocolVersion] = &[&TLS13];
     const BOTH: &[&rustls::SupportedProtocolVersion] = &[&TLS13, &TLS12];
-    let provider = Arc::new(mail_provider());
+    let mut provider = mail_provider();
+    if !tls12 {
+        provider.cipher_suites.retain(|suite| suite.tls13().is_some());
+    }
+    let provider = Arc::new(provider);
     let verifier = Arc::new(Verifier::new(Arc::clone(&provider))?);
     let config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(if tls12 { BOTH } else { NEWEST })?
@@ -100,6 +105,17 @@ mod tests {
 
     #[test]
     fn mail_client_config_builds() {
-        assert!(mail_client_config(false).is_ok() && mail_client_config(true).is_ok());
+        let suites = |tls12| mail_client_config(tls12).unwrap().crypto_provider().cipher_suites.len();
+        assert_eq!((suites(false), suites(true)), (2, 6));
+    }
+
+    #[test]
+    fn a_server_without_tls13_is_recognised() {
+        use rustls::{AlertDescription, Error, PeerIncompatible};
+        for error in [Error::AlertReceived(AlertDescription::ProtocolVersion), Error::AlertReceived(AlertDescription::HandshakeFailure),
+            Error::PeerIncompatible(PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig)] {
+            assert!(is_too_old(&error.to_string()), "{error}");
+        }
+        assert!(!is_too_old(&Error::AlertReceived(AlertDescription::UnknownCA).to_string()));
     }
 }

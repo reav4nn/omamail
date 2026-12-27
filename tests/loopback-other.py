@@ -6,12 +6,15 @@ a non-demo debug binary:
 
 Like loopback-gmail.py, only temporary servers on 127.0.0.1 are used.
 """
+import copy
 import importlib.util
 import json
 from pathlib import Path
 import re
 import signal
 import os
+import socket
+import socketserver
 import ssl
 import sys
 import threading
@@ -36,6 +39,10 @@ class Store(gmail.Store):
         self.next = {path: 100 * (i + 1) for i, path in enumerate(self.folders)}
         self.validity = {path: 7 + i for i, path in enumerate(self.folders)}
         self.logins, self.inside = [], False
+        self.can = 'MOVE UIDPLUS'
+        self.full = False           # the server mentions things nobody asked about
+        self.login_answer = None
+        self.cut_after = None       # a command after which the line is cut, once
 
     def deliver(self, path, raw, thread=None, seen=True):
         with self.lock:
@@ -56,10 +63,12 @@ class Store(gmail.Store):
 class Imap(gmail.Imap):
     def command(self, store, word, rest):
         if word == 'CAPABILITY':
-            self.send('* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n')
+            self.send(f'* CAPABILITY IMAP4rev1 {store.can}'.rstrip() + '\r\n')
         elif word == 'LOGIN':
             user, password = re.fullmatch(r'LOGIN ("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")', rest).groups()
             store.logins.append((unquote(user), unquote(password)))
+            if store.login_answer:
+                return store.login_answer
             if store.logins[-1] != (USER, SECRET):
                 return 'NO [AUTHENTICATIONFAILED] Turn on IMAP access first'
         elif word == 'CREATE':
@@ -70,11 +79,43 @@ class Imap(gmail.Imap):
         elif word == 'LIST' and store.inside:
             for path in store.folders:
                 self.send(f'* LIST () "." "{path}"\r\n')
+        elif word == 'EXPUNGE':
+            self.expunge(store, set(store.folders[self.path]))
         else:
+            if store.full and word in ('SELECT', 'STATUS', 'LIST'):
+                self.send('* NO [ALERT] Mailbox is at 95% of quota\r\n')
             return super().command(store, word, rest)
         return 'OK done'
 
+    def expunge(self, store, uids):
+        held = store.folders[self.path]
+        for uid in [u for u in sorted(uids) if u in held and '\\Deleted' in held[u].flags]:
+            self.send(f'* {sorted(held).index(uid) + 1} EXPUNGE\r\n')
+            del held[uid]
+
     def uid_command(self, store, verb, args):
+        answer = self.answer(store, verb, args)
+        if store.cut_after == verb:
+            store.cut_after = None
+            return None
+        return answer
+
+    def answer(self, store, verb, args):
+        if store.full and verb in ('SEARCH', 'FETCH'):
+            self.send('* OK Searched 34% of the mailbox, ETA 0:15\r\n')
+        if verb == 'EXPUNGE':
+            self.expunge(store, {int(u) for u in args.split(',')})
+            return 'OK done'
+        if verb == 'COPY':
+            # Its own flags in every folder.
+            uids, dest = args.split(' ', 1)
+            for uid in gmail.expand(uids, store.folders[self.path]):
+                store.add(unquote(dest), copy.copy(store.folders[self.path][uid]))
+                store.folders[unquote(dest)][store.next[unquote(dest)] - 1].flags = set(store.folders[self.path][uid].flags)
+            return 'OK done'
+        if verb == 'SEARCH' and args == 'DELETED':
+            self.send('* SEARCH' + ''.join(f' {u}' for u, m in sorted(store.folders[self.path].items()) if '\\Deleted' in m.flags) + '\r\n')
+            return 'OK done'
         if verb != 'SEARCH' or re.match(r'(UID|HEADER Message-ID|UNSEEN$)', args):
             return super().uid_command(store, verb, args)
         assert not args.startswith('CHARSET'), 'not needed for ASCII'
@@ -121,6 +162,7 @@ class Smtp(gmail.Smtp):
             elif verb == 'RCPT':
                 rcpt.append(re.search('<(.*)>', line.decode()).group(1)); reply('250 ok')
             elif verb == 'DATA':
+                time.sleep(self.server.delay)
                 reply('354 go')
                 raw = b''
                 while (part := self.rfile.readline()) != b'.\r\n':
@@ -134,6 +176,17 @@ class Smtp(gmail.Smtp):
                 return reply('221 bye')
             else:
                 reply('250 ok')
+
+
+class Direct(Smtp):
+    """TLS from the start, on a port that does not tell."""
+
+    def handle(self):
+        try:
+            self.wfile.write(b'220 ready\r\n')
+            self.talk()
+        except OSError:
+            pass
 
 
 class Desk(gmail.Desk):
@@ -299,11 +352,11 @@ def a_sent_mail_gets_its_copy(desk):
     w.ok('send', **DRAFT)
     # The window may be closed at once.
     w.close()
-    copy, = desk.folder(SENT).values()
+    kept, = desk.folder(SENT).values()
     (rcpt, raw), = desk.store.sent
     assert rcpt == ['ann@example.test', 'carl@example.test', 'hidden@example.test'] and b'hidden@' not in raw
-    assert parsed(copy.raw)['Bcc'] == 'hidden@example.test' and parsed(copy.raw)['Subject'] == 'Pläne'
-    assert '\\Seen' in copy.flags and parsed(copy.raw)['Message-ID'] == parsed(raw)['Message-ID']
+    assert parsed(kept.raw)['Bcc'] == 'hidden@example.test' and parsed(kept.raw)['Subject'] == 'Pläne'
+    assert '\\Seen' in kept.flags and parsed(kept.raw)['Message-ID'] == parsed(raw)['Message-ID']
 
 
 def a_server_that_keeps_the_copy_itself_gets_no_second_one(desk):
@@ -355,6 +408,114 @@ def new_mail_is_found_without_idle(desk):
     assert not [rest for _, rest in desk.store.log if rest == 'IDLE']
     # It keeps the connection it has.
     assert len(desk.store.logins) < 6, desk.store.logins
+
+
+def warnings_nobody_asked_for_do_no_harm(desk):
+    desk.store.full = True
+    uid = desk.store.deliver(INBOX, mail('Budget'), seen=False)
+    w = desk.signed_in()
+    assert [m['uid'] for m in w.ok('list', folder=INBOX)['messages']] == [uid]
+    assert w.ok('search', folder=INBOX, query='budget')['total'] == 1
+    assert {f['path']: f['unread'] for f in w.ok('folders')}[INBOX] == 1
+    w.ok('move', folder=INBOX, uids=[uid], to='trash')
+    desk.store.deliver(INBOX, mail('New'), seen=False)
+    assert w.event('changed')['folder'] == INBOX
+
+
+def without_move_only_the_message_meant_is_removed(desk):
+    desk.store.can = ''
+    one, other = desk.store.deliver(INBOX, mail('One')), desk.store.deliver(INBOX, mail('Marked by another program'))
+    desk.folder(INBOX)[other].flags.add('\\Deleted')
+    w = desk.signed_in()
+    desk.store.cut_after = 'COPY'
+    w.ok('move', folder=INBOX, uids=[one], to='trash')
+    assert list(desk.folder(INBOX)) == [other], 'the other one is still there'
+    assert '\\Deleted' in desk.folder(INBOX)[other].flags, 'and marked as it was'
+    # The answer to the first COPY was lost; the one to the second was not.
+    assert len(desk.folder(TRASH)) == 2
+    two = desk.store.deliver(INBOX, mail('Two'))
+    desk.store.cut_after = 'STORE'
+    w.ok('move', folder=INBOX, uids=[two], to='trash')
+    assert len(desk.folder(TRASH)) == 3 and list(desk.folder(INBOX)) == [other]
+    assert '\\Deleted' in desk.folder(INBOX)[other].flags
+
+
+def a_server_that_is_busy_does_not_ask_for_the_password(desk):
+    desk.signed_in().close()
+    for answer in ['NO [LIMIT] Maximum number of connections from user+IP exceeded', 'NO [SERVERBUG] Internal error occurred',
+                   'NO [INUSE] Mailbox is locked', 'NO [UNAVAILABLE] Later']:
+        desk.store.login_answer = answer
+        w = desk.window()
+        assert w.ask('list', folder=INBOX)['code'] != 'auth', answer
+        w.close()
+    desk.store.login_answer = 'NO [AUTHENTICATIONFAILED] Wrong password'
+    assert desk.window().ask('list', folder=INBOX)['code'] == 'auth'
+
+
+def drafts_are_replaced_without_a_trash_folder(desk):
+    del desk.store.folders[TRASH]
+    w = desk.signed_in()
+    first = w.ok('save_draft', **DRAFT)
+    second = w.ok('save_draft', **dict(DRAFT, subject='Second'), replaces=first)
+    assert list(desk.folder(DRAFTS)) == [second['uid']] and len(desk.folder('Trash')) == 1
+
+
+def the_smtp_port_need_not_say_how_it_does_tls(desk):
+    w = desk.window()
+    plain = {k: v for k, v in desk.server().items() if k != 'smtp_starttls'}
+    w.session = w.ok('login', email=ME, password=SECRET, server=plain)['session']
+    assert desk.saved()[0]['smtp_starttls'] is True
+    direct = gmail.TlsServer(('127.0.0.1', 0), Direct)
+    direct.store, direct.keeps_copy = desk.store, None
+    direct.socket = desk.smtp.tls.wrap_socket(direct.socket, server_side=True)
+    threading.Thread(target=direct.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True).start()
+    desk.servers.append(direct)
+    plain['smtp_port'] = direct.server_address[1]
+    w.session = w.ok('login', email=ME, password=SECRET, server=plain)['session']
+    assert 'smtp_starttls' not in desk.saved()[0]
+    direct.refuse = True
+    assert w.error('login', email=ME, password=SECRET, server=plain) == '127.0.0.1 rejected the password'
+
+
+def a_forged_alert_does_not_allow_older_tls(desk):
+    real, hits = desk.imap.server_address[1], []
+    class Between(socketserver.BaseRequestHandler):
+        def handle(self):
+            hits.append(1)
+            if len(hits) == 1:
+                self.request.recv(4096)
+                return self.request.sendall(b'\x15\x03\x03\x00\x02\x02\x28')
+            with socket.create_connection(('127.0.0.1', real)) as on:
+                def pump(a, b):
+                    try:
+                        while data := a.recv(65536):
+                            b.sendall(data)
+                        b.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                back = threading.Thread(target=pump, args=(on, self.request), daemon=True)
+                back.start(); pump(self.request, on); back.join()
+    between = socketserver.ThreadingTCPServer(('127.0.0.1', 0), Between)
+    between.daemon_threads = True
+    threading.Thread(target=between.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True).start()
+    desk.servers.append(between)
+    w = desk.window()
+    w.ok('login', email=ME, password=SECRET, server=desk.server(imap_port=between.server_address[1]))
+    assert len(hits) >= 2 and 'tls12' not in desk.saved()[0]
+
+
+def the_next_window_hears_of_a_copy_that_was_refused(desk):
+    desk.store.append_answer = 'no'
+    w = desk.signed_in('attach')
+    desk.smtp.delay = 0.5
+    w.tell('send', **DRAFT)
+    time.sleep(0.2)
+    w.close()
+    desk.wait('the mail', lambda: desk.store.sent)
+    time.sleep(4)
+    again = desk.window('attach')
+    assert again.status['unfiled'], again.status
+    assert again.ok('status')['unfiled'] is None, 'said once'
 
 
 SCENARIOS = [f for f in list(globals().values()) if callable(f) and getattr(f, '__code__', None) and f.__code__.co_varnames[:1] == ('desk',)

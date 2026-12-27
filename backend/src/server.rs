@@ -802,8 +802,7 @@ impl Server {
                     if account.service() != "Gmail" {
                         // Counted before the message stops counting as being
                         // sent, so a leaving backend waits for both.
-                        inbox.chores.fetch_add(1, Ordering::AcqRel);
-                        to_keep = Some(sent);
+                        to_keep = Some((sent, Counted::new(&inbox.filing)));
                     }
                     remember_recipients(&contacts, epoch, &outgoing);
                     for old in outgoing.replaces.iter().chain(&copy) {
@@ -818,13 +817,18 @@ impl Server {
             };
             sending.store(false, Ordering::Release);
             out.emit(&reply);
-            if let Some(sent) = to_keep {
+            if let Some((sent, _filing)) = to_keep {
                 let mut mailbox = Mailbox::new(account, password);
                 if let Err(e) = mailbox.keep_sent(&sent) {
-                    out.emit(&json!({"event": "unfiled", "error": e.to_string()}));
+                    // Any window will do, or the next one.
+                    let out = out.events();
+                    if out.attached() {
+                        out.emit(&json!({"event": "unfiled", "error": e.to_string()}));
+                    } else {
+                        *lock(&inbox.unfiled) = Some(e.to_string());
+                    }
                 }
                 mailbox.close();
-                inbox.chores.fetch_sub(1, Ordering::AcqRel);
             }
         });
         None
@@ -1149,6 +1153,22 @@ enum SendError {
     Closed,
 }
 
+/// Counts as one until it is dropped, also by a panic.
+struct Counted(Arc<AtomicUsize>);
+
+impl Counted {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Counted(Arc::clone(count))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// The worker's side of the channel, counting every unstarted request across
 /// both the channel and the worker's reordered queue.
 #[derive(Clone)]
@@ -1159,11 +1179,15 @@ struct Inbox {
     held: Arc<Mutex<Vec<Held>>>,
     /// Work the backend gave the worker and that is not done yet.
     chores: Arc<AtomicUsize>,
+    /// Sent messages on their way to the Sent folder.
+    filing: Arc<AtomicUsize>,
+    /// Why one did not get there, for the next window that asks.
+    unfiled: Arc<Mutex<Option<String>>>,
 }
 
 impl Inbox {
     fn new(tx: mpsc::SyncSender<Value>, queued: Arc<AtomicUsize>, limit: usize) -> Self {
-        Inbox { tx, queued, limit, held: Arc::default(), chores: Arc::default() }
+        Inbox { tx, queued, limit, held: Arc::default(), chores: Arc::default(), filing: Arc::default(), unfiled: Arc::default() }
     }
 
     fn try_send(&self, req: Value) -> Result<(), SendError> {

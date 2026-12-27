@@ -140,12 +140,22 @@ fn refused(account: &Account, error: &lettre::transport::smtp::Error, what: &str
 
 /// Signs in to the SMTP server and leaves, so that a mistake in its settings
 /// shows at sign-in and not with the first mail.
-pub fn check(account: &Account, password: &str) -> Result<(), String> {
-    match transport(account, password, Duration::from_secs(20))?.test_connection() {
+pub fn check(account: &Account, password: &str) -> Result<(), CheckError> {
+    let failed = |message| CheckError { message, refused: false };
+    match transport(account, password, Duration::from_secs(20)).map_err(failed)?.test_connection() {
         Ok(true) => Ok(()),
-        Ok(false) => Err(format!("{} does not answer", account.smtp_host)),
-        Err(e) => Err(refused(account, &e, &format!("Could not connect to {}", account.smtp_host))),
+        Ok(false) => Err(failed(format!("{} does not answer", account.smtp_host))),
+        Err(e) => Err(CheckError {
+            message: refused(account, &e, &format!("Could not connect to {}", account.smtp_host)),
+            refused: e.is_permanent() || e.is_transient(),
+        }),
     }
+}
+
+pub struct CheckError {
+    pub message: String,
+    /// The server understood and said no.
+    pub refused: bool,
 }
 
 /// Sends a mail and returns it as it is to be kept in Sent, for the servers
