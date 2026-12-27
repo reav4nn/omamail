@@ -312,6 +312,10 @@ test('a restored mail that was finished elsewhere is not offered again', () => {
   ({p, answer} = restored(true));
   p.composerLoader.item.bodyArea.text = 'more'; answer('draft_there', true, false); assert.ok(p.draft); assert.match(p.sendError, /no longer in Drafts/);
 
+  // Nor taken away under a question about it.
+  ({p, answer} = restored(true));
+  p.discardCompose(); answer('draft_there', true, false); assert.ok(p.draft); assert.equal(p.confirming, true);
+
   const fresh = panel();
   fresh.p.start(); fresh.answer('status', true, {...STATUS, held: {...HELD, replaces: null}, held_saved: false});
   assert.ok(!fresh.cmds().includes('draft_there'));

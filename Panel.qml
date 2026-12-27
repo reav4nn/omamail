@@ -854,7 +854,9 @@ Item {
         prefetchAround(path, uid, viewValidity)
       }
       var index = rowFor(path, uid)
-      currentFlagged = index >= 0 ? messages.get(index).flagged : inThread >= 0 ? conversation.messages[inThread].flagged : false
+      // Asked again: a message may have left the conversation meanwhile.
+      var at = threadIndexOf(path, uid)
+      currentFlagged = index >= 0 ? messages.get(index).flagged : at >= 0 ? conversation.messages[at].flagged : false
       if (markSent) setInThread(path, uid, "seen", true)
       if (!conversation && ["trash", "junk", "drafts"].indexOf(roleOf(path)) < 0) threadTimer.restart()
       if (!images && markSent && index >= 0 && !messages.get(index).seen) {
@@ -974,9 +976,14 @@ Item {
     if (at >= 0) openInThread(at + step)
   }
 
-  // A message of it other than the folder's own has moved away. shown: it
-  // was open, and the reader goes back to that one.
+  // A message of it has moved away. shown: it was open, and the reader goes
+  // back to the folder's own, or closes if it was that one.
   function leaveThreadMessage(index, shown) {
+    if (conversation.messages[index].uid === conversation.self) {
+      if (shown) dropView()
+      else endConversation()
+      return
+    }
     var list = conversation.messages.slice()
     list.splice(index, 1)
     setThread(list)
@@ -1424,7 +1431,7 @@ Item {
     var before = JSON.stringify(composerLoader.item.fields())
     backend.request("draft_there", { draft: ref }, function(ok, there) {
       if (!ok || there || !draft || draft.composer !== key || sending || saving) return
-      if (saved && JSON.stringify(composerLoader.item.fields()) === before) {
+      if (saved && !confirming && JSON.stringify(composerLoader.item.fields()) === before) {
         closeDraft()
         flash("The draft was sent, changed or deleted elsewhere")
       } else {

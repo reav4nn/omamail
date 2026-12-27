@@ -140,3 +140,20 @@ test('a message moved away leaves the list though the reader has gone on', () =>
   answer('open', true, {uid: 71, uidvalidity: 5});
   assert.equal(p.view.uid, 71); assert.equal(p.threadIndex(), 0);
 });
+
+test('the star is that of the message opened, though the list got shorter meanwhile', () => {
+  const {p, answer} = reading({...THREAD, messages: [message(72), message(70), message(71, false, true)]});
+  p.openInThread(1); answer('open', true, {uid: 70, uidvalidity: 5});
+  p.moveCurrent('trash'); p.moveInThread(1);
+  answer('move', true, {undo: 2});
+  answer('open', true, {uid: 71, uidvalidity: 5});
+  assert.equal(p.currentFlagged, true); assert.equal(p.conversation.messages[1].seen, true);
+});
+
+test('the message itself, not on the page loaded, closes when it is moved', () => {
+  const {p, answer} = reading();
+  p.messages.remove(p.cursor);
+  p.moveCurrent('all');
+  answer('move', true, {undo: 2});
+  assert.equal(p.view, null); assert.equal(p.conversation, null);
+});

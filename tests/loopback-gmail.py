@@ -647,6 +647,42 @@ def files_that_do_not_fit_stay_in_the_version_before(desk):
     assert not desk.folder(TRASH) and b'small.txt' in desk.folder(DRAFTS)[first['uid']].raw
 
 
+def subjects(home):
+    return sorted(parsed(m.raw)['Subject'] for m in home.folder(DRAFTS).values())
+
+
+def saved_without_its_files(home):
+    """A closed window's mail whose files do not fit, once its text is saved."""
+    big = home.root / 'big.bin'
+    big.write_bytes(b'')
+    os.truncate(big, 19 << 20)
+    w = home.window('attach')
+    first = w.ok('save_draft', **DRAFT)
+    held = dict(DRAFT, owner=ACCOUNT, composer='one', replaces=first, files=[str(big)])
+    w.ok('hold', draft=dict(held, subject='Second'))
+    w.close()
+    home.wait('a copy of the text', lambda: subjects(home) == ['Pläne', 'Second'], 20)
+    return held, home.window('attach')
+
+
+def a_copy_without_the_files_makes_way_for_the_whole_mail(desk):
+    held, w = saved_without_its_files(desk)
+    # Drafts has no whole copy of it, and the files are not forgotten.
+    assert w.status['held_saved'] is False and w.status['held'] == dict(held, subject='Second'), w.status
+    w.ok('save_draft', **dict(held, subject='Whole', files=[]))
+    w.ok('list', folder=INBOX)
+    assert subjects(desk) == ['Whole']
+
+
+def a_copy_without_the_files_makes_way_for_the_next(desk):
+    held, w = saved_without_its_files(desk)
+    w.ok('hold', draft=dict(held, subject='Third'))
+    w.close()
+    os.kill(desk.backend(), signal.SIGTERM)
+    desk.wait('the backend to leave', lambda: not (desk.root / 'run/omamail/panel.sock').exists())
+    assert subjects(desk) == ['Pläne', 'Third']
+
+
 def a_file_gone_from_the_disk_stays_in_the_version_before(desk):
     desk.settings(linger=0)
     notes = desk.root / 'notes.txt'
@@ -668,6 +704,16 @@ def a_backend_told_to_end_saves_the_mail_first(desk):
     os.kill(desk.backend(), signal.SIGTERM)
     desk.wait('the backend to leave', lambda: not (desk.root / 'run/omamail/panel.sock').exists())
     assert [parsed(m.raw)['Subject'] for m in desk.folder(DRAFTS).values()] == ['Pläne']
+
+
+def a_backend_told_to_end_leaves_the_open_draft_where_it_is(desk):
+    w = desk.window('attach')
+    first = w.ok('save_draft', **DRAFT)
+    w.ok('hold', draft=dict(DRAFT, subject='Later', owner=ACCOUNT, replaces=first))
+    os.kill(desk.backend(), signal.SIGTERM)
+    desk.wait('the backend to leave', lambda: not (desk.root / 'run/omamail/panel.sock').exists())
+    # The window goes on with the version it knows.
+    assert first['uid'] in desk.folder(DRAFTS) and len(desk.folder(DRAFTS)) == 2
 
 
 def a_mail_whose_files_cannot_be_fetched_is_not_lost_with_the_window(desk):
@@ -833,7 +879,7 @@ def main(binary, names):
         make_certs(root / 'certs')
 
         def attempt(scenario):
-            home = root / scenario.__name__[:40]
+            home = root / str(chosen.index(scenario))
             home.mkdir()
             desk = Desk(home, binary, root / 'certs')
             # An answer that never comes ends the scenario, not the run.
@@ -848,7 +894,7 @@ def main(binary, names):
                 watchdog.cancel()
                 desk.end()
 
-        with ThreadPoolExecutor(8) as pool:
+        with ThreadPoolExecutor(12) as pool:
             results = list(pool.map(attempt, chosen))
     failed = 0
     for scenario, problem in zip(chosen, results):

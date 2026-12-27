@@ -32,6 +32,10 @@ Item {
     activePath = ""
   }
 
+  function showActive() {
+    list.positionViewAtIndex(activeIndex, ListView.Contain)
+  }
+
   function keepActive() {
     var at = 0
     for (var i = 0; i < choices.length; i++) if (choices[i].path === activePath) at = i
@@ -62,7 +66,8 @@ Item {
     keepActive()
     field.forceActiveFocus()
   }
-  onChoicesChanged: keepActive()
+  // The list goes back to its top with the new rows.
+  onChoicesChanged: { keepActive(); Qt.callLater(showActive) }
 
   Rectangle {
     anchors.fill: parent

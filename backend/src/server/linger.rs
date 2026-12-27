@@ -247,7 +247,7 @@ pub fn linger() {
     let sending = Arc::new(AtomicBool::new(false));
     let tx = start_worker(out.clone(), Arc::clone(&sending), true);
     let leave = |path: &Path| {
-        tx.settle(&sending);
+        tx.settle(&sending, &out);
         let _ = std::fs::remove_file(path);
         std::process::exit(0);
     };

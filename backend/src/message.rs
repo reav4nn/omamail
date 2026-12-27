@@ -359,12 +359,17 @@ fn collect_inline_parts<'a>(msg: &'a Message<'a>) -> HashMap<String, InlinePart<
     parts
 }
 
-/// The one-time code in a mail with this subject. Digits that have a table
-/// cell each are only in one piece in the parser's text, which puts nothing
-/// between blocks.
+/// The one-time code in a mail with this subject.
 pub fn find_code(subject: &str, raw: &[u8]) -> Option<String> {
-    let msg = parse(raw)?;
-    otp::find_code(subject, &body_text(&msg)).or_else(|| otp::find_code(subject, &msg.body_text(0)?))
+    let text = body_text(&parse(raw)?);
+    otp::find_code(subject, &text).or_else(|| otp::find_code(subject, &join_digits(&text)))
+}
+
+/// Puts a code together whose digits have a table cell each: "4 8 3 9".
+fn join_digits(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let digit = |w: &&str| w.len() == 1 && w.as_bytes()[0].is_ascii_digit();
+    words.chunk_by(|a, b| digit(a) && digit(b)).map(|run| run.concat()).collect::<Vec<_>>().join(" ")
 }
 
 fn body_text(msg: &Message) -> String {
@@ -665,6 +670,8 @@ JVBERi0=\r\n\
         assert_eq!(code(&format!("<p>Your code is:</p><table><tr>{cells}</tr></table>")).as_deref(), Some("483920"));
         assert_eq!(code("<div>Your code</div><div>483920</div><div>Thanks</div>").as_deref(), Some("483920"));
         assert_eq!(code("<p>No code here</p>"), None);
+        assert_eq!(code("<p>Your order is confirmed</p><table><tr><td>2</td><td>500</td></tr></table>"), None);
+        assert_eq!(code("<p>Confirm: 1 2 3</p>"), None);
     }
 
     #[test]

@@ -1644,7 +1644,9 @@ impl Mailbox {
     pub fn has_draft(&mut self, draft: &DraftRef) -> MailResult<bool> {
         self.run(|mb| {
             mb.select(&draft.folder, true)?;
-            Ok(mb.uidvalidity == draft.uidvalidity && !mb.session()?.uid_search(format!("UID {}", draft.uid))?.is_empty())
+            // Not a search: Gmail's index may not have a new message yet.
+            Ok(mb.uidvalidity == draft.uidvalidity
+                && mb.session()?.uid_fetch(draft.uid.to_string(), "UID")?.iter().any(|f| f.uid == Some(draft.uid)))
         })
     }
 

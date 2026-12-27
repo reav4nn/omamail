@@ -776,7 +776,7 @@ impl Server {
         let (forwarded, account, password) = match ready {
             Ok(ready) => ready,
             Err(e) => {
-                self.inbox.put_back(draft, &e.message, &out);
+                self.inbox.put_back(draft, None, &e.message, &out);
                 return Some(Err(e));
             }
         };
@@ -786,19 +786,19 @@ impl Server {
         // On its way out it is no draft any more; if it does not get out, it
         // is one again.
         let inbox = self.inbox.clone();
-        inbox.hold(&draft["composer"], None);
+        let copy = inbox.hold(&draft["composer"], None).and_then(|h| h.copy);
         sending.store(true, Ordering::Release);
         std::thread::spawn(move || {
             let reply = match send::send(&account, &password, &outgoing, forwarded) {
                 Ok(()) => {
                     remember_recipients(&contacts, epoch, &outgoing);
-                    if let Some(old) = &outgoing.replaces {
-                        inbox.chore(json!({"cmd": DISCARD_DRAFT, "owner": draft["owner"], "draft": old}));
+                    for old in outgoing.replaces.iter().chain(&copy) {
+                        inbox.discard(&draft["owner"], old);
                     }
                     json!({"id": id, "ok": true, "data": null})
                 }
                 Err(e) => {
-                    inbox.put_back(draft, &e, &out);
+                    inbox.put_back(draft, copy, &e, &out);
                     json!({"id": id, "ok": false, "code": "error", "error": e})
                 }
             };
@@ -1206,7 +1206,12 @@ fn ingest_requests(
                 if obj.get("cmd").and_then(Value::as_str) == Some("hold") {
                     let draft = obj.remove("draft").filter(Value::is_object);
                     let composer = draft.as_ref().map_or(obj.get("composer"), |d| d.get("composer"));
-                    tx.hold(&composer.cloned().unwrap_or(Value::Null), draft);
+                    let composer = composer.cloned().unwrap_or(Value::Null);
+                    if draft.is_some() {
+                        tx.hold(&composer, draft);
+                    } else {
+                        tx.release(&composer);
+                    }
                     replies.emit(&json!({"id": obj.get("id"), "ok": true, "data": null}));
                     continue;
                 }
@@ -1319,7 +1324,7 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
     inbox
 }
 
-use drafts::{DISCARD_DRAFT, Held, held_form};
+use drafts::{Held, held_form};
 pub use linger::{attach, linger};
 
 /// `omamail serve`: one window on stdin and stdout, ending with it.
@@ -1334,7 +1339,7 @@ pub fn run() {
     // stdin closed: the window is gone, so the process ends with it, once
     // what was written in it is out or in Drafts.
     out.detach(0);
-    tx.settle(&sending);
+    tx.settle(&sending, &out);
 }
 
 #[cfg(test)]
