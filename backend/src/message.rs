@@ -277,8 +277,8 @@ fn render_with_cache(
             }
         }
         None => {
-            // body_text converts an HTML-only (or oversized HTML) body to text.
-            let text = msg.body_text(0).map(|t| t.into_owned()).unwrap_or_default();
+            // Converts an HTML-only (or oversized HTML) body to text.
+            let text = body_text(&msg);
             (text_to_html(&text), 0, false, vec![])
         }
     };
@@ -354,7 +354,77 @@ fn collect_inline_parts<'a>(msg: &'a Message<'a>) -> HashMap<String, InlinePart<
 
 /// Plain text of the body (HTML converted), for reading codes out of it.
 pub fn plain_text(raw: &[u8]) -> String {
-    parse(raw).and_then(|m| m.body_text(0).map(|t| t.into_owned())).unwrap_or_default()
+    parse(raw).map(|m| body_text(&m)).unwrap_or_default()
+}
+
+fn body_text(msg: &Message) -> String {
+    match msg.text_part(0).map(|p| &p.body) {
+        Some(PartType::Html(html)) => html_text(html),
+        _ => msg.body_text(0).map(|t| t.into_owned()).unwrap_or_default(),
+    }
+}
+
+/// Stands for the edge of a block while HTML becomes text.
+const EDGE: char = '\u{e000}';
+
+/// The parser's own conversion ends a line at `<br>` and `</p>` only, which
+/// glues list items, table cells and lines written as `<div>`s together.
+fn html_text(html: &str) -> String {
+    let mut marked = String::with_capacity(html.len() + html.len() / 8);
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        let tag = &rest[open + 1..];
+        let closing = tag.starts_with('/');
+        let name = &tag[usize::from(closing)..];
+        let name = &name[..name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(name.len())];
+        if name.is_empty() {
+            marked.push_str(&rest[..=open]);
+            rest = tag;
+            continue;
+        }
+        let Some(end) = tag.find('>') else { break };
+        marked.push_str(&rest[..open + end + 2]);
+        rest = &tag[end + 1..];
+        match name.to_ascii_lowercase().as_str() {
+            "li" if !closing => marked.extend([EDGE, '-', ' ']),
+            "td" | "th" if closing => marked.push(' '),
+            "address" | "article" | "blockquote" | "center" | "dd" | "div" | "dl" | "dt" | "footer" | "h1" | "h2" | "h3"
+            | "h4" | "h5" | "h6" | "header" | "hr" | "li" | "main" | "ol" | "p" | "pre" | "section" | "table" | "tr" | "ul" => {
+                marked.push(EDGE);
+            }
+            _ => {}
+        }
+    }
+    marked.push_str(rest);
+
+    // An edge ends the line it is on, a line break ends any, and at most one
+    // empty line is kept in a row.
+    let mut text = String::with_capacity(marked.len());
+    let (mut line_empty, mut blank, mut space) = (true, false, false);
+    for c in mail_parser::decoders::html::html_to_text(&marked).chars() {
+        match c {
+            EDGE | '\n' => {
+                if !line_empty {
+                    text.push('\n');
+                } else if c == '\n' {
+                    blank = !text.is_empty();
+                }
+                (line_empty, space) = (true, false);
+            }
+            ' ' | '\t' | '\r' | '\u{a0}' => space = !line_empty,
+            _ => {
+                if blank {
+                    text.push('\n');
+                }
+                if space {
+                    text.push(' ');
+                }
+                text.push(c);
+                (line_empty, blank, space) = (false, false, false);
+            }
+        }
+    }
+    text
 }
 
 /// (file name, bytes) of the attachment at `index` in `render`'s numbering.
@@ -448,7 +518,7 @@ pub fn draft(raw: &[u8], mode: &str, me: &str) -> Option<Draft> {
     // reader drops them, and so must the subject field and forward header.
     let subject = &display_text(msg.subject().unwrap_or_default());
     let date = msg.date().map(|d| d.to_rfc822()).unwrap_or_default();
-    let text = msg.body_text(0).map(|t| t.into_owned()).unwrap_or_default();
+    let text = body_text(&msg);
     if mode == "edit" {
         return Some(edit(raw, &msg, &text));
     }
@@ -555,6 +625,32 @@ Content-Transfer-Encoding: base64\r\n\
 \r\n\
 JVBERi0=\r\n\
 --b--\r\n";
+
+    fn html_mail(html: &str) -> Vec<u8> {
+        format!("From: a@example.test\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}").into_bytes()
+    }
+
+    #[test]
+    fn html_blocks_become_lines_of_text() {
+        for (html, text) in [
+            ("<p>Settle:</p><ul><li>One</li><li class=x>Two</li></ul><p>Bye</p>", "Settle:\n- One\n- Two\nBye"),
+            ("<div>Hi,</div><div><br></div><div><div>see <b>you</b></div></div>soon", "Hi,\n\nsee you\nsoon"),
+            ("<h1>Order</h1><table><tr><td>Tea</td><td>2</td></tr><tr><td>Jam</td><td>1</td></tr></table>", "Order\nTea 2\nJam 1"),
+            ("one<br><br><br><br>two", "one\n\ntwo"),
+            ("a &lt; b <i>and</i> c<!-- <div>no</div> --><style>div</style>", "a < b and c"),
+        ] {
+            assert_eq!(plain_text(&html_mail(html)).trim(), text, "{html}");
+        }
+        assert_eq!(plain_text(b"From: a@example.test\r\nContent-Type: text/plain\r\n\r\na <div>\n\n\n\nb"), "a <div>\n\n\n\nb");
+    }
+
+    #[test]
+    fn an_unclosed_tag_does_not_make_text_slow() {
+        let started = std::time::Instant::now();
+        plain_text(&html_mail(&"<div".repeat(500_000)));
+        plain_text(&html_mail(&"< ".repeat(500_000)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
 
     #[test]
     fn list_unsubscribe_keeps_web_addresses_only() {
