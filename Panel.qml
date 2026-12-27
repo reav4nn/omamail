@@ -192,6 +192,8 @@ Item {
   // uidvalidity, self, messages, home}. `home` is the message in the folder
   // listed, whose number in All Mail is `self`. Null when it is alone.
   property var conversation: null
+  // The message being fetched: {folder, uid, uidvalidity}.
+  property var opening: null
 
   property var draft: null
   property bool sending: false
@@ -214,6 +216,8 @@ Item {
   property bool aboutOpen: false
   // "move" or "go" while a folder is being chosen (FolderPicker.qml).
   property string pickerMode: ""
+  // The message it was opened for; null for the marked ones.
+  property var pickerTarget: null
   // UIDs of the rows marked for a bulk action, in the folder shown. Always
   // reassigned, never edited in place, so the rows repaint.
   property var marked: []
@@ -703,6 +707,7 @@ Item {
     ++viewToken
     endConversation()
     loadingView = false
+    opening = null
     view = null
     viewError = ""
   }
@@ -746,6 +751,7 @@ Item {
     if (index < 0 || index >= messages.count) return
     cursor = index
     selectedUid = messages.get(index).uid
+    opening = null
     // Moving alone opens nothing, and the reader closes rather than show a
     // message other than the row the action keys now act on.
     if (!explicit && !settings.openOnMove) {
@@ -798,6 +804,7 @@ Item {
   // Zero means "not confirmed", and the backend then skips the check.
   function generationFor(path, uid) {
     if (view && view.uid === uid && viewFolder === path && viewValidity) return viewValidity
+    if (opening && opening.uid === uid && opening.folder === path && opening.uidvalidity) return opening.uidvalidity
     return path === folder ? listValidity : 0
   }
 
@@ -819,6 +826,7 @@ Item {
     viewError = ""
     var validity = expected || generationFor(path, uid)
     var before = rowFor(path, uid)
+    opening = { folder: path, uid: uid, uidvalidity: validity }
     var inThread = threadIndexOf(path, uid)
     if (inThread < 0) endConversation()
     if (!images) {
@@ -839,6 +847,7 @@ Item {
     backend.request("open", { folder: path, uid: uid, images: withImages, mark: mark, uidvalidity: validity }, function(ok, data, code) {
       if (token !== viewToken) return
       loadingView = false
+      opening = null
       syncStage = loadingList ? (syncStage === "connecting" ? "checking" : syncStage) : ""
       if (!ok) {
         preview = null
@@ -1039,6 +1048,8 @@ Item {
   // selected row. Never just "whatever row the cursor is on".
   function target() {
     if (view) return { folder: viewFolder, uid: view.uid }
+    // Its subject and sender are already shown, and it has no row.
+    if (loadingView && opening && threadIndexOf(opening.folder, opening.uid) >= 0) return { folder: opening.folder, uid: opening.uid }
     if (cursor >= 0 && cursor < messages.count) return { folder: folder, uid: messages.get(cursor).uid }
     return null
   }
@@ -1254,7 +1265,8 @@ Item {
       if (!ok) return handleError(data, code)
       if (data && data.copied) return moveDone(role, label, 0, data)
       var index = rowFor(t.folder, t.uid)
-      var shown = !!view && view.uid === t.uid && viewFolder === t.folder
+      var open = view ? { folder: viewFolder, uid: view.uid } : loadingView && opening ? opening : null
+      var shown = !!open && open.uid === t.uid && open.folder === t.folder
       var inThread = index < 0 ? threadIndexOf(t.folder, t.uid) : -1
       if (inThread >= 0) leaveThreadMessage(inThread, shown)
       else if (shown) dropView()
@@ -1285,6 +1297,7 @@ Item {
     if (mode === "move") {
       var t = marked.length > 0 ? { folder: folder } : target()
       if (!t || roleOf(t.folder) === "drafts" || refuseStaleRow(marked.length > 0)) return
+      pickerTarget = marked.length > 0 ? null : t
     }
     aboutOpen = false
     pickerMode = mode
@@ -1304,7 +1317,12 @@ Item {
     var mode = pickerMode
     closePicker()
     if (!f) return
-    if (mode === "move") moveCurrent("", f)
+    if (mode === "move") {
+      var t = marked.length > 0 ? null : target()
+      var same = pickerTarget ? !!t && t.uid === pickerTarget.uid && t.folder === pickerTarget.folder : marked.length > 0
+      if (!same) return flash("What you chose is no longer there")
+      moveCurrent("", f)
+    }
     else if (mode === "go") selectFolder(f.path)
   }
 
@@ -1365,7 +1383,9 @@ Item {
       phase = "mail"
       aboutOpen = false
       pickerMode = ""
-      compose("new", Fmt.mailto(link))
+      var start = Fmt.mailto(link)
+      start.linked = true
+      compose("new", start)
     })
   }
 
@@ -1378,7 +1398,8 @@ Item {
       to: d.to || "", cc: d.cc || "", bcc: d.bcc || "", subject: d.subject || "", body: d.body || "", files: d.files || [],
       in_reply_to: d.in_reply_to || "", references: d.references || "", attachments: d.attachments || [],
       forward_folder: d.forward_folder || "", forward_uid: d.forward_uid || 0, uidvalidity: d.uidvalidity || 0,
-      forward_take: d.forward_take === undefined ? null : d.forward_take, replaces: d.replaces || null, restored: d.restored === true }
+      forward_take: d.forward_take === undefined ? null : d.forward_take, replaces: d.replaces || null, restored: d.restored === true,
+      linked: d.linked === true }
   }
 
   // start: what a mail link fills in, for "new". In Drafts, answering a
@@ -1391,7 +1412,7 @@ Item {
     var signature = Fmt.signatureFor(settings.signatures, email)
     if (mode === "new") {
       var d = start || {}
-      return openComposer({ to: d.to, cc: d.cc, subject: d.subject, body: (d.body || "") + Fmt.withSignature("", signature) })
+      return openComposer({ linked: d.linked, to: d.to, cc: d.cc, subject: d.subject, body: (d.body || "") + Fmt.withSignature("", signature) })
     }
     var t = view || mode === "edit" || folderRole === "drafts" ? target() : null
     if (!t) return
@@ -1528,8 +1549,17 @@ Item {
 
   // The result lands here, not in the composer, so it is reported even if
   // the composer is gone by then.
-  function sendDraft(message) {
+  function sendDraft(message, sure) {
     if (sending || saving || busy || phase !== "mail" || !draft) return
+    // Any page can offer a mail link. One key must not send its words, or
+    // to more people than the user saw.
+    var to = message.linked ? Fmt.recipients(message.to, message.cc) : []
+    if (!sure && message.linked && (to.length > 1 || !draftDirty())) {
+      askConfirm("Send this mail to " + (to.slice(0, 5).join(", ") || "nobody") + (to.length > 5 ? " and " + (to.length - 5) + " more" : "") + "?", "Send",
+        function() { sendDraft(message, true) })
+      confirmDialog.selectedIndex = 0
+      return
+    }
     if (draft.owner !== accountId) { sendError = "Switch back to the draft’s account before sending"; return }
     sending = true
     sendError = ""

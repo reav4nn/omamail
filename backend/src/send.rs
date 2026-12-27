@@ -161,15 +161,21 @@ pub fn build_draft(account: &Account, out: &Outgoing, forwarded: Forwarded) -> R
 /// together, are left out. The second value says whether all files are in.
 pub fn build_draft_leniently(account: &Account, out: &Outgoing, forwarded: Forwarded) -> Result<(BuiltDraft, bool), String> {
     let mut aside = String::new();
-    let mut keep = |label: &str, field: &str| {
+    // The note about a Bcc names nobody: everyone who gets the mail could
+    // read it, should it be sent from another program.
+    let mut keep = |label: Option<&str>, field: &str| {
         let (good, bad): (Vec<_>, Vec<_>) =
             split_recipients(field).into_iter().partition(|p| p.parse::<Mailbox>().is_ok());
         if !bad.is_empty() {
-            aside.push_str(&format!("{label}: {}\n", bad.join(", ")));
+            aside.push_str(&match (label, bad.len()) {
+                (Some(label), _) => format!("{label}: {}\n", bad.join(", ")),
+                (None, 1) => "(One address was not complete and is left out.)\n".into(),
+                (None, n) => format!("({n} addresses were not complete and are left out.)\n"),
+            });
         }
         good.join(", ")
     };
-    let (to, cc, bcc) = (keep("To", &out.to), keep("Cc", &out.cc), keep("Bcc", &out.bcc));
+    let (to, cc, bcc) = (keep(Some("To"), &out.to), keep(Some("Cc"), &out.cc), keep(None, &out.bcc));
     let plain = |text: &str| text.split(['\r', '\n']).collect::<Vec<_>>().join(" ");
     let mut draft = Outgoing {
         to,
@@ -442,7 +448,8 @@ mod tests {
         let draft = crate::message::draft(&built.raw, "edit", "me@example.test").unwrap();
         assert_eq!(draft.to, "\"Ann\" <ann@example.test>");
         assert_eq!(draft.subject, "Two lines");
-        assert_eq!(draft.body, "To: ley\nBcc: carl@\n\nSalam");
+        // Not the Bcc: whoever gets the mail could read it.
+        assert_eq!(draft.body, "To: ley\n(One address was not complete and is left out.)\n\nSalam");
         assert!(draft.attachments.is_empty());
         assert!(String::from_utf8(built.raw).unwrap().contains(&built.message_id));
     }

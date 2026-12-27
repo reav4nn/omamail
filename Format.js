@@ -58,10 +58,13 @@ function fullPeople(list) {
   return out.join(", ")
 }
 
-// Who wrote a message of a conversation; the user is "Me" in it.
+// Who wrote a message of a conversation; the user is "Me" in it, and nobody
+// else is.
 function sender(list, me) {
   if (!list || list.length === 0) return "(no sender)"
-  return me && String(list[0].email).toLowerCase() === String(me).toLowerCase() ? "Me" : person(list[0])
+  if (me && String(list[0].email).toLowerCase() === String(me).toLowerCase()) return "Me"
+  var name = foldText(visibleText(person(list[0]))).trim()
+  return name === "me" || name === "\u043c\u0435" ? list[0].email : person(list[0])
 }
 
 function shortDate(ts) {
@@ -100,14 +103,36 @@ function linkKind(url) {
   return ""
 }
 
-// Text from a link, for a field: no control or invisible characters, and
-// line breaks only in the body.
+// Without the characters that take no room or change the direction, tags
+// (U+E0000 on) included, and with the blank letters as spaces.
+function visibleText(text) {
+  return text.replace(/[\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]|\udb40[\udc00-\udc7f]/g, "")
+    .replace(/[\u115f\u1160\u2800\u3164\uffa0]/g, " ")
+}
+
+// Text from a link, for a field: no control or invisible characters. Line
+// breaks are for the body only, and elsewhere a long gap is one space, or it
+// could push what is before it out of the field.
 function linkText(value, lines) {
   var text = value
   try { text = decodeURIComponent(value) } catch (e) {}
-  text = text.replace(/\r\n?/g, "\n").replace(/[\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, "")
+  text = visibleText(text.replace(/\r\n?/g, "\n"))
   return lines ? text.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "")
-    : text.replace(/[\u0000-\u001f\u007f]+/g, " ").trim()
+    : text.replace(/[\s\u0000-\u001f\u007f]+/g, " ").trim()
+}
+
+// The bare addresses in the fields given.
+function recipients() {
+  var found = []
+  for (var i = 0; i < arguments.length; i++) {
+    var parts = String(arguments[i] || "").match(/(?:"(?:\\.|[^"\\])*"|[^",;])+/g) || []
+    for (var j = 0; j < parts.length; j++) {
+      var inside = parts[j].match(/<([^<>]*)>\s*$/)
+      var address = (inside ? inside[1] : parts[j]).trim()
+      if (address.length > 0) found.push(address)
+    }
+  }
+  return found
 }
 
 // What a mailto: link puts in the composer. Only what is shown there and

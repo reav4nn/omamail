@@ -92,3 +92,12 @@ test('the chosen folder stays chosen when the unread counts change', () => {
   c.choices = list(['Inbox', 'Home']); c.keepActive(); assert.equal(c.activeIndex, 0, 'gone');
   c.step(1); c.typed(); c.choices = list(['Travel', 'Home']); c.keepActive(); assert.equal(c.activeIndex, 0, 'typing starts from the best match');
 });
+
+test('what is moved is what the picker was opened for', () => {
+  let {p, cmds} = panel();
+  p.marked = [10, 12]; p.openPicker('move'); p.marked = []; p.pickFolder(FOLDERS[7]);
+  assert.deepEqual(cmds(), []); assert.match(p.status, /no longer/);
+  ({p, cmds} = panel());
+  p.openPicker('move'); p.cursor = 0; p.pickFolder(FOLDERS[7]);
+  assert.deepEqual(cmds(), []); assert.match(p.status, /no longer/);
+});

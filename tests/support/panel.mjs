@@ -77,7 +77,7 @@ export function panel(extra = {}, uids = [10, 11, 12]) {
     accounts: [{id: 'A', email: 'a@example.test'}, {id: 'B', email: 'b@example.test'}], accountId: 'A', email: 'a@example.test',
     backend: {session: 'one', request: (cmd, args, cb) => { requests.push({cmd, args: plain(args), cb: cb || (() => {})}); return 1; }},
     pollTimer: timer(), noteTimer: timer(), openTimer: timer(), statusTimer: timer(), markTimer: timer(), holdTimer: timer(), threadTimer: timer(),
-    aboutOpen: false, pickerMode: '', messages: model(uids.map(u => row(u))), folders: FOLDERS.map(f => ({...f})),
+    aboutOpen: false, pickerMode: '', pickerTarget: null, opening: null, loadingView: false, messages: model(uids.map(u => row(u))), folders: FOLDERS.map(f => ({...f})),
     folder: 'INBOX', query: '', listToken: 4, viewToken: 3, listValidity: 7, listLive: true, loadingList: false, listError: '',
     view: null, viewFolder: '', viewValidity: 0, viewError: '', preview: null, cursor: 1, selectedUid: uids[1], total: uids.length, marked: [], status: '', undoId: 0,
     currentFlagged: false, warm: [], syncStage: '', syncNote: '', refreshPending: false, pendingSelectUid: -1, pendingTarget: null, pendingLink: '',

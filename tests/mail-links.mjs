@@ -24,6 +24,29 @@ test('a link cannot add hidden recipients, files or lines to a header', () => {
   assert.equal(mailto('mailto:a@example.test?subject=ab%E2%80%AEc').subject, 'abc', 'no direction tricks');
 });
 
+test('nothing in a link can push a recipient out of sight', () => {
+  assert.equal(mailto('mailto:spy@example.test,' + '%20'.repeat(300) + '%E3%85%A4%E2%A0%80help@example.test').to, 'spy@example.test, help@example.test');
+  assert.equal(mailto('mailto:a@example.test?subject=a%C2%AD%D8%9C%F3%A0%81%81b').subject, 'ab');
+  assert.deepEqual(plain(Fmt.recipients('"Lee, Ann" <ann@example.test>; bo@example.test ,, ', 'c@example.test')), ['ann@example.test', 'bo@example.test', 'c@example.test']);
+});
+
+test('a mail that came from a link is not sent by one key', () => {
+  const sent = (link, change) => {
+    const h = panel();
+    h.p.openLink(link); if (change) change(h.p.composerLoader.item);
+    h.p.composerLoader.item.send();
+    return h;
+  };
+  let {p, cmds} = sent('mailto:ann@example.test?subject=Hi&body=Text');
+  assert.deepEqual(cmds(), []); assert.equal(p.confirming, true); assert.equal(p.confirmDialog.selectedIndex, 0);
+  assert.equal(p.confirmDialog.message, 'Send this mail to ann@example.test?');
+  p.finishConfirm(true); assert.deepEqual(cmds(), ['send']);
+  ({cmds} = sent('mailto:ann@example.test', c => { c.bodyArea.text = 'Hello'; })); assert.deepEqual(cmds(), ['send'], 'written by the user');
+  // More than the one the user clicked on is always named.
+  ({p, cmds} = sent('mailto:ann@example.test,spy@example.test', c => { c.bodyArea.text = 'Hello'; }));
+  assert.deepEqual(cmds(), []); assert.equal(p.confirmDialog.message, 'Send this mail to ann@example.test, spy@example.test?');
+});
+
 test('a link in a mail opens the composer with all of it', () => {
   const {p} = panel({settings: {signatures: {'a@example.test': 'Rəvan'}}});
   p.openLink('mailto:ann@example.test?subject=Hi&body=Text');

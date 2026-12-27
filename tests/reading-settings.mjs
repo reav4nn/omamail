@@ -79,7 +79,7 @@ function wire(change = {}, extra = {}) {
   const settings = K.defaultSettings();
   Object.assign(settings, change);
   const p = controller('Panel.qml', {busy:false, confirming:false, sending:false, configured:true, phase:'mail',
-    accounts:[{id:'A',email:'a@example.test'}], accountId:'A', email:'a@example.test', draft:null, sendError:'', saving:false, pickerMode:'', conversation:null, threadTimer:timer(),
+    accounts:[{id:'A',email:'a@example.test'}], accountId:'A', email:'a@example.test', draft:null, sendError:'', saving:false, pickerMode:'', conversation:null, opening:null, threadTimer:timer(),
     backend:{session:'one', request:(cmd, args, cb) => requests.push({cmd, args, cb})},
     settings, settingsLoaded:true, markPending:null, pendingSettings:{}, settingsSeq:0, markTimer:timer(), openTimer:timer(),
     pollTimer:{restart(){}}, noteTimer:{restart(){},stop(){}}, statusTimer:{stop(){},restart(){}}, aboutOpen:false,

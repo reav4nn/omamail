@@ -157,3 +157,21 @@ test('the message itself, not on the page loaded, closes when it is moved', () =
   answer('move', true, {undo: 2});
   assert.equal(p.view, null); assert.equal(p.conversation, null);
 });
+
+test('keys are for the message on its way, not for the row behind it', () => {
+  const {p, answer, requests} = reading();
+  p.moveInThread(-1);
+  p.moveCurrent('trash');
+  const move = answer('move', true, {undo: 2});
+  assert.deepEqual(move, {folder: ALL, uids: [71], to: 'trash', uidvalidity: 5});
+  assert.equal(p.messages.count, 3); assert.deepEqual(plain(p.conversation.messages.map(m => m.uid)), [70, 72]);
+  assert.equal(requests.at(-1).args.uid, 11, 'back to the folder’s own');
+  // Moving on in the list means the row again.
+  p.moveInThread(-1); p.select(2);
+  assert.deepEqual(plain(p.target()), {folder: 'INBOX', uid: 12});
+});
+
+test('a stranger called Me is shown by address', () => {
+  for (const name of ['Me', ' me ', 'M\u200be', 'Mé', 'Ме'])
+    assert.equal(Fmt.sender([{name, email: 'x@example.test'}], 'me@example.test'), 'x@example.test', name);
+});

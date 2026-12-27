@@ -191,7 +191,7 @@ Item {
   function message() {
     var f = fields()
     var from = f.originals ? source : null
-    return { composer: root.draft.composer, owner: root.draft.owner, from: root.draft.from, kind: root.draft.kind,
+    return { composer: root.draft.composer, linked: root.draft.linked, owner: root.draft.owner, from: root.draft.from, kind: root.draft.kind,
       to: f.to, cc: f.cc, bcc: f.bcc, subject: f.subject, body: f.body, files: f.files,
       in_reply_to: root.draft.in_reply_to, references: root.draft.references,
       attachments: from ? originals : [], forward_folder: from ? from.folder : "", forward_uid: from ? from.uid : 0,
