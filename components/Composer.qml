@@ -12,16 +12,24 @@ Item {
   id: root
 
   required property var app
-  // {to, cc, subject, body, in_reply_to, references, attachments, forward_folder, forward_uid, uidvalidity}
+  // See Panel.qml's openComposer.
   required property var draft
 
   property var files: []
   property bool includeOriginals: true
-  property bool showCopies: root.draft.cc.length > 0
+  // The attachments of the mail this one came from, and where they are
+  // fetched from: {folder, uid, uidvalidity, take}, or null.
+  property var originals: []
+  property var source: null
+  // The saved draft that sending or saving this one replaces, or null.
+  property var replaces: null
+  // What the fields held when there was last nothing to save; null when a
+  // mail kept from an earlier window has not been saved as it is.
+  property var saved: null
+  property bool ready: false
+  property bool showCopies: false
   readonly property color muted: Qt.darker(Commons.Color.foreground, 1.4)
-  readonly property bool dirty: toField.text !== root.draft.to || ccField.text !== root.draft.cc
-    || bccField.text.length > 0 || subjectField.text !== root.draft.subject
-    || bodyArea.text !== root.draft.body || files.length > 0
+  readonly property bool dirty: root.isDirty()
 
   property var suggestions: []
   property int activeIndex: 0
@@ -158,21 +166,62 @@ Item {
     }
   }
 
+  function fields() {
+    return { to: toField.text, cc: ccField.text, bcc: bccField.text, subject: subjectField.text, body: bodyArea.text,
+      files: files.slice(), originals: originals.length > 0 && includeOriginals }
+  }
+
+  function isDirty() {
+    return ready && JSON.stringify(fields()) !== JSON.stringify(saved)
+  }
+
+  // Takes over the draft it was opened with.
+  function begin() {
+    var d = root.draft
+    files = d.files.slice()
+    originals = d.forward_uid > 0 ? d.attachments : []
+    source = d.forward_uid > 0 ? { folder: d.forward_folder, uid: d.forward_uid, uidvalidity: d.uidvalidity, take: d.forward_take } : null
+    replaces = d.replaces
+    showCopies = d.cc.length > 0 || d.bcc.length > 0
+    saved = d.restored ? null : fields()
+    ready = true
+  }
+
+  // The mail as the backend takes it, to send, save or hold.
+  function message() {
+    var f = fields()
+    var from = f.originals ? source : null
+    return { composer: root.draft.composer, owner: root.draft.owner, from: root.draft.from, kind: root.draft.kind,
+      to: f.to, cc: f.cc, bcc: f.bcc, subject: f.subject, body: f.body, files: f.files,
+      in_reply_to: root.draft.in_reply_to, references: root.draft.references,
+      attachments: from ? originals : [], forward_folder: from ? from.folder : "", forward_uid: from ? from.uid : 0,
+      uidvalidity: from ? from.uidvalidity : 0, forward_take: from ? from.take : null, replaces: replaces }
+  }
+
+  // `kept`, the fields as they were then, are in Drafts as `ref`. A draft
+  // that was its own source of files is gone: they are in the new one, in
+  // front of the ones picked here.
+  function savedAs(ref, kept) {
+    saved = kept
+    if (!ref || !ref.uid) return
+    if (source && replaces && source.folder === replaces.folder && source.uid === replaces.uid) {
+      if (kept.originals) source = { folder: ref.folder, uid: ref.uid, uidvalidity: ref.uidvalidity, take: originals.length }
+      else { source = null; originals = [] }
+      if (saved.originals && originals.length === 0) saved.originals = false
+    }
+    replaces = ref
+  }
+
+  function edited() {
+    if (ready) root.app.draftEdited()
+  }
+
+  function title() {
+    return { reply: "Reply", forward: "Forward", edit: "Draft" }[root.draft.kind] || "New message"
+  }
+
   function send() {
-    var forwarding = root.draft.forward_uid > 0 && includeOriginals
-    root.app.sendDraft({
-      to: toField.text,
-      cc: ccField.text,
-      bcc: bccField.text,
-      subject: subjectField.text,
-      body: bodyArea.text,
-      files: files,
-      in_reply_to: root.draft.in_reply_to,
-      references: root.draft.references,
-      forward_folder: forwarding ? root.draft.forward_folder : "",
-      forward_uid: forwarding ? root.draft.forward_uid : 0,
-      uidvalidity: forwarding ? (root.draft.uidvalidity || 0) : 0
-    })
+    root.app.sendDraft(message())
   }
 
   function removeFile(path) {
@@ -186,7 +235,12 @@ Item {
     return i >= 0 ? path.substring(i + 1) : path
   }
 
-  Component.onCompleted: Qt.callLater(focusFirst)
+  Component.onCompleted: {
+    begin()
+    Qt.callLater(focusFirst)
+  }
+  onFilesChanged: edited()
+  onIncludeOriginalsChanged: edited()
 
   // Shortcuts rather than Keys: the text fields swallow Enter themselves.
   Shortcut {
@@ -195,10 +249,15 @@ Item {
     onActivated: root.send()
   }
   Shortcut {
+    sequence: "Ctrl+S"
+    enabled: root.visible && !root.app.confirming
+    onActivated: root.app.saveDraft()
+  }
+  Shortcut {
     sequence: "Escape"
     // While the list is open, Esc goes to the focused field and closes only the list.
     enabled: root.visible && !root.app.confirming && !root.suggestionsOpen
-    onActivated: root.app.discardCompose()
+    onActivated: root.app.leaveCompose()
   }
 
   Timer {
@@ -225,7 +284,7 @@ Item {
   }
 
   Column {
-    id: fields
+    id: header
     anchors.top: parent.top
     anchors.left: parent.left
     anchors.right: parent.right
@@ -234,7 +293,7 @@ Item {
 
     Text {
       textFormat: Text.PlainText
-      text: root.draft.forward_uid > 0 ? "Forward" : (root.draft.in_reply_to.length > 0 ? "Reply" : "New message")
+      text: root.title()
       color: Commons.Color.foreground
       font.family: Style.font.family
       font.pixelSize: Style.font.heading
@@ -257,6 +316,7 @@ Item {
       TextField {
         id: toField
         onTextEdited: root.fieldEdited(toField)
+        onTextChanged: root.edited()
         onActiveFocusChanged: if (!activeFocus && root.activeField === toField) root.closeSuggestions()
         onCursorPositionChanged: root.cursorMoved(toField)
         Keys.onPressed: function(event) { root.fieldKey(event) }
@@ -276,6 +336,7 @@ Item {
     TextField {
       id: ccField
       onTextEdited: root.fieldEdited(ccField)
+      onTextChanged: root.edited()
       onActiveFocusChanged: if (!activeFocus && root.activeField === ccField) root.closeSuggestions()
       onCursorPositionChanged: root.cursorMoved(ccField)
       Keys.onPressed: function(event) { root.fieldKey(event) }
@@ -289,12 +350,14 @@ Item {
     TextField {
       id: bccField
       onTextEdited: root.fieldEdited(bccField)
+      onTextChanged: root.edited()
       onActiveFocusChanged: if (!activeFocus && root.activeField === bccField) root.closeSuggestions()
       onCursorPositionChanged: root.cursorMoved(bccField)
       Keys.onPressed: function(event) { root.fieldKey(event) }
       visible: root.showCopies
       width: parent.width
       placeholderText: "Bcc"
+      text: root.draft.bcc
       KeyNavigation.tab: subjectField
     }
 
@@ -303,6 +366,7 @@ Item {
       width: parent.width
       placeholderText: "Subject"
       text: root.draft.subject
+      onTextChanged: root.edited()
       KeyNavigation.tab: bodyArea
     }
   }
@@ -369,7 +433,7 @@ Item {
 
   ScrollView {
     id: bodyScroll
-    anchors.top: fields.bottom
+    anchors.top: header.bottom
     anchors.topMargin: Style.space(8)
     anchors.left: parent.left
     anchors.right: parent.right
@@ -382,6 +446,7 @@ Item {
     TextArea {
       id: bodyArea
       text: root.draft.body
+      onTextChanged: root.edited()
       wrapMode: TextArea.Wrap
       textFormat: TextEdit.PlainText
       color: Commons.Color.foreground
@@ -411,12 +476,13 @@ Item {
     Flow {
       width: parent.width
       spacing: Style.space(6)
-      visible: root.files.length > 0 || (root.draft.forward_uid > 0 && root.draft.attachments.length > 0)
+      visible: root.files.length > 0 || root.originals.length > 0
 
       Button {
-        visible: root.draft.forward_uid > 0 && root.draft.attachments.length > 0
+        visible: root.originals.length > 0
         iconText: Fmt.icons.attachment
-        text: root.draft.attachments.length + " original attachment" + (root.draft.attachments.length > 1 ? "s" : "")
+        text: root.draft.kind === "edit" ? root.originals.join(", ")
+          : root.originals.length + " original attachment" + (root.originals.length > 1 ? "s" : "")
         selected: root.includeOriginals
         tooltipText: root.includeOriginals ? "Included. Click to leave out" : "Left out. Click to include"
         onClicked: root.includeOriginals = !root.includeOriginals
@@ -445,7 +511,8 @@ Item {
       font.pixelSize: Style.font.bodySmall
     }
 
-    Row {
+    Flow {
+      width: parent.width
       spacing: Style.space(8)
 
       Button {
@@ -462,9 +529,14 @@ Item {
         onClicked: if (!picker.running) picker.running = true
       }
       Button {
+        iconText: Fmt.icons.save
+        text: root.app.saving ? "Saving…" : "Save draft"
+        tooltipText: "Ctrl+S"
+        onClicked: root.app.saveDraft()
+      }
+      Button {
         iconText: Fmt.icons.trash
         text: "Discard"
-        tooltipText: "Esc"
         onClicked: root.app.discardCompose()
       }
     }

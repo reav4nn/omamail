@@ -633,17 +633,40 @@ def a_mail_that_fails_after_the_window_closed_comes_back(desk):
     assert {k: held[k] for k in DRAFT} == DRAFT and held['owner'] == ACCOUNT and held['error'], held
 
 
-def a_failed_mail_does_not_push_out_the_next_one(desk):
+def a_failed_mail_and_the_next_one_are_both_kept(desk):
     desk.smtp.refuse, desk.smtp.delay = True, 1
     w = desk.window('attach')
-    w.tell('send', **DRAFT)
+    w.tell('send', **DRAFT, composer='one')
     time.sleep(0.3)
     w.close()
     again = desk.window('attach')
-    again.ok('hold', draft=dict(owner=ACCOUNT, subject='Next'))
+    again.event('unsent')
+    # Written on without a look at the one that failed.
+    again.ok('hold', draft=dict(owner=ACCOUNT, composer='two', subject='Next'))
     desk.wait('the failed mail in Drafts', lambda: len(desk.folder(DRAFTS)) == 1)
     assert parsed(next(iter(desk.folder(DRAFTS).values())).raw)['Subject'] == 'Pläne'
     assert again.ok('status')['held']['subject'] == 'Next'
+    again.ok('hold', draft=None, composer='two')
+    assert again.ok('status')['held']['subject'] == 'Pläne'
+
+
+def a_window_closed_during_a_save_leaves_one_draft(desk):
+    desk.settings(linger=0)
+    w = desk.window('attach')
+    w.ok('hold', draft=dict(DRAFT, owner=ACCOUNT, composer='one', files=[]))
+    w.tell('save_draft', **DRAFT, files=[], composer='one')
+    w.close()
+    desk.wait('the backend to leave', lambda: not (desk.root / 'run/omamail/panel.sock').exists())
+    assert len(desk.folder(DRAFTS)) == 1 and not desk.folder(TRASH), 'saved once'
+
+
+def a_formatted_draft_is_told_apart(desk):
+    html = b'From: me@example.test\r\nSubject: Rich\r\nMessage-ID: <rich@example.test>\r\nContent-Type: text/html\r\n\r\n<p>One <b>two</b></p>\r\n'
+    validity = desk.store.validity[DRAFTS]
+    rich, flat = desk.store.deliver(DRAFTS, html), desk.store.deliver(DRAFTS, mail('Flat', who=ME))
+    w = desk.window()
+    assert w.ok('draft', folder=DRAFTS, uid=rich, uidvalidity=validity, mode='edit')['formatted'] is True
+    assert w.ok('draft', folder=DRAFTS, uid=flat, uidvalidity=validity, mode='edit')['formatted'] is False
 
 
 def windows_cannot_give_chores(desk):

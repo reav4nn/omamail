@@ -14,7 +14,6 @@ use crate::secret;
 /// Chores, the backend's own requests to the worker.
 pub(super) const DISCARD_DRAFT: &str = "discard_draft";
 const SAVE_HELD: &str = "save_held";
-const SAVE_APART: &str = "save_apart";
 
 /// How long a closed window's mail waits before it goes to Drafts: long
 /// enough to look something up and come back, short enough to be there when
@@ -24,12 +23,22 @@ pub(super) const HOLD_WAIT: Duration = Duration::from_secs(15);
 /// draft being saved.
 const SEND_WAIT: Duration = Duration::from_secs(60);
 const SAVE_WAIT: Duration = Duration::from_secs(15);
+/// More than a window can leave behind.
+const HELD_MAX: usize = 8;
 
+/// One mail being written. There is more than one when a message fails to
+/// go out after its window closed and the next window is writing another.
 pub(super) struct Held {
     /// The composer's fields as the window sent them, with `owner`, the
-    /// account it is written in.
+    /// account it is written in, and `composer`, which tells them apart.
     draft: Value,
     saved: bool,
+}
+
+impl Held {
+    fn is(&self, composer: &Value) -> bool {
+        self.draft["composer"] == *composer
+    }
 }
 
 /// A `send` request as the window would have held it.
@@ -45,23 +54,39 @@ pub(super) fn held_form(req: &Value, owner: &str) -> Value {
 }
 
 impl Inbox {
-    /// The mail in the composer from now on; None once there is none.
-    pub(super) fn hold(&self, draft: Option<Value>) {
+    /// The mail in this composer from now on; None once there is none.
+    pub(super) fn hold(&self, composer: &Value, draft: Option<Value>) {
         let mut held = lock(&self.held);
-        match draft.filter(Value::is_object) {
+        let at = held.iter().position(|h| h.is(composer));
+        match (at, draft.filter(Value::is_object)) {
             // Said again, not changed: a saved one stays saved.
-            Some(draft) if held.as_ref().is_some_and(|h| h.draft == draft) => {}
-            Some(draft) => *held = Some(Held { draft, saved: false }),
-            None => *held = None,
+            (Some(i), Some(draft)) if held[i].draft == draft => {}
+            (Some(i), Some(draft)) => held[i] = Held { draft, saved: false },
+            (None, Some(draft)) => {
+                if held.len() >= HELD_MAX {
+                    held.remove(0);
+                }
+                held.push(Held { draft, saved: false });
+            }
+            (Some(i), None) => {
+                held.remove(i);
+            }
+            (None, None) => {}
         }
     }
 
+    /// The newest mail held for this account.
     pub(super) fn held(&self, owner: &str) -> Option<Value> {
-        lock(&self.held).as_ref().filter(|h| h.draft["owner"] == owner).map(|h| h.draft.clone())
+        lock(&self.held).iter().rev().find(|h| h.draft["owner"] == owner).map(|h| h.draft.clone())
+    }
+
+    /// An account that is removed takes what was written in it along.
+    pub(super) fn forget(&self, owner: &str) {
+        lock(&self.held).retain(|h| h.draft["owner"] != owner);
     }
 
     pub(super) fn unsaved(&self) -> bool {
-        lock(&self.held).as_ref().is_some_and(|h| !h.saved)
+        lock(&self.held).iter().any(|h| !h.saved)
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -81,18 +106,17 @@ impl Inbox {
         self.chore(json!({"cmd": SAVE_HELD}));
     }
 
-    /// A mail that could not be sent. Its composer may be gone by now: then
-    /// the next window finds it with the reason, or it goes to Drafts if
-    /// another mail is being written already.
+    /// A mail that could not be sent. When its window is gone, the next one
+    /// finds it with the reason, and it goes to Drafts.
     pub(super) fn put_back(&self, mut draft: Value, error: &str, out: &Out) {
-        if !out.attached() {
+        let gone = !out.attached();
+        if gone {
             draft["error"] = json!(error);
         }
-        if lock(&self.held).is_none() {
-            self.hold(Some(draft));
+        self.hold(&draft["composer"].clone(), Some(draft));
+        if gone {
             out.events().emit(&json!({"event": "unsent"}));
-        } else {
-            self.chore(json!({"cmd": SAVE_APART, "draft": draft}));
+            self.save_held();
         }
     }
 
@@ -150,9 +174,16 @@ impl Server {
     pub(super) fn save_draft(&mut self, req: &Value) -> Reply {
         let out: Outgoing = serde_json::from_value(req.clone()).map_err(|e| fail(format!("bad message: {e}")))?;
         let forwarded = self.forwarded(&out, optional_u32(req, "uidvalidity"))?;
+        let count = forwarded.len();
         let s = self.session()?;
         let draft = send::build_draft(&s.account, &out, forwarded).map_err(fail)?;
-        Ok(json!(store(&mut s.mailbox, &draft, out.replaces.as_ref())?))
+        let saved = store(&mut s.mailbox, &draft, out.replaces.as_ref())?;
+        // The window may close before it learns where its draft is now.
+        if let Some(held) = lock(&self.inbox.held).iter_mut().find(|h| h.is(&req["composer"])) {
+            held.saved = ["to", "cc", "bcc", "subject", "body", "files"].iter().all(|key| held.draft[key] == req[key]);
+            held.draft = moved_on(&held.draft, &saved, count);
+        }
+        Ok(json!(saved))
     }
 
     pub(super) fn do_chore(&mut self, req: &Value) {
@@ -165,20 +196,19 @@ impl Server {
                     let _ = s.mailbox.discard_draft(&old);
                 }
             }
-            SAVE_APART => {
-                let _ = self.keep(&req["draft"]);
-            }
             SAVE_HELD => {
-                let Some(draft) = lock(&self.inbox.held).as_ref().filter(|h| !h.saved).map(|h| h.draft.clone()) else {
-                    return;
-                };
-                let kept = self.keep(&draft);
-                let mut held = lock(&self.inbox.held);
-                // The window may have changed it meanwhile.
-                if held.as_ref().is_some_and(|h| h.draft == draft) {
+                let unsaved: Vec<Value> =
+                    lock(&self.inbox.held).iter().filter(|h| !h.saved).map(|h| h.draft.clone()).collect();
+                for draft in unsaved {
+                    let kept = self.keep(&draft);
+                    let mut held = lock(&self.inbox.held);
+                    // The window may have changed it meanwhile.
+                    let Some(i) = held.iter().position(|h| h.draft == draft) else { continue };
                     match kept {
-                        Ok(Some(draft)) => *held = Some(Held { draft, saved: true }),
-                        Ok(None) => *held = None,
+                        Ok(Some(draft)) => held[i] = Held { draft, saved: true },
+                        Ok(None) => {
+                            held.remove(i);
+                        }
                         Err(_) => {}
                     }
                 }
@@ -246,20 +276,26 @@ fn keep_in(mailbox: &mut Mailbox, account: &Account, draft: &Value, out: &Outgoi
     let count = forwarded.len();
     let built = send::build_draft_leniently(account, out, forwarded).map_err(fail)?;
     let saved = store(mailbox, &built, out.replaces.as_ref().filter(|_| whole))?;
-    let mut kept = draft.clone();
+    Ok(moved_on(draft, &saved, count))
+}
+
+/// The held mail after it was saved as `saved` with `count` files from
+/// where it came from.
+fn moved_on(draft: &Value, saved: &DraftRef, count: usize) -> Value {
+    let mut draft = draft.clone();
+    if saved.uid == 0 {
+        return draft;
+    }
     // The files came from the version just removed; the new one has them.
-    if saved.uid != 0
-        && out.replaces.as_ref().is_some_and(|r| r.uid == out.forward_uid && r.folder == out.forward_folder)
-    {
-        kept["forward_folder"] = json!(saved.folder);
-        kept["forward_uid"] = json!(saved.uid);
-        kept["uidvalidity"] = json!(saved.uidvalidity);
-        kept["forward_take"] = json!(count);
+    let old = &draft["replaces"];
+    if old.is_object() && old["uid"] == draft["forward_uid"] && old["folder"] == draft["forward_folder"] {
+        draft["forward_folder"] = json!(saved.folder);
+        draft["forward_uid"] = json!(saved.uid);
+        draft["uidvalidity"] = json!(saved.uidvalidity);
+        draft["forward_take"] = json!(count);
     }
-    if saved.uid != 0 {
-        kept["replaces"] = json!(saved);
-    }
-    Ok(kept)
+    draft["replaces"] = json!(saved);
+    draft
 }
 
 #[cfg(test)]
@@ -274,17 +310,35 @@ mod tests {
     #[test]
     fn a_draft_said_again_unchanged_stays_saved() {
         let (inbox, _rx) = inbox();
-        inbox.hold(Some(json!({"owner": "a", "body": "x"})));
+        let none = Value::Null;
+        inbox.hold(&none, Some(json!({"owner": "a", "body": "x"})));
         assert!(inbox.unsaved());
-        lock(&inbox.held).as_mut().unwrap().saved = true;
-        inbox.hold(Some(json!({"owner": "a", "body": "x"})));
+        lock(&inbox.held)[0].saved = true;
+        inbox.hold(&none, Some(json!({"owner": "a", "body": "x"})));
         assert!(!inbox.unsaved());
-        inbox.hold(Some(json!({"owner": "a", "body": "xy"})));
+        inbox.hold(&none, Some(json!({"owner": "a", "body": "xy"})));
         assert!(inbox.unsaved());
         assert!(inbox.held("b").is_none());
         // Whatever is no draft is none.
-        inbox.hold(Some(Value::Null));
+        inbox.hold(&none, Some(Value::Null));
         assert!(inbox.held("a").is_none() && !inbox.unsaved());
+    }
+
+    #[test]
+    fn each_composer_holds_its_own_mail() {
+        let (inbox, _rx) = inbox();
+        let draft = |composer: &str, body: &str| Some(json!({"owner": "a", "composer": composer, "body": body}));
+        inbox.hold(&json!("1"), draft("1", "one"));
+        inbox.hold(&json!("2"), draft("2", "two"));
+        assert_eq!(inbox.held("a").unwrap()["body"], "two");
+        inbox.hold(&json!("2"), None);
+        assert_eq!(inbox.held("a").unwrap()["body"], "one");
+        for n in 0..20 {
+            inbox.hold(&json!(n), Some(json!({"owner": "a", "composer": n})));
+        }
+        assert_eq!(lock(&inbox.held).len(), HELD_MAX);
+        inbox.forget("a");
+        assert!(inbox.held("a").is_none());
     }
 
     #[test]

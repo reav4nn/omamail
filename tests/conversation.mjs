@@ -1,0 +1,122 @@
+// Run with node --test tests/conversation.mjs. The list of the conversation
+// a message belongs to, and moving in it.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {Fmt, panel, plain} from './support/panel.mjs';
+
+const ALL = '[Gmail]/All Mail';
+const from = email => [{name: '', email}];
+const message = (uid, seen = true, flagged = false) => ({uid, from: from('ann@example.test'), to: [], subject: 's' + uid, timestamp: uid, seen, flagged, attachment: false});
+const THREAD = {folder: ALL, uidvalidity: 5, self: 72, messages: [message(70), message(71, false, true), message(72)]};
+
+function reading(thread = THREAD) {
+  const h = panel();
+  h.p.openCurrent(false);
+  h.answer('open', true, {uid: 11, uidvalidity: 7, remote_images: 0});
+  h.requests.length = 0;
+  assert.equal(h.p.threadTimer.running, true);
+  h.p.threadTimer.running = false;
+  h.p.loadThread();
+  h.asked = h.answer('thread', true, plain(thread));
+  return h;
+}
+
+test('the conversation is asked for once the message has stayed open', () => {
+  const {p, asked} = reading();
+  assert.deepEqual(asked, {folder: 'INBOX', uid: 11, uidvalidity: 7});
+  assert.equal(p.conversation.messages.length, 3); assert.equal(p.threadIndex(), 2);
+});
+
+test('a message alone in its conversation shows no list', () => {
+  const {p} = reading({messages: []});
+  assert.equal(p.conversation, null); assert.equal(p.threadIndex(), -1);
+  p.moveInThread(1);
+});
+
+test('an answer for a message left meanwhile is dropped', () => {
+  const h = panel();
+  h.p.openCurrent(false); h.answer('open', true, {uid: 11, uidvalidity: 7}); h.p.loadThread();
+  h.p.select(2); h.p.openCurrent(false);
+  h.answer('thread', true, plain(THREAD));
+  assert.equal(h.p.conversation, null);
+});
+
+test('n and p go through the conversation and come back to the message in the folder', () => {
+  const {p, answer, cmds} = reading();
+  p.moveInThread(1); assert.deepEqual(cmds(), [], 'it is the last one');
+  p.moveInThread(-1);
+  assert.equal(p.preview.subject, 's71');
+  assert.deepEqual(answer('open', true, {uid: 71, uidvalidity: 5}), {folder: ALL, uid: 71, images: false, mark: true, uidvalidity: 5});
+  assert.equal(p.threadIndex(), 1); assert.equal(p.conversation.messages.length, 3, 'the list stays');
+  assert.equal(p.conversation.messages[1].seen, true); assert.equal(p.currentFlagged, true);
+  assert.equal(p.folders[0].unread, 5, 'the inbox counts for itself');
+  assert.equal(p.threadTimer.running, false, 'and is not asked for again');
+  p.moveInThread(1);
+  assert.equal(answer('open', true, {uid: 11, uidvalidity: 7}).folder, 'INBOX'); assert.equal(p.threadIndex(), 2);
+});
+
+test('actions are for the message shown, and the reader goes back to the folder’s own', () => {
+  const {p, answer} = reading();
+  p.openInThread(0); answer('open', true, {uid: 70, uidvalidity: 5});
+  p.moveCurrent('trash');
+  assert.deepEqual(answer('move', true, {undo: 2}), {folder: ALL, uids: [70], to: 'trash', uidvalidity: 5});
+  assert.deepEqual(plain(p.conversation.messages.map(m => m.uid)), [71, 72]); assert.equal(p.messages.count, 3);
+  assert.equal(answer('open', true, {uid: 11, uidvalidity: 7}).uid, 11);
+});
+
+test('another row, and closing the reader, end it', () => {
+  let {p} = reading();
+  p.select(2); p.openCurrent(false); assert.equal(p.conversation, null);
+  ({p} = reading()); p.dropView(); assert.equal(p.conversation, null);
+});
+
+test('spam, trash and drafts are not in All Mail', () => {
+  for (const folder of ['[Gmail]/Spam', '[Gmail]/Trash', '[Gmail]/Drafts']) {
+    const h = panel({folder});
+    h.p.fetchMessage(folder, 11, false); h.answer('open', true, {uid: 11, uidvalidity: 7});
+    assert.equal(h.p.threadTimer.running, false, folder);
+  }
+});
+
+test('loading the images of a message keeps the list', () => {
+  const {p, answer} = reading();
+  p.view = {uid: 11, remote_images: 2, images_loaded: false};
+  p.loadImages(); answer('open', true, {uid: 11, uidvalidity: 7});
+  assert.equal(p.conversation.messages.length, 3);
+});
+
+test('one’s own messages in it are called Me', () => {
+  assert.equal(Fmt.sender([{name: 'Ann Lee', email: 'ann@example.test'}], 'me@example.test'), 'Ann Lee');
+  assert.equal(Fmt.sender([{name: 'R. H.', email: 'Me@Example.test'}], 'me@example.test'), 'Me');
+  assert.equal(Fmt.sender([], 'me@example.test'), '(no sender)');
+});
+
+test('its rows follow what is done to the messages', () => {
+  const {p, answer} = reading({...THREAD, messages: [message(70), message(71, false, true), message(72, false)]});
+  const seen = () => p.conversation.messages.map(m => m.seen);
+  p.messages.setProperty(p.cursor, 'seen', false);
+  p.markPending = {folder: 'INBOX', uid: 11}; p.markOpenedMessage();
+  answer('flag', true, null);
+  assert.deepEqual(plain(seen()), [true, false, true], 'read after a while');
+
+  p.openInThread(0); answer('open', true, {uid: 70, uidvalidity: 5});
+  p.toggleSeen();
+  assert.equal(answer('flag', true, null).on, false); assert.deepEqual(plain(seen()), [false, false, true]);
+  p.toggleSeen();
+  assert.equal(answer('flag', true, null).on, true, 'and back'); assert.deepEqual(plain(seen()), [true, false, true]);
+  p.toggleStar();
+  answer('flag', true, null);
+  p.openInThread(2); answer('open', true, {uid: 11, uidvalidity: 7});
+  p.openInThread(0); answer('open', true, {uid: 70, uidvalidity: 5});
+  assert.equal(p.currentFlagged, true, 'the star is still there on coming back');
+});
+
+test('marked rows change it too', () => {
+  const {p, answer} = reading();
+  p.toggleMark(); p.toggleSeen();
+  answer('flag', true, null);
+  assert.equal(p.conversation.messages[2].seen, p.messages.get(p.cursor).seen);
+  p.toggleStar();
+  answer('flag', true, null);
+  assert.equal(p.conversation.messages[2].flagged, p.messages.get(p.cursor).flagged);
+});

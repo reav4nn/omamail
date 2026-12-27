@@ -64,9 +64,7 @@ impl Server {
                 .map_err(fail)?;
             self.accounts = next;
             drop(lock);
-            if self.inbox.held(id).is_some() {
-                self.inbox.hold(None);
-            }
+            self.inbox.forget(id);
             // Best effort: what is left behind only names an address.
             let mut settings = Settings::load();
             let before = settings.clone();

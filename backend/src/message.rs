@@ -40,6 +40,9 @@ pub struct Draft {
     pub in_reply_to: String,
     pub references: String,
     pub attachments: Vec<String>,
+    /// A saved draft written elsewhere with formatting, of which the
+    /// composer keeps only the text.
+    pub formatted: bool,
 }
 
 const MAX_HTML_BYTES: usize = 256 * 1024;
@@ -429,6 +432,7 @@ fn edit(raw: &[u8], msg: &Message, text: &str) -> Draft {
         in_reply_to: ids(msg.in_reply_to()),
         references: ids(msg.references()),
         attachments: all_attachments(raw).into_iter().map(|(name, _, _)| name).collect(),
+        formatted: msg.parts.iter().any(|p| matches!(p.body, mail_parser::PartType::Html(_))),
     }
 }
 
@@ -474,6 +478,7 @@ pub fn draft(raw: &[u8], mode: &str, me: &str) -> Option<Draft> {
             to: String::new(),
             cc: String::new(),
             bcc: String::new(),
+            formatted: false,
             subject: prefixed(subject, "Fwd"),
             body: header + &text,
             in_reply_to: String::new(),
@@ -516,6 +521,7 @@ pub fn draft(raw: &[u8], mode: &str, me: &str) -> Option<Draft> {
         to: format_people(&to_list),
         cc: format_people(&cc_list),
         bcc: String::new(),
+        formatted: false,
         subject: prefixed(subject, "Re"),
         body: format!("\n\nOn {date}, {who} wrote:\n{quoted}"),
         in_reply_to: message_id,

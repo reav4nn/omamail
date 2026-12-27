@@ -17,6 +17,8 @@ Item {
   signal changed(string folder)
   // The next reply waits on a fresh sign-in to Gmail.
   signal stage(string name)
+  // A message on its way when its window closed could not be sent.
+  signal unsent()
   signal failed(string message)
 
   function request(cmd, args, callback) {
@@ -51,6 +53,7 @@ Item {
       if (root.session && msg.session === root.session) root.stage(msg.stage || "")
       return
     }
+    if (msg.event === "unsent") return root.unsent()
     var cb = callbacks[msg.id]
     if (!cb) return
     delete callbacks[msg.id]

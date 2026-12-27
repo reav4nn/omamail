@@ -254,7 +254,7 @@ const Fmt = (() => {
 function panel(settings = K.defaultSettings()) {
   const requests = [];
   const p = controller('Panel.qml', {Qt, KeyTable: K, settings, settingsLoaded: true, pendingSettings: {}, settingsSeq: 0,
-    markPending: null, status: '', undoId: 0, statusTimer: {interval: 0, restart() {}, stop() {}},
+    markPending: null, status: '', undoId: 0, threadTimer: {stop() {}}, statusTimer: {interval: 0, restart() {}, stop() {}},
     backend: {session: 'one', request: (cmd, args, cb) => requests.push({cmd, args: plain(args), cb})}});
   const saves = () => requests.filter(r => r.cmd === 'set_setting');
   // The backend's answer: the stored settings with that one change.

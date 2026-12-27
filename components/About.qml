@@ -127,7 +127,7 @@ Item {
                 textFormat: Text.PlainText
                 width: parent.width - Style.space(82)
                 text: row.modelData.value
-                elide: Text.ElideMiddle
+                wrapMode: Text.Wrap
                 color: row.modelData.link ? Commons.Color.accent : Commons.Color.foreground
                 font.family: Style.font.family
                 font.pixelSize: Style.font.bodySmall

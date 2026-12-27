@@ -32,7 +32,7 @@ test('defaults_match_today', () => {
   assert.equal(map['Shift+r'], 'refresh'); assert.equal(map['?'], 'about'); assert.equal(map['Shift+Space'], 'scrollUp');
   assert.equal(map.j, 'next'); assert.equal(map['Shift+j'], 'nextFolder'); assert.equal(map['/'], 'search');
   assert.deepEqual(plain(K.actions.map(a => a.id)), ['next','prev','nextFolder','prevFolder','scrollDown','scrollUp',
-    'pageDown','pageUp','search','compose','reply','replyAll','forward','archive','trash','star','toggleRead','mark',
+    'pageDown','pageUp','threadNext','threadPrev','goTo','search','compose','reply','replyAll','forward','archive','trash','spam','moveTo','star','toggleRead','mark',
     'loadImages','undo','refresh','about']);
   for (const a of K.actions) assert.match(a.label, /^[A-Z][a-z ]+$/);
   assert.deepEqual(plain(K.unbound({})), []); assert.deepEqual(plain(K.conflicts({})), []);
@@ -132,12 +132,12 @@ test('key names read as they are typed', () => {
 
 test('the hint lines follow the keys', () => {
   assert.equal(K.hint({}), 'j/k move · J/K folder · / search · c compose · r reply · a all · f forward · e archive · # delete · s star · u unread');
-  assert.equal(K.markingHint({}), 'x marks · Ctrl+A marks all · e # s u act on marks');
+  assert.equal(K.markingHint({}), 'x marks · Ctrl+A marks all · e # ! v s u act on marks');
   const moved = K.assign({}, 'star', 'e');
   assert.equal(K.hint(moved), 'j/k move · J/K folder · / search · c compose · r reply · a all · f forward · # delete · e star · u unread');
-  assert.equal(K.markingHint(moved), 'x marks · Ctrl+A marks all · # e u act on marks');
+  assert.equal(K.markingHint(moved), 'x marks · Ctrl+A marks all · # ! v e u act on marks');
   assert.match(K.hint({prev:[]}), /^j move · /);
-  assert.equal(K.markingHint({mark:[], archive:[], trash:[], star:[], toggleRead:[]}), 'Ctrl+A marks all');
+  assert.equal(K.markingHint({mark:[], archive:[], trash:[], spam:[], moveTo:[], star:[], toggleRead:[]}), 'Ctrl+A marks all');
 });
 
 test('every action belongs to a group, and groups are contiguous', () => {
@@ -176,7 +176,8 @@ function panel(keys) {
   const calls = [], requests = [], later = [];
   const settings = K.defaultSettings(); settings.keys = keys || {};
   const p = controller('Panel.qml', {Qt: {...Qt, callLater: f => later.push(f)}, KeyTable: K, settings,
-    busy:false, confirming:false, sending:false, configured:true, phase:'mail', aboutOpen:false, draft:null,
+    busy:false, confirming:false, sending:false, saving:false, configured:true, phase:'mail', aboutOpen:false, pickerMode:'', draft:null,
+    folderRole:'inbox', closing:0, holdTimer:{stop(){}, start(){}}, pendingLink:'',
     settingsLoader:{item:null},
     marked:[], query:'', status:'', opened:true, email:'a@example.test', loginAddress:'', signInError:'',
     window:{visible:false}, statusTimer:{interval:0, restart(){}, stop(){}}, keySink:{forceActiveFocus(){}},
@@ -186,7 +187,7 @@ function panel(keys) {
     backend:{session:'one', request:(cmd, args, cb) => requests.push({cmd, args, cb})}});
   for (const [name, args] of [['moveCurrent'], ['selectFolderBy'], ['moveCursor'], ['compose'], ['refreshAll'],
     ['toggleStar'], ['toggleSeen'], ['toggleMark'], ['loadImages'], ['undoLast'], ['showAbout'], ['openCurrent'],
-    ['markAll'], ['clearMarks'], ['hideWindow']])
+    ['markAll'], ['clearMarks'], ['hideWindow'], ['reportSpam'], ['openPicker'], ['moveInThread']])
     p[name] = (...a) => calls.push([name, ...a]);
   return {p, calls, requests, later};
 }
@@ -207,6 +208,8 @@ test('with no settings every key does what it did before', () => {
     [Qt.Key_E, 'e', 0, ['moveCurrent', 'all']], [Qt.Key_E, 'E', Qt.ShiftModifier, ['moveCurrent', 'all']],
     [Qt.Key_NumberSign, '#', Qt.ShiftModifier, ['moveCurrent', 'trash']], [Qt.Key_Delete, '', 0, ['moveCurrent', 'trash']],
     [0x53, 's', 0, ['toggleStar']], [0x55, 'u', 0, ['toggleSeen']], [0x58, 'x', 0, ['toggleMark']],
+    [0x4e, 'n', 0, ['moveInThread', 1]], [0x50, 'p', 0, ['moveInThread', -1]],
+    [0x47, 'g', 0, ['openPicker', 'go']], [0x56, 'v', 0, ['openPicker', 'move']], [0x21, '!', Qt.ShiftModifier, ['reportSpam']],
     [0x49, 'i', 0, ['loadImages']], [Qt.Key_Z, 'z', 0, ['undoLast']],
     [Qt.Key_Question, '?', Qt.ShiftModifier, ['showAbout']], [Qt.Key_A, '\u0001', Qt.ControlModifier, ['markAll']],
     [Qt.Key_Escape, '\u001b', 0, ['hideWindow']],
@@ -280,11 +283,22 @@ test('saving a setting takes the backend reply or shows its error', () => {
   assert.deepEqual(plain(p.pendingSettings), {}, 'answered saves leave nothing pending');
 });
 
-test('closing with a draft shows the window again only after the close handler', () => {
-  const {p, later} = panel(); p.draft = {owner:'A'};
-  p.requestClose();
+test('Enter goes on with a draft, and keys rest while a folder is chosen', () => {
+  const {p, calls} = panel();
+  p.folderRole = 'drafts';
+  press(p, Qt.Key_Return, '\r'); assert.deepEqual(calls, [['compose', 'edit']]);
+  calls.length = 0; p.pickerMode = 'go';
+  assert.equal(press(p, Qt.Key_E, 'e'), true); assert.deepEqual(calls, []);
+  press(p, Qt.Key_Escape, '\u001b'); assert.equal(p.pickerMode, '');
+});
+
+test('closing with a mail that cannot be kept shows the window again only after the close handler', () => {
+  const {p, later, requests, calls} = panel(); p.draft = {owner:'A', composer:'1'};
+  p.composerLoader.item = {dirty:true, message:() => ({body:'x'}), focusFirst(){}};
+  p.requestClose(); requests.pop().cb(false, 'no');
   assert.equal(p.window.visible, false); assert.equal(p.confirming, true); assert.equal(later.length, 1);
   later.shift()(); assert.equal(p.window.visible, true);
   // The host closed it meanwhile: stay hidden.
   p.window.visible = false; p.requestClose(); p.opened = false; later.shift()(); assert.equal(p.window.visible, false);
+  assert.deepEqual(calls, []);
 });

@@ -783,7 +783,7 @@ impl Server {
         // is one again.
         let inbox = self.inbox.clone();
         let draft = held_form(req, self.active_id());
-        inbox.hold(None);
+        inbox.hold(&draft["composer"], None);
         sending.store(true, Ordering::Release);
         std::thread::spawn(move || {
             let reply = match send::send(&account, &password, &outgoing, forwarded) {
@@ -1131,7 +1131,7 @@ struct Inbox {
     tx: mpsc::SyncSender<Value>,
     queued: Arc<AtomicUsize>,
     limit: usize,
-    held: Arc<Mutex<Option<Held>>>,
+    held: Arc<Mutex<Vec<Held>>>,
     /// Work the backend gave the worker and that is not done yet.
     chores: Arc<AtomicUsize>,
 }
@@ -1201,7 +1201,9 @@ fn ingest_requests(
                 }
                 obj.remove(CHORE);
                 if obj.get("cmd").and_then(Value::as_str) == Some("hold") {
-                    tx.hold(obj.remove("draft"));
+                    let draft = obj.remove("draft").filter(Value::is_object);
+                    let composer = draft.as_ref().map_or(obj.get("composer"), |d| d.get("composer"));
+                    tx.hold(&composer.cloned().unwrap_or(Value::Null), draft);
                     replies.emit(&json!({"id": obj.get("id"), "ok": true, "data": null}));
                     continue;
                 }

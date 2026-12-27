@@ -79,7 +79,7 @@ function wire(change = {}, extra = {}) {
   const settings = K.defaultSettings();
   Object.assign(settings, change);
   const p = controller('Panel.qml', {busy:false, confirming:false, sending:false, configured:true, phase:'mail',
-    accounts:[{id:'A',email:'a@example.test'}], accountId:'A', email:'a@example.test', draft:null, sendError:'',
+    accounts:[{id:'A',email:'a@example.test'}], accountId:'A', email:'a@example.test', draft:null, sendError:'', saving:false, pickerMode:'', conversation:null, threadTimer:timer(),
     backend:{session:'one', request:(cmd, args, cb) => requests.push({cmd, args, cb})},
     settings, settingsLoaded:true, markPending:null, pendingSettings:{}, settingsSeq:0, markTimer:timer(), openTimer:timer(),
     pollTimer:{restart(){}}, noteTimer:{restart(){},stop(){}}, statusTimer:{stop(){},restart(){}}, aboutOpen:false,
@@ -275,7 +275,7 @@ test('images blocked before the settings arrived load once they say always', () 
 
 test('the signature of the sending account goes into the draft', () => {
   const {p, sent} = wire({signatures:{'A@Example.test':'Rəvan'}});
-  p.compose('new', 'x@example.test');
+  p.compose('new', {to:'x@example.test'});
   assert.equal(p.draft.body, '\n\n-- \nRəvan'); assert.equal(p.draft.to, 'x@example.test');
   for (const mode of ['reply', 'reply_all', 'forward']) {
     const w = wire({signatures:{'a@example.test':'R'}});

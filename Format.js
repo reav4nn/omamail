@@ -27,6 +27,8 @@ var icons = {
   logout: "\u{f0343}",
   about: "\u{f02fd}",
   settings: "\u{f0493}",
+  move: "\u{f0252}",
+  save: "\u{f0193}",
   close: "\u{f0156}"
 }
 
@@ -54,6 +56,12 @@ function fullPeople(list) {
     out.push(p.name && p.name.length > 0 ? p.name + " <" + p.email + ">" : p.email)
   }
   return out.join(", ")
+}
+
+// Who wrote a message of a conversation; the user is "Me" in it.
+function sender(list, me) {
+  if (!list || list.length === 0) return "(no sender)"
+  return me && String(list[0].email).toLowerCase() === String(me).toLowerCase() ? "Me" : person(list[0])
 }
 
 function shortDate(ts) {
@@ -92,11 +100,70 @@ function linkKind(url) {
   return ""
 }
 
-function mailtoAddress(url) {
-  var rest = String(url).substring(7)
+// Text from a link, for a field: no control or invisible characters, and
+// line breaks only in the body.
+function linkText(value, lines) {
+  var text = value
+  try { text = decodeURIComponent(value) } catch (e) {}
+  text = text.replace(/\r\n?/g, "\n").replace(/[\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, "")
+  return lines ? text.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "")
+    : text.replace(/[\u0000-\u001f\u007f]+/g, " ").trim()
+}
+
+// What a mailto: link puts in the composer. Only what is shown there and
+// only text: a link names no Bcc and no files, whatever it says.
+function mailto(url) {
+  var rest = String(url || "").replace(/^mailto:/i, "").replace(/#.*$/, "")
   var q = rest.indexOf("?")
-  if (q >= 0) rest = rest.substring(0, q)
-  try { return decodeURIComponent(rest) } catch (e) { return rest }
+  var to = [linkText(q < 0 ? rest : rest.substring(0, q))]
+  var cc = [], subject = "", body = ""
+  var fields = q < 0 ? [] : rest.substring(q + 1).replace(/&amp;/gi, "&").split("&")
+  for (var i = 0; i < fields.length; i++) {
+    var eq = fields[i].indexOf("=")
+    if (eq < 0) continue
+    var name = fields[i].substring(0, eq).toLowerCase()
+    var value = fields[i].substring(eq + 1)
+    if (name === "to") to.push(linkText(value))
+    else if (name === "cc") cc.push(linkText(value))
+    else if (name === "subject" && !subject) subject = linkText(value)
+    else if (name === "body" && !body) body = linkText(value, true)
+  }
+  function list(items) { return items.filter(function(t) { return t.length > 0 }).join(", ") }
+  return { to: list(to), cc: list(cc), subject: subject, body: body }
+}
+
+// ---- folders ---------------------------------------------------------------
+// Letters without their case and marks, so "seyahet" finds "Səyahət".
+function foldText(text) {
+  return String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+    .replace(/\u0131/g, "i").replace(/\u0259/g, "e")
+}
+
+// The folders that have every typed word in their name: first those whose
+// name starts with it, then those with a word that does, then the rest.
+function matchFolders(folders, query) {
+  var words = foldText(query).split(/\s+/).filter(function(w) { return w.length > 0 })
+  var found = []
+  for (var i = 0; i < folders.length; i++) {
+    var name = foldText(folders[i].name)
+    var rank = 0
+    for (var j = 0; j < words.length && rank >= 0; j++) {
+      var at = name.indexOf(words[j])
+      if (at < 0) rank = -1
+      else if (at > 0) {
+        var starts = name.split(/[^a-z0-9\u0080-\uffff]+/).some(function(w) { return w.indexOf(words[j]) === 0 })
+        rank = Math.max(rank, starts ? 1 : 2)
+      }
+    }
+    if (rank >= 0) found.push({ folder: folders[i], rank: rank, order: i })
+  }
+  found.sort(function(a, b) { return a.rank - b.rank || a.order - b.order })
+  return found.map(function(f) { return f.folder })
+}
+
+// Where mail can be filed: the inbox and the user's own labels.
+function labels(folders, except) {
+  return folders.filter(function(f) { return (!f.role || f.role === "inbox") && f.path !== except })
 }
 
 // ---- reading settings ------------------------------------------------------

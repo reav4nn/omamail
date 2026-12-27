@@ -155,6 +155,7 @@ Item {
       marked: root.app.isMarked(uid)
       markedFill: Util.alpha(Commons.Color.accent, 0.14)
       onClicked: root.app.select(index, true)
+      onDoubleClicked: if (root.app.folderRole === "drafts") root.app.compose("edit")
 
       // Mail that came in with the last check lights up, then settles.
       readonly property bool fresh: root.app.freshAbove >= 0 && uid > root.app.freshAbove

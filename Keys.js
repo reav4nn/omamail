@@ -18,6 +18,9 @@ var actions = [
   { id: "scrollUp", label: "Scroll up", keys: ["Shift+Space"], group: "Moving" },
   { id: "pageDown", label: "Page down", keys: ["PageDown"], group: "Moving" },
   { id: "pageUp", label: "Page up", keys: ["PageUp"], group: "Moving" },
+  { id: "threadNext", label: "Next in conversation", keys: ["n"], group: "Moving" },
+  { id: "threadPrev", label: "Previous in conversation", keys: ["p"], group: "Moving" },
+  { id: "goTo", label: "Go to folder", keys: ["g"], group: "Moving" },
   { id: "search", label: "Search", keys: ["/"], group: "Moving" },
   { id: "compose", label: "Compose", keys: ["c"], group: "Writing" },
   { id: "reply", label: "Reply", keys: ["r"], group: "Writing" },
@@ -25,6 +28,8 @@ var actions = [
   { id: "forward", label: "Forward", keys: ["f"], group: "Writing" },
   { id: "archive", label: "Archive", keys: ["e"], group: "Acting on mail" },
   { id: "trash", label: "Delete", keys: ["#", "Delete"], group: "Acting on mail" },
+  { id: "spam", label: "Report spam", keys: ["!"], group: "Acting on mail" },
+  { id: "moveTo", label: "Move to folder", keys: ["v"], group: "Acting on mail" },
   { id: "star", label: "Star", keys: ["s"], group: "Acting on mail" },
   { id: "toggleRead", label: "Mark read or unread", keys: ["u"], group: "Acting on mail" },
   { id: "mark", label: "Select", keys: ["x"], group: "Acting on mail" },
@@ -185,7 +190,7 @@ function hint(overrides) {
 // The About card's line on marking.
 function markingHint(overrides) {
   var mark = shortcut(overrides, "mark")
-  var acts = ["archive", "trash", "star", "toggleRead"].map(function(id) { return shortcut(overrides, id) })
+  var acts = ["archive", "trash", "spam", "moveTo", "star", "toggleRead"].map(function(id) { return shortcut(overrides, id) })
     .filter(function(k) { return k })
   var parts = []
   if (mark) parts.push(mark + " marks")
