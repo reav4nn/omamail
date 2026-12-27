@@ -63,8 +63,9 @@ function fullPeople(list) {
 function sender(list, me) {
   if (!list || list.length === 0) return "(no sender)"
   if (me && String(list[0].email).toLowerCase() === String(me).toLowerCase()) return "Me"
-  var name = foldText(visibleText(person(list[0]))).trim()
-  return name === "me" || name === "\u043c\u0435" ? list[0].email : person(list[0])
+  // Wide letters and the Cyrillic and Greek ones that look the same count.
+  var name = foldText(visibleText(person(list[0])).normalize("NFKD")).trim().replace(/[\u043c\u03bc]/g, "m").replace(/[\u0435\u03b5]/g, "e")
+  return name === "me" ? list[0].email : person(list[0])
 }
 
 function shortDate(ts) {

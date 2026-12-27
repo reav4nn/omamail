@@ -235,11 +235,9 @@ impl Server {
     pub(super) fn do_chore(&mut self, req: &Value) {
         match cmd_of(req) {
             DISCARD_DRAFT => {
-                if req["owner"] == self.active_id()
-                    && let Ok(old) = serde_json::from_value::<DraftRef>(req["draft"].clone())
-                    && let Ok(s) = self.session()
-                {
-                    let _ = s.mailbox.discard_draft(&old);
+                if let Ok(old) = serde_json::from_value::<DraftRef>(req["draft"].clone()) {
+                    // Left behind, it is only a second copy.
+                    let _ = self.in_mailbox_of(&req["owner"], |mailbox, _| Ok(mailbox.discard_draft(&old)?));
                 }
             }
             SAVE_HELD => {
@@ -251,7 +249,8 @@ impl Server {
                 for (draft, copy) in unsaved {
                     let kept = self.keep(&draft, copy.as_ref(), req["window_open"] == true);
                     let mut held = lock(&self.inbox.held);
-                    // The window may have changed it meanwhile.
+                    // Only a window that is open as the backend ends can have
+                    // changed it meanwhile, and that window has the text.
                     let Some(i) = held.iter().position(|h| h.draft == draft) else { continue };
                     match kept {
                         Ok(Some(kept)) => held[i] = kept,
@@ -270,25 +269,33 @@ impl Server {
     /// returns it as it is to be held from now on. None when that account
     /// is no longer here.
     fn keep(&mut self, draft: &Value, copy: Option<&DraftRef>, window_open: bool) -> Result<Option<Held>, Failure> {
-        let Some(account) = self.accounts.by_id(draft["owner"].as_str().unwrap_or_default()).map(|e| e.account.clone())
-        else {
-            return Ok(None);
-        };
         if cfg!(feature = "demo") {
             return Ok(Some(Held { draft: draft.clone(), saved: Saved::Yes, copy: None }));
         }
         let Ok(out) = serde_json::from_value::<Outgoing>(draft.clone()) else { return Ok(None) };
-        if draft["owner"] == self.active_id() && self.session.is_some() {
-            let s = self.session()?;
-            return Ok(Some(keep_in(&mut s.mailbox, &account, draft, &out, copy, window_open)?));
+        self.in_mailbox_of(&draft["owner"], |mailbox, account| keep_in(mailbox, account, draft, &out, copy, window_open))
+    }
+
+    /// Does something in the mailbox of one of the accounts, the active one
+    /// or not. None when that account is no longer here.
+    fn in_mailbox_of<T>(
+        &mut self,
+        owner: &Value,
+        act: impl FnOnce(&mut Mailbox, &Account) -> Result<T, Failure>,
+    ) -> Result<Option<T>, Failure> {
+        let Some(account) = self.accounts.by_id(owner.as_str().unwrap_or_default()).map(|e| e.account.clone()) else {
+            return Ok(None);
+        };
+        if *owner == self.active_id() && self.session.is_some() {
+            return act(&mut self.session()?.mailbox, &account).map(Some);
         }
         let password = secret::lookup(&account.email)
             .map_err(fail)?
             .ok_or_else(|| fail("No app password"))?;
         let mut mailbox = Mailbox::new(account.clone(), password);
-        let kept = keep_in(&mut mailbox, &account, draft, &out, copy, window_open);
+        let done = act(&mut mailbox, &account);
         mailbox.close();
-        Ok(Some(kept?))
+        done.map(Some)
     }
 }
 
@@ -334,15 +341,16 @@ fn keep_in(
     whole &= all;
     // The version before may be the only place the missing files are in.
     let saved = store(mailbox, &built, out.replaces.as_ref().filter(|_| whole && !window_open))?;
-    if let Some(copy) = copy
-        && saved.uid != 0
+    let mut copy = copy.cloned();
+    if saved.uid != 0
+        && let Some(old) = copy.take()
     {
-        let _ = mailbox.discard_draft(copy);
+        let _ = mailbox.discard_draft(&old);
     }
     Ok(if whole {
-        Held { draft: moved_on(draft, &saved, count), saved: Saved::Yes, copy: None }
+        Held { draft: moved_on(draft, &saved, count), saved: Saved::Yes, copy }
     } else {
-        let copy = if saved.uid != 0 { Some(saved) } else { copy.cloned() };
+        let copy = if saved.uid != 0 { Some(saved) } else { copy };
         Held { draft: draft.clone(), saved: Saved::WithoutFiles, copy }
     })
 }

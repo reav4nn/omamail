@@ -365,11 +365,24 @@ pub fn find_code(subject: &str, raw: &[u8]) -> Option<String> {
     otp::find_code(subject, &text).or_else(|| otp::find_code(subject, &join_digits(&text)))
 }
 
-/// Puts a code together whose digits have a table cell each: "4 8 3 9".
+/// Puts a code together whose digits have a table cell or a line each:
+/// "4 8 3 - 9 2 0". Nothing else may be on the line, and digits that count
+/// up, "1 2 3 4 5", are a scale.
 fn join_digits(text: &str) -> String {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let digit = |w: &&str| w.len() == 1 && w.as_bytes()[0].is_ascii_digit();
-    words.chunk_by(|a, b| digit(a) && digit(b)).map(|run| run.concat()).collect::<Vec<_>>().join(" ")
+    let single = |line: &str| line.len() == 1 && line.as_bytes()[0].is_ascii_digit();
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines
+        .chunk_by(|a, b| single(a) && single(b))
+        .map(|run| {
+            let words: Vec<&str> = run.iter().flat_map(|l| l.split(' ')).collect();
+            let digits: Vec<u8> = words.iter().filter(|w| single(w)).map(|w| w.as_bytes()[0]).collect();
+            let code = digits.len() > 1
+                && words.iter().all(|w| single(w) || *w == "-")
+                && !digits.windows(2).all(|d| d[1] == d[0] + 1);
+            if code { String::from_utf8_lossy(&digits).into_owned() } else { run.join("\n") }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn body_text(msg: &Message) -> String {
@@ -672,6 +685,13 @@ JVBERi0=\r\n\
         assert_eq!(code("<p>No code here</p>"), None);
         assert_eq!(code("<p>Your order is confirmed</p><table><tr><td>2</td><td>500</td></tr></table>"), None);
         assert_eq!(code("<p>Confirm: 1 2 3</p>"), None);
+        let own_cells = |digits: &str| digits.chars().map(|d| format!("<td>{d}</td>")).collect::<String>();
+        let table = |digits: &str, after: &str| format!("<p>Your code is:</p><table><tr>{}</tr></table>{after}", own_cells(digits));
+        assert_eq!(code(&table("483920", "<p>5 minutes left</p>")).as_deref(), Some("483920"));
+        assert_eq!(code(&table("483-920", "")).as_deref(), Some("483920"));
+        assert_eq!(code("<p>Your code is:</p><div>4</div><div>8</div><div>3</div><div>9</div>").as_deref(), Some("4839"));
+        // A scale to rate something on is no code.
+        assert_eq!(code(&table("12345", "")), None);
     }
 
     #[test]

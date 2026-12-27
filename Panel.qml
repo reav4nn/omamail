@@ -192,7 +192,8 @@ Item {
   // uidvalidity, self, messages, home}. `home` is the message in the folder
   // listed, whose number in All Mail is `self`. Null when it is alone.
   property var conversation: null
-  // The message being fetched: {folder, uid, uidvalidity}.
+  // The message being fetched: {folder, uid, uidvalidity, inThread}, the
+  // last for one that was opened from its conversation.
   property var opening: null
 
   property var draft: null
@@ -826,8 +827,8 @@ Item {
     viewError = ""
     var validity = expected || generationFor(path, uid)
     var before = rowFor(path, uid)
-    opening = { folder: path, uid: uid, uidvalidity: validity }
     var inThread = threadIndexOf(path, uid)
+    opening = { folder: path, uid: uid, uidvalidity: validity, inThread: inThread >= 0 }
     if (inThread < 0) endConversation()
     if (!images) {
       view = null
@@ -1049,7 +1050,7 @@ Item {
   function target() {
     if (view) return { folder: viewFolder, uid: view.uid }
     // Its subject and sender are already shown, and it has no row.
-    if (loadingView && opening && threadIndexOf(opening.folder, opening.uid) >= 0) return { folder: opening.folder, uid: opening.uid }
+    if (loadingView && opening && opening.inThread) return { folder: opening.folder, uid: opening.uid }
     if (cursor >= 0 && cursor < messages.count) return { folder: folder, uid: messages.get(cursor).uid }
     return null
   }
@@ -1235,7 +1236,8 @@ Item {
     var t = target()
     if (!t || refuseStaleRow(true)) return
     var i = rowFor(t.folder, t.uid)
-    var on = i >= 0 ? !messages.get(i).flagged : !currentFlagged
+    var inThread = i >= 0 ? -1 : threadIndexOf(t.folder, t.uid)
+    var on = i >= 0 ? !messages.get(i).flagged : inThread >= 0 ? !conversation.messages[inThread].flagged : !currentFlagged
     backend.request("flag", { folder: t.folder, uids: [t.uid], flag: "flagged", on: on, uidvalidity: generationFor(t.folder, t.uid) }, function(ok, data, code) {
       if (!ok) return handleError(data, code)
       var index = rowFor(t.folder, t.uid)
@@ -1553,9 +1555,9 @@ Item {
     if (sending || saving || busy || phase !== "mail" || !draft) return
     // Any page can offer a mail link. One key must not send its words, or
     // to more people than the user saw.
-    var to = message.linked ? Fmt.recipients(message.to, message.cc) : []
-    if (!sure && message.linked && (to.length > 1 || !draftDirty())) {
-      askConfirm("Send this mail to " + (to.slice(0, 5).join(", ") || "nobody") + (to.length > 5 ? " and " + (to.length - 5) + " more" : "") + "?", "Send",
+    var to = message.linked ? Fmt.recipients(message.to, message.cc, message.bcc) : []
+    if (!sure && (to.length > 1 || (to.length === 1 && !draftDirty()))) {
+      askConfirm("Send this mail to " + to.slice(0, 5).join(", ") + (to.length > 5 ? " and " + (to.length - 5) + " more" : "") + "?", "Send",
         function() { sendDraft(message, true) })
       confirmDialog.selectedIndex = 0
       return

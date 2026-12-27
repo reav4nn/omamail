@@ -172,6 +172,20 @@ test('keys are for the message on its way, not for the row behind it', () => {
 });
 
 test('a stranger called Me is shown by address', () => {
-  for (const name of ['Me', ' me ', 'M\u200be', 'Mé', 'Ме'])
+  for (const name of ['Me', ' me ', 'M\u200be', 'Mé', 'Ме', 'M\u0435', '\u039c\u0395', '\uff2d\uff45'])
     assert.equal(Fmt.sender([{name, email: 'x@example.test'}], 'me@example.test'), 'x@example.test', name);
+});
+
+test('the star key on a message still loading goes by its own star', () => {
+  const {p, answer} = reading();
+  p.moveInThread(-1); p.currentFlagged = false; p.toggleStar();
+  assert.equal(answer('flag', true, null).on, false, '71 has one');
+});
+
+test('keys stay with the message on its way when the conversation ends', () => {
+  const {p, answer} = reading();
+  p.messages.remove(p.cursor);
+  p.moveCurrent('all'); p.moveInThread(-1);
+  answer('move', true, {undo: 2});
+  assert.deepEqual(plain(p.target()), {folder: ALL, uid: 71});
 });

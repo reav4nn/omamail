@@ -29,7 +29,7 @@ import traceback
 
 from loopback_tls import make_certs, server_context
 
-ME, ACCOUNT = 'me@example.test', 'a' * 32
+ME, ACCOUNT, OTHER = 'me@example.test', 'a' * 32, 'b' * 32
 INBOX, STARRED, SENT, DRAFTS, ALL, SPAM, TRASH = (
     'INBOX', '[Gmail]/Starred', '[Gmail]/Sent Mail', '[Gmail]/Drafts', '[Gmail]/All Mail', '[Gmail]/Spam', '[Gmail]/Trash')
 ATTRS = {STARRED: '\\Flagged', SENT: '\\Sent', DRAFTS: '\\Drafts', ALL: '\\All', SPAM: '\\Junk', TRASH: '\\Trash'}
@@ -681,6 +681,17 @@ def a_copy_without_the_files_makes_way_for_the_next(desk):
     os.kill(desk.backend(), signal.SIGTERM)
     desk.wait('the backend to leave', lambda: not (desk.root / 'run/omamail/panel.sock').exists())
     assert subjects(desk) == ['Pläne', 'Third']
+
+
+def a_copy_goes_with_its_mail_after_a_switch_of_accounts(desk):
+    path = desk.root / 'config/omamail/config.json'
+    config = json.loads(path.read_text())
+    config['accounts'].append(dict(config['accounts'][0], id=OTHER, email='other@example.test'))
+    path.write_text(json.dumps(config))
+    _, w = saved_without_its_files(desk)
+    w.session = w.ok('select', account=OTHER)['session']
+    w.ok('hold', draft=None, composer='one')
+    desk.wait('the copy to leave', lambda: subjects(desk) == ['Pläne'])
 
 
 def a_file_gone_from_the_disk_stays_in_the_version_before(desk):

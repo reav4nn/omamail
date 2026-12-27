@@ -45,6 +45,9 @@ test('a mail that came from a link is not sent by one key', () => {
   // More than the one the user clicked on is always named.
   ({p, cmds} = sent('mailto:ann@example.test,spy@example.test', c => { c.bodyArea.text = 'Hello'; }));
   assert.deepEqual(cmds(), []); assert.equal(p.confirmDialog.message, 'Send this mail to ann@example.test, spy@example.test?');
+  ({p} = sent('mailto:?subject=x', c => { c.toField.text = 'ann@example.test'; c.bccField.text = 'bo@example.test'; }));
+  assert.equal(p.confirmDialog.message, 'Send this mail to ann@example.test, bo@example.test?');
+  ({cmds} = sent('mailto:?subject=x')); assert.deepEqual(cmds(), ['send'], 'the backend says that nobody is named');
 });
 
 test('a link in a mail opens the composer with all of it', () => {
