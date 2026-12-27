@@ -52,6 +52,7 @@ version = "$version"
 edition = "2024"
 EOF
   cp "$repo_root/share/omamail.desktop" \
+    "$repo_root/share/omamail-mailto.desktop" \
     "$repo_root/share/omamail.svg" \
     "$repo_root/share/omamail-watch.service" \
     "$repo_root/share/omamail-update-check.service" \
@@ -152,6 +153,10 @@ HOME="$t/home" PATH="$t/stub:$sys_bin" "$plugin/install.sh" >"$t/out" 2>"$t/err"
   || fail "t1 prebuilt install exited non-zero: $(cat "$t/err")"
 [[ -x "$t/home/.local/lib/omamail/omamail" ]] || fail "t1 binary not installed"
 cmp -s "$t/payload" "$t/home/.local/lib/omamail/omamail" || fail "t1 installed binary differs"
+mailto="$t/home/.local/share/applications/omamail-mailto.desktop"
+grep -qxF "Exec=\"$t/home/.local/lib/omamail/omamail\" compose %u" "$mailto" || fail "t1 mail link handler does not run the backend"
+grep -qxF "MimeType=x-scheme-handler/mailto;" "$mailto" || fail "t1 mail link handler takes no mail links"
+[[ ! -e "$t/home/.config/mimeapps.list" ]] || fail "t1 changed the default mail program"
 ok "prebuilt download verifies checksum and installs without cargo"
 
 # 2. Checksum mismatch hard-fails without source fallback

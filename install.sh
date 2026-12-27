@@ -5,6 +5,8 @@
 #             It lives outside the git checkout, so `omarchy plugin update` can
 #             never swap in a binary; only an install run changes it.
 #   launcher  ~/.local/share/applications/omamail.desktop + icon
+#   links     ~/.local/share/applications/omamail-mailto.desktop, so mail links
+#             can be opened with Omamail (it does not make itself the default)
 #   service   ~/.config/systemd/user/omamail-watch.service (new-mail notifications)
 #   timer     ~/.config/systemd/user/omamail-update-check.{service,timer}: a
 #             daily check that notifies when the plugin has updates. It only
@@ -156,6 +158,13 @@ if (( is_dev_checkout )); then
 fi
 
 install -Dm644 "$root/share/omamail.desktop" "$HOME/.local/share/applications/omamail.desktop"
+# Offered for mail links; which program opens them stays your choice. Desktop
+# entries know no ~, so the backend's full path is filled in here.
+mailto_entry="$(<"$root/share/omamail-mailto.desktop")"
+printf '%s\n' "${mailto_entry//@HOME@/"$HOME"}" > "$HOME/.local/share/applications/omamail-mailto.desktop"
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q "$HOME/.local/share/applications" || true
+fi
 install -Dm644 "$root/share/omamail.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/omamail.svg"
 install -Dm644 "$root/share/omamail-watch.service" "$HOME/.config/systemd/user/omamail-watch.service"
 install -Dm644 "$root/share/omamail-update-check.service" "$HOME/.config/systemd/user/omamail-update-check.service"

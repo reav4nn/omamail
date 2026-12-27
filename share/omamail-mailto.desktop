@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Omamail
+Comment=Write a mail to the address in a mail link
+Exec="@HOME@/.local/lib/omamail/omamail" compose %u
+Icon=omamail
+MimeType=x-scheme-handler/mailto;
+NoDisplay=true
+Terminal=false
