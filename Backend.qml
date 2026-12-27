@@ -15,10 +15,12 @@ Item {
   signal ready()
 
   signal changed(string folder)
-  // The next reply waits on a fresh sign-in to Gmail.
+  // The next reply waits on a fresh sign-in to the mail server.
   signal stage(string name)
   // A message on its way when its window closed could not be sent.
   signal unsent()
+  // A message went out, but no copy of it could be kept in Sent.
+  signal unfiled(string message)
   signal failed(string message)
 
   function request(cmd, args, callback) {
@@ -54,6 +56,7 @@ Item {
       return
     }
     if (msg.event === "unsent") return root.unsent()
+    if (msg.event === "unfiled") return root.unfiled(msg.error || "Unknown error")
     var cb = callbacks[msg.id]
     if (!cb) return
     delete callbacks[msg.id]

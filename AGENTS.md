@@ -1,6 +1,7 @@
 # AGENTS.md
 
-Omamail: a Gmail client plugin for the Omarchy shell. QML panel
+Omamail: a mail client plugin for the Omarchy shell, for Gmail and other
+IMAP services (`Providers.js`). QML panel
 (`Panel.qml`, `components/`) talking JSON lines to a Rust backend
 (`backend/`), plus a `omamail watch` user service for notifications.
 
@@ -11,7 +12,7 @@ cd backend && cargo test --locked && cargo clippy --locked   # before every comm
 cargo test --locked --features demo                          # if demo.rs or server.rs changed
 bash tests/install-script.sh                                 # offline install.sh checks
 node --test tests/*.mjs                                      # QML functions, without a window
-python3 tests/loopback-imap.py backend/target/debug/omamail  # against local mail servers; also loopback-gmail.py
+python3 tests/loopback-imap.py backend/target/debug/omamail  # against local mail servers; also loopback-gmail.py, loopback-other.py
 ./install.sh             # install backend (source in dev checkouts), units, and plugin files
 omarchy restart shell    # reload QML
 tools/make-preview.sh    # regenerate preview.png from the `demo` build (switches themes, restores them)
@@ -83,6 +84,9 @@ there: `omarchy plugin update` may `git reset --hard` it.
   the tag assertion.
 - **Gmail is the latency floor:** it announces new mail over IMAP 10–50 s
   after delivery (measured; Thunderbird is the same). Don't chase 1–2 s.
+- **Gmail and the others differ.** What only Gmail does (labels, All Mail,
+  `X-GM-*`, its own Sent copy) sits behind `is_gmail()` in `mailbox.rs`; the
+  rest must work on a plain IMAP server. Run both loopback tests.
 - Tests must not need a real account or Internet access.
 - **Review every change before committing:** run `/code-review` and
   `/security-review` on the diff (other agents: an equivalent independent

@@ -780,7 +780,7 @@ fn watch_account(entry: Entry) -> i32 {
         let result = check(&mut mailbox, &mut state, &email).and_then(|_| {
             logged_in = true;
             auth_failures = 0;
-            mailbox.idle(IDLE_TIMEOUT)
+            mailbox.idle(IDLE_TIMEOUT, |wait| liveness::sleep(wait, kicks))
         });
         match result {
             Ok(_) => {
@@ -788,17 +788,17 @@ fn watch_account(entry: Entry) -> i32 {
                     liveness::sleep(wait, kicks);
                 }
             }
-            Err(MailError::Auth) if !logged_in || auth_failures >= AUTH_RETRIES => {
-                eprintln!("omamail watch: Gmail rejected the stored app password");
+            Err(MailError::Auth(_)) if !logged_in || auth_failures >= AUTH_RETRIES => {
+                eprintln!("omamail watch: {} rejected the stored password", account.service());
                 return 3;
             }
             // It worked before: more likely a passing refusal (throttling, a
             // security check) than a revoked password. Retry slowly, with the
             // password as the keyring has it now.
-            Err(MailError::Auth) => {
+            Err(MailError::Auth(_)) => {
                 auth_failures += 1;
                 let wait = AUTH_RETRY_FIRST.saturating_mul(1 << (auth_failures - 1).min(3)).min(AUTH_RETRY_MAX);
-                eprintln!("omamail watch: Gmail refused the login; retrying in {} min", wait.as_secs() / 60);
+                eprintln!("omamail watch: {} refused the login; retrying in {} min", account.service(), wait.as_secs() / 60);
                 // Not cut short by network changes: refused logins must stay rare.
                 std::thread::sleep(wait);
                 if let Ok(Some(password)) = secret::lookup(&email) {

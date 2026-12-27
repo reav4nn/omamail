@@ -92,7 +92,7 @@ Item {
               textFormat: Text.PlainText
               width: parent.width
               wrapMode: Text.WordWrap
-              text: "A light, keyboard-driven Gmail client for the Omarchy shell."
+              text: "A light, keyboard-driven mail client for the Omarchy shell."
               color: Qt.darker(Commons.Color.foreground, 1.4)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption

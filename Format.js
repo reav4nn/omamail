@@ -187,9 +187,10 @@ function matchFolders(folders, query) {
   return found.map(function(f) { return f.folder })
 }
 
-// Where mail can be filed: the inbox and the user's own labels.
+// Where mail can be filed: the inbox, the archive of a service that has one
+// as a folder, and the user's own labels.
 function labels(folders, except) {
-  return folders.filter(function(f) { return (!f.role || f.role === "inbox") && f.path !== except })
+  return folders.filter(function(f) { return (!f.role || f.role === "inbox" || f.role === "archive") && f.path !== except })
 }
 
 // ---- reading settings ------------------------------------------------------

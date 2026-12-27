@@ -9,9 +9,10 @@ import qs.Commons as Commons
 import qs.Ui
 import "Format.js" as Fmt
 import "Keys.js" as KeyTable
+import "Providers.js" as Providers
 import "components"
 
-// Omamail: a three-pane Gmail window hosted by omarchy-shell as a panel
+// Omamail: a three-pane mail window hosted by omarchy-shell as a panel
 // plugin. The shell loads this file on summon and unloads it on hide, so
 // nothing (window, backend process, IMAP connections) lingers while closed.
 Item {
@@ -110,6 +111,7 @@ Item {
     onChanged: function(folder) { mailApp.onServerChange(folder) }
     onStage: function(name) { if (mailApp.loadingList || mailApp.loadingView) mailApp.syncStage = name }
     onUnsent: mailApp.onUnsent()
+    onUnfiled: function(message) { mailApp.flash("Sent, but no copy could be kept in Sent: " + message) }
     onReady: mailApp.start()
     onFailed: function(message) {
       mailApp.busy = false
@@ -129,6 +131,7 @@ Item {
   property string email: ""
   property var accounts: []
   property string accountId: ""
+  readonly property string serviceName: Providers.serviceName(accounts.find(function(a) { return a.id === accountId }))
   property bool configured: false
   property string loginAddress: ""
   property string signInError: ""
@@ -436,8 +439,8 @@ Item {
     else run()
   }
 
-  function signIn(address, password) {
-    changeAccount("login", {email: address, password: password}, !!draft && draft.owner !== (accounts.find(function(a) {
+  function signIn(address, password, server) {
+    changeAccount("login", {email: address, password: password, server: server}, !!draft && draft.owner !== (accounts.find(function(a) {
       return a.email.toLowerCase() === address.trim().toLowerCase()
     }) || {}).id)
   }
@@ -1158,6 +1161,8 @@ Item {
     var done = label ? (data && data.copied ? "Added" : "Moved") + what + " to " + label.name
       : role === "trash" ? "Moved" + what + " to Trash" : role === "all" ? "Archived" + what
       : role === "junk" ? "Reported" + what + " as spam" : "Moved" + what + " to Inbox"
+    // The first one archived may need a folder for it.
+    if (data && data.made) loadFolders()
     var undo = data && data.undo ? data.undo : 0
     flash(undo ? done + " · z to undo" : done, undo)
   }
@@ -1502,7 +1507,7 @@ Item {
     backend.request("hold", { draft: held, composer: draft.composer }, done)
   }
 
-  // Saves the draft to Gmail's Drafts. finish: and closes the composer.
+  // Saves the draft to the account's Drafts. finish: and closes the composer.
   // then(), when given, runs after that. Neither happens when more was typed
   // meanwhile. failed(error) runs when it could not be saved.
   function saveDraft(finish, then, failed) {

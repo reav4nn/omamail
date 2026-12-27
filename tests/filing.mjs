@@ -22,6 +22,21 @@ test('mail can go to the inbox and to labels only', () => {
   assert.deepEqual(plain(Fmt.labels(FOLDERS, 'Projects')).map(f => f.name), ['Inbox', 'Work/Projects', 'Səyahət']);
 });
 
+test('outside Gmail mail can go to the archive too', () => {
+  const folders = [{path: 'INBOX', name: 'Inbox', role: 'inbox'}, {path: 'Archive', name: 'Archive', role: 'archive'}, {path: 'Trash', name: 'Trash', role: 'trash'}];
+  assert.deepEqual(plain(Fmt.labels(folders, 'INBOX')).map(f => f.name), ['Archive']);
+});
+
+test('a folder made for the move joins the list', () => {
+  const {p, answer, cmds} = panel();
+  p.moveCurrent('all');
+  assert.deepEqual(answer('move', true, {undo: 4, copied: false, made: true}).to, 'all');
+  assert.equal(p.status, 'Archived · z to undo'); assert.ok(cmds().includes('folders'));
+  p.marked = [10]; p.moveCurrent('all');
+  answer('folders', true, p.folders); answer('move', true, {undo: 5, copied: false, made: false});
+  assert.ok(!cmds().includes('folders'));
+});
+
 test('v moves the message to the chosen label, with undo', () => {
   const {p, answer} = panel();
   p.openPicker('move');

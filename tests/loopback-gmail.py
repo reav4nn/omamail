@@ -884,8 +884,8 @@ SCENARIOS = [f for f in list(globals().values()) if callable(f) and getattr(f, '
              and f.__code__.co_argcount == 1 and f.__module__ == __name__]
 
 
-def main(binary, names):
-    chosen = [f for f in SCENARIOS if not names or f.__name__ in names]
+def main(binary, names, scenarios=SCENARIOS, make_desk=Desk):
+    chosen = [f for f in scenarios if not names or f.__name__ in names]
     with tempfile.TemporaryDirectory(prefix='omamail-gmail-') as directory:
         root = Path(directory)
         (root / 'certs').mkdir()
@@ -894,7 +894,7 @@ def main(binary, names):
         def attempt(scenario):
             home = root / str(chosen.index(scenario))
             home.mkdir()
-            desk = Desk(home, binary, root / 'certs')
+            desk = make_desk(home, binary, root / 'certs')
             # An answer that never comes ends the scenario, not the run.
             watchdog = threading.Timer(LIMIT, lambda: [w.process.kill() for w in desk.windows])
             watchdog.daemon = True

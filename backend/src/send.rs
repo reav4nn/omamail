@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
 
-/// Gmail rejects messages over 25 MB; base64 adds about a third.
+/// Gmail rejects messages over 25 MB, iCloud over 27; base64 adds about a third.
 const MAX_ATTACHMENT_BYTES: u64 = 18 * 1024 * 1024;
 
 #[derive(Default, Deserialize)]
@@ -35,7 +35,7 @@ pub struct Outgoing {
     pub replaces: Option<DraftRef>,
 }
 
-/// A draft in Gmail's Drafts folder.
+/// A draft in the Drafts folder.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct DraftRef {
@@ -44,7 +44,7 @@ pub struct DraftRef {
     pub uidvalidity: u32,
 }
 
-/// A draft ready to be stored, and the Message-ID to find it by afterwards.
+/// A message ready to be stored, and the Message-ID to find it by afterwards.
 pub struct BuiltDraft {
     pub raw: Vec<u8>,
     pub message_id: String,
@@ -114,37 +114,60 @@ fn single_line(value: &str, field: &str) -> Result<String, String> {
     Ok(value.trim().to_string())
 }
 
+fn transport(account: &Account, password: &str, timeout: Duration) -> Result<SmtpTransport, String> {
+    crate::tls::install_default_provider();
+    let tls = TlsParameters::builder(account.smtp_host.clone())
+        .set_min_tls_version(if account.tls12 { TlsVersion::Tlsv12 } else { TlsVersion::Tlsv13 })
+        .build_rustls()
+        .map_err(|e| e.to_string())?;
+    Ok(SmtpTransport::builder_dangerous(&account.smtp_host)
+        .port(account.smtp_port)
+        // Required: a server that offers no TLS gets neither password nor mail.
+        .tls(if account.smtp_starttls { Tls::Required(tls) } else { Tls::Wrapper(tls) })
+        .credentials(Credentials::new(account.login().to_string(), password.to_string()))
+        .timeout(Some(timeout))
+        .build())
+}
+
+fn refused(account: &Account, error: &lettre::transport::smtp::Error, what: &str) -> String {
+    if error.is_permanent() && error.to_string().contains("535") {
+        let by = if account.service() == "Gmail" { "Gmail" } else { &account.smtp_host };
+        format!("{by} rejected the password")
+    } else {
+        format!("{what}: {error}")
+    }
+}
+
+/// Signs in to the SMTP server and leaves, so that a mistake in its settings
+/// shows at sign-in and not with the first mail.
+pub fn check(account: &Account, password: &str) -> Result<(), String> {
+    match transport(account, password, Duration::from_secs(20))?.test_connection() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("{} does not answer", account.smtp_host)),
+        Err(e) => Err(refused(account, &e, &format!("Could not connect to {}", account.smtp_host))),
+    }
+}
+
+/// Sends a mail and returns it as it is to be kept in Sent, for the servers
+/// that do not do that by themselves.
 pub fn send(
     account: &Account,
     password: &str,
     out: &Outgoing,
     forwarded: Forwarded,
-) -> Result<(), String> {
-    let message = build_message(account, out, forwarded)?;
-    // Gmail stores a copy in Sent by itself, so nothing is appended over IMAP.
-    crate::tls::install_default_provider();
-    let tls = TlsParameters::builder(account.smtp_host.clone())
-        .set_min_tls_version(TlsVersion::Tlsv13)
-        .build_rustls()
-        .map_err(|e| e.to_string())?;
-    let transport = SmtpTransport::builder_dangerous(&account.smtp_host)
-        .port(account.smtp_port)
-        .tls(Tls::Wrapper(tls))
-        .credentials(Credentials::new(account.email.clone(), password.to_string()))
-        .timeout(Some(Duration::from_secs(60)))
-        .build();
-    transport.send(&message).map_err(|e| {
-        if e.is_permanent() && e.to_string().contains("535") {
-            "Gmail rejected the app password".to_string()
-        } else {
-            format!("Sending failed: {e}")
-        }
-    })?;
-    Ok(())
-}
-
-fn build_message(account: &Account, out: &Outgoing, forwarded: Forwarded) -> Result<Message, String> {
-    assemble(account, out, forwarded, message_id(&account.email), false)
+) -> Result<BuiltDraft, String> {
+    let message_id = message_id(&account.email);
+    let message = assemble(account, out, forwarded, message_id.clone(), false)?;
+    transport(account, password, Duration::from_secs(60))?
+        .send(&message)
+        .map_err(|e| refused(account, &e, "Sending failed"))?;
+    let mut raw = message.formatted();
+    // What was sent does not name them; one's own copy does.
+    let hidden: Vec<String> = parse_recipients(&out.bcc)?.into_iter().map(|m| m.email.to_string()).collect();
+    if !hidden.is_empty() {
+        raw.splice(0..0, format!("Bcc: {}\r\n", hidden.join(",\r\n ")).into_bytes());
+    }
+    Ok(BuiltDraft { raw, message_id })
 }
 
 /// The mail as a draft: it may have no recipient yet, and it keeps its Bcc
@@ -248,7 +271,7 @@ fn assemble(account: &Account, out: &Outgoing, forwarded: Forwarded, message_id:
         }
         total += meta.len();
         if total > MAX_ATTACHMENT_BYTES {
-            return Err("Attachments are too large for Gmail (about 18 MB in total)".into());
+            return Err("Attachments are too large (about 18 MB in total)".into());
         }
         let bytes = std::fs::read(path).map_err(|e| format!("{file}: {e}"))?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "attachment".into());
@@ -257,7 +280,7 @@ fn assemble(account: &Account, out: &Outgoing, forwarded: Forwarded, message_id:
         attachments.push(Attachment::new(name).body(bytes, ct));
     }
     if total > MAX_ATTACHMENT_BYTES {
-        return Err("Attachments are too large for Gmail (about 18 MB in total)".into());
+        return Err("Attachments are too large (about 18 MB in total)".into());
     }
 
     let text = SinglePart::plain(out.body.clone());
@@ -278,6 +301,10 @@ fn assemble(account: &Account, out: &Outgoing, forwarded: Forwarded, message_id:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_message(account: &Account, out: &Outgoing, forwarded: Forwarded) -> Result<Message, String> {
+        assemble(account, out, forwarded, message_id(&account.email), false)
+    }
 
     #[test]
     fn new_replies_and_forwards_use_the_originating_envelope_and_from() {
@@ -461,15 +488,13 @@ mod tests {
     }
 
     #[test]
-    fn smtp_tls_parameters_require_tls13_and_mail_provider() {
-        crate::tls::install_default_provider();
+    fn smtp_uses_the_mail_provider_for_every_kind_of_account() {
+        let mut account = Account::gmail("me@example.test");
+        for (tls12, smtp_starttls) in [(false, false), (true, false), (false, true), (true, true)] {
+            (account.tls12, account.smtp_starttls) = (tls12, smtp_starttls);
+            assert!(transport(&account, "secret", Duration::from_secs(1)).is_ok());
+        }
         let provider = rustls::crypto::CryptoProvider::get_default().expect("default provider");
-        assert_eq!(provider.cipher_suites.len(), 2);
-        assert!(
-            TlsParameters::builder("smtp.gmail.com".into())
-                .set_min_tls_version(TlsVersion::Tlsv13)
-                .build_rustls()
-                .is_ok()
-        );
+        assert_eq!(provider.cipher_suites, crate::tls::mail_provider().cipher_suites);
     }
 }

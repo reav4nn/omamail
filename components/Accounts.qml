@@ -4,6 +4,7 @@ import QtQuick
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "../Providers.js" as Providers
 
 Item {
   id: root
@@ -16,7 +17,7 @@ Item {
     spacing: Style.space(12)
 
     Text {
-      text: "Gmail accounts"
+      text: "Accounts"
       color: Commons.Color.foreground
       font.family: Style.font.family
       font.pixelSize: Style.font.display
@@ -38,7 +39,7 @@ Item {
           leftAlign: true
           bordered: row.modelData.id === root.app.accountId
           text: row.modelData.email
-          tooltipText: "Open " + row.modelData.email
+          tooltipText: "Open " + row.modelData.email + " · " + Providers.serviceName(row.modelData)
           onClicked: {
             if (row.modelData.id === root.app.accountId && root.app.configured) root.app.backToMailbox()
             else root.app.changeAccount("select", {account: row.modelData.id}, true)

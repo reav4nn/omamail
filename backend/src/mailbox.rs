@@ -32,9 +32,22 @@ const PREVIEW_TIMEOUT: Duration = Duration::from_secs(5);
 const PREFETCH_SIZES_BYTES: usize = 64 * 1024;
 const PREFETCH_OVERHEAD: usize = 64 * 1024;
 
+/// How often to look for new mail where the server cannot tell (no IDLE).
+const POLL_EVERY: Duration = Duration::from_secs(60);
+
 /// Sidebar order. Gmail marks its system folders with RFC 6154 special-use
 /// attributes; INBOX is matched by name.
-const ROLE_ORDER: [&str; 7] = ["inbox", "flagged", "sent", "drafts", "all", "junk", "trash"];
+const ROLE_ORDER: [&str; 8] = ["inbox", "flagged", "sent", "drafts", "all", "archive", "junk", "trash"];
+
+/// What these folders are called where the server does not mark them, the
+/// likeliest name first. The first one is also the name they are made with.
+const ROLE_NAMES: [(&str, &[&str]); 5] = [
+    ("sent", &["Sent", "Sent Messages", "Sent Items", "Sent Mail", "Отправленные", "Gesendet", "Gönderilmiş Öğeler", "Göndərilənlər"]),
+    ("drafts", &["Drafts", "Draft", "Черновики", "Entwürfe", "Taslaklar", "Qaralamalar"]),
+    ("archive", &["Archive", "Archives", "Архив", "Archiv", "Arşiv", "Arxiv"]),
+    ("junk", &["Junk", "Spam", "Junk E-mail", "Junk Email", "Bulk", "Bulk Mail", "Спам", "Spamverdacht", "Gereksiz"]),
+    ("trash", &["Trash", "Deleted Messages", "Deleted Items", "Bin", "Корзина", "Papierkorb", "Çöp Kutusu", "Zibil qutusu"]),
+];
 
 #[derive(Clone, Copy)]
 struct ReadBudget {
@@ -255,7 +268,8 @@ impl imap::extensions::idle::SetReadTimeout for Stream {
 
 #[derive(Debug)]
 pub enum MailError {
-    Auth,
+    /// The sign-in was refused, with what to tell the user.
+    Auth(String),
     /// No connection could be made at all (name lookup, TCP connect): the
     /// request never reached the server.
     Offline(String),
@@ -267,9 +281,7 @@ pub enum MailError {
 impl fmt::Display for MailError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MailError::Auth => f.write_str(
-                "Gmail rejected the login. Check the address and that you used a 16-character app password.",
-            ),
+            MailError::Auth(e) => f.write_str(e),
             MailError::Offline(e) | MailError::Network(e) => write!(f, "Network error: {e}"),
             MailError::Server(e) => write!(f, "Server error: {e}"),
             MailError::Gone => f.write_str("The message no longer exists on the server."),
@@ -600,6 +612,8 @@ pub struct Mailbox {
     selected: Option<String>,
     capabilities: HashSet<String>,
     folders: Option<Vec<Folder>>,
+    /// What stands between the names in a folder's path.
+    delimiter: String,
     uidvalidity: u32,
     /// Per-folder sender/subject index for substring search (see `search`).
     indexes: HashMap<String, HeaderIndex>,
@@ -639,6 +653,7 @@ impl Mailbox {
             selected: None,
             capabilities: HashSet::new(),
             folders: None,
+            delimiter: "/".into(),
             uidvalidity: 0,
             indexes: HashMap::new(),
             exists: 0,
@@ -728,7 +743,7 @@ impl Mailbox {
             Some(tls) => Arc::clone(tls),
             None => {
                 // Loads the system CA bundle: once per process is enough.
-                let tls = crate::tls::mail_client_config()
+                let tls = crate::tls::mail_client_config(self.account.tls12)
                     .map_err(|e| MailError::Network(e.to_string()))?;
                 self.tls = Some(Arc::clone(&tls));
                 tls
@@ -739,8 +754,14 @@ impl Mailbox {
             .to_owned();
         let mut conn =
             ClientConnection::new(tls, server_name).map_err(|e| MailError::Network(e.to_string()))?;
-        conn.complete_io(&mut tcp)
-            .map_err(|e| MailError::Network(e.to_string()))?;
+        conn.complete_io(&mut tcp).map_err(|e| {
+            MailError::Network(if e.to_string().contains("InvalidContentType") {
+                // A greeting in plain text, as on port 143.
+                format!("{host} does not use TLS on port {}. The port for IMAP over TLS is usually 993.", self.account.imap_port)
+            } else {
+                e.to_string()
+            })
+        })?;
         if conn.is_handshaking() {
             return Err(MailError::Network("TLS handshake timed out".into()));
         }
@@ -761,18 +782,23 @@ impl Mailbox {
         });
         client.read_greeting()?;
         let mut session = client
-            .login(&self.account.email, &self.password)
-            .map_err(|(e, _)| match e {
-                imap::Error::No(msg) | imap::Error::Bad(msg) if is_auth_failure(&msg) => {
-                    MailError::Auth
+            .login(self.account.imap_login(), &self.password)
+            .map_err(|(e, _)| match (e, self.account.service()) {
+                (imap::Error::No(msg) | imap::Error::Bad(msg), "Gmail") if is_auth_failure(&msg) => MailError::Auth(
+                    "Gmail rejected the login. Check the address and that you used a 16-character app password.".into(),
+                ),
+                // Others say what is missing: an app password, IMAP access.
+                (imap::Error::No(msg), service) if service != "Gmail" && !is_passing(&msg) => {
+                    let words = display_text(without_code(&msg));
+                    MailError::Auth(format!("{service} rejected the login: {}", words.chars().take(200).collect::<String>()))
                 }
-                other => MailError::from(other),
+                (other, _) => MailError::from(other),
             })?;
         // The server's capabilities do not change between connections; asking
         // once saves a round trip on every reconnect.
         if !self.capabilities_known {
             let caps = session.capabilities()?;
-            self.capabilities = ["MOVE", "UIDPLUS", "X-GM-EXT-1", "LITERAL+", "LITERAL-"]
+            self.capabilities = ["MOVE", "UIDPLUS", "X-GM-EXT-1", "LITERAL+", "LITERAL-", "IDLE"]
                 .into_iter()
                 .filter(|c| caps.has_str(c))
                 .map(String::from)
@@ -884,6 +910,15 @@ impl Mailbox {
         self.capabilities.contains(name)
     }
 
+    /// Whether folders are Gmail's labels: one message can be in several,
+    /// and is in All Mail as well.
+    pub fn is_gmail(&mut self) -> MailResult<bool> {
+        if !self.capabilities_known {
+            self.run(|_| Ok(()))?;
+        }
+        Ok(self.has_capability("X-GM-EXT-1"))
+    }
+
     /// Runs `op`, reconnecting once if the server dropped the connection.
     fn run<T>(&mut self, mut op: impl FnMut(&mut Self) -> MailResult<T>) -> MailResult<T> {
         if self.session.is_none() {
@@ -914,6 +949,8 @@ impl Mailbox {
 
     pub fn folders(&mut self, with_counts: bool) -> MailResult<Vec<Folder>> {
         self.run(|mb| {
+            let gmail = mb.has_capability("X-GM-EXT-1");
+            let mut delimiter = "/".to_string();
             let names = mb.session()?.list(Some(""), Some("*"))?;
             let mut found: Vec<Folder> = Vec::new();
             for n in names.iter() {
@@ -941,6 +978,7 @@ impl Mailbox {
                         "\\sent" => Some("sent"),
                         "\\drafts" => Some("drafts"),
                         "\\all" => Some("all"),
+                        "\\archive" if !gmail => Some("archive"),
                         "\\junk" => Some("junk"),
                         "\\trash" => Some("trash"),
                         "\\important" => Some("important"),
@@ -951,13 +989,15 @@ impl Mailbox {
                     continue;
                 }
                 let delim = n.delimiter().unwrap_or("/");
+                delimiter = delim.to_string();
                 let mut name = if role == Some("inbox") {
                     "Inbox".to_string()
                 } else {
                     utf7::decode(&path)
                 };
-                let gmail_prefix = format!("[Gmail]{delim}");
-                if let Some(stripped) = name.strip_prefix(&gmail_prefix) {
+                // Some servers keep every folder inside the inbox.
+                let prefix = format!("{}{delim}", if gmail { "[Gmail]" } else { "INBOX" });
+                if let Some(stripped) = name.strip_prefix(&prefix) {
                     name = stripped.to_string();
                 }
                 found.push(Folder {
@@ -966,6 +1006,10 @@ impl Mailbox {
                     role,
                     unread: 0,
                 });
+            }
+            // In Gmail a folder with such a name is a label like any other.
+            if !gmail {
+                name_roles(&mut found);
             }
             found.sort_by_key(|f| {
                 (
@@ -987,6 +1031,7 @@ impl Mailbox {
                 }
             }
             mb.folders = Some(found.clone());
+            mb.delimiter = delimiter;
             Ok(found)
         })
     }
@@ -1040,6 +1085,36 @@ impl Mailbox {
         }))
     }
 
+    /// The folder for this role, made first when the account has none. Not
+    /// in Gmail, where a missing one is hidden from mail programs on purpose.
+    pub fn folder_for(&mut self, role: &str) -> MailResult<Option<String>> {
+        if let Some(path) = self.folder_by_role(role)? {
+            return Ok(Some(path));
+        }
+        let Some((_, names)) = ROLE_NAMES.iter().find(|(r, _)| *r == role) else { return Ok(None) };
+        if self.is_gmail()? {
+            return Ok(None);
+        }
+        // Where every folder has to be inside the inbox, the first is refused.
+        let mut made = Err(MailError::Gone);
+        for path in [names[0].to_string(), format!("INBOX{}{}", self.delimiter, names[0])] {
+            let name = quote(&path)?;
+            made = self.run(|mb| Ok(mb.session()?.run_command_and_read_response(format!("CREATE {name}"))?));
+            match made {
+                Ok(_) => {
+                    // Other mail programs list only these; it works without.
+                    let _ = self.run(|mb| Ok(mb.session()?.run_command_and_read_response(format!("SUBSCRIBE {name}"))?));
+                    break;
+                }
+                Err(MailError::Server(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        made?;
+        self.folders(false)?;
+        self.folder_by_role(role)
+    }
+
     fn role_of(&mut self, path: &str) -> MailResult<Option<Option<&'static str>>> {
         if self.folders.is_none() {
             self.folders(false)?;
@@ -1047,19 +1122,21 @@ impl Mailbox {
         Ok(self.folders.as_ref().and_then(|fs| fs.iter().find(|f| f.path == path).map(|f| f.role)))
     }
 
-    /// `path`, if it is a folder mail can be filed in: the inbox or one of
-    /// the user's own labels.
+    /// `path`, if it is a folder mail can be filed in: the inbox, the
+    /// archive or one of the user's own labels.
     pub fn label(&mut self, path: &str) -> MailResult<Option<String>> {
         if self.role_of(path)?.is_none() {
             // It may have been made since the folders were read.
             self.folders(false)?;
         }
-        Ok(matches!(self.role_of(path)?, Some(None | Some("inbox"))).then(|| path.to_string()))
+        Ok(matches!(self.role_of(path)?, Some(None | Some("inbox" | "archive"))).then(|| path.to_string()))
     }
 
-    /// Gmail's views: mail is in them for what it is, and is not moved out.
+    /// Views, and Gmail's Sent and Drafts: mail is in them for what it is,
+    /// and is not moved out.
     pub fn keeps_its_mail(&mut self, path: &str) -> MailResult<bool> {
-        Ok(matches!(self.role_of(path)?, Some(Some("all" | "flagged" | "sent" | "drafts"))))
+        let role = self.role_of(path)?.flatten();
+        Ok(matches!(role, Some("all" | "flagged")) || (matches!(role, Some("sent" | "drafts")) && self.is_gmail()?))
     }
 
     fn select(&mut self, path: &str, force: bool) -> MailResult<()> {
@@ -1179,10 +1256,11 @@ impl Mailbox {
         })
     }
 
-    /// Gmail's search (web syntax, bodies included) plus a local substring
-    /// match on sender and subject. Gmail's IMAP search only matches whole
-    /// words, so "neuro" alone would never find "NeuroBridge" there; the web
-    /// UI does prefix matching that IMAP does not expose.
+    /// Gmail's search (web syntax, bodies included), or the same in IMAP's
+    /// terms, plus a local substring match on sender and subject. Gmail's
+    /// IMAP search only matches whole words, so "neuro" alone would never
+    /// find "NeuroBridge" there; the web UI does prefix matching that IMAP
+    /// does not expose. Other servers index whole words too.
     pub fn search(&mut self, path: &str, query: &str, limit: usize) -> MailResult<Page> {
         let query: String = query
             .replace(['\r', '\n', '\0'], " ")
@@ -1190,23 +1268,22 @@ impl Mailbox {
             .take(500)
             .collect();
         // Gmail answers a blank query with the whole folder.
-        if query.trim().is_empty() {
+        if search_terms(&query).is_empty() {
             return Ok(Page {
                 messages: vec![],
                 total: 0,
                 uidvalidity: 0,
             });
         }
-        // Operators (from:, has:attachment, -word) only make sense to Gmail.
+        // Operators (from:, has:attachment, -word) are for the server.
         let plain = !query.contains(':') && !query.split_whitespace().any(|w| w.starts_with('-'));
         self.run(|mb| {
             mb.select(path, true)?;
-            let key = if mb.has_capability("X-GM-EXT-1") {
-                "X-GM-RAW"
+            let criteria = if mb.has_capability("X-GM-EXT-1") {
+                format!("CHARSET UTF-8 X-GM-RAW {}", mb.astring(&query)?)
             } else {
-                "TEXT"
+                mb.search_criteria(&query)?
             };
-            let criteria = format!("CHARSET UTF-8 {key} {}", mb.astring(&query)?);
             let mut found: HashSet<u32> = mb.session()?.uid_search(criteria)?;
             let words: Vec<String> = fold(&query).split_whitespace().map(String::from).collect();
             if plain && !words.is_empty() {
@@ -1231,6 +1308,25 @@ impl Mailbox {
                 uidvalidity: mb.uidvalidity,
             })
         })
+    }
+
+    fn search_criteria(&self, query: &str) -> MailResult<String> {
+        // Not every server knows the word, and ASCII does without it.
+        let mut out = if query.is_ascii() { String::new() } else { "CHARSET UTF-8".to_string() };
+        for Term { not, key, value } in search_terms(query) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            if not {
+                out.push_str("NOT ");
+            }
+            out.push_str(key);
+            if let Some(value) = value {
+                out.push(' ');
+                out.push_str(&self.astring(&value)?);
+            }
+        }
+        Ok(out)
     }
 
     /// Brings the folder's index up to date: the newest INDEX_LIMIT messages
@@ -1581,11 +1677,9 @@ impl Mailbox {
     /// zero when the server does not show it there yet.
     pub fn save_draft(&mut self, draft: &BuiltDraft) -> MailResult<DraftRef> {
         let folder = self
-            .folder_by_role("drafts")?
+            .folder_for("drafts")?
             .ok_or_else(|| MailError::Server("This account has no Drafts folder".into()))?;
-        // append_with_flags puts the name in quotes without escaping it.
-        let quoted = quote(&folder)?;
-        let name = &quoted[1..quoted.len() - 1];
+        let name = append_name(&folder)?;
         let (mut before, mut tried, mut refused) = (None, false, false);
         let result = self.run(|mb| {
             mb.select(&folder, true)?;
@@ -1596,7 +1690,7 @@ impl Mailbox {
             if found.is_none() {
                 tried = true;
                 let flags = [Flag::Draft, Flag::Seen];
-                if let Err(e) = mb.session()?.append_with_flags(name, &draft.raw, &flags) {
+                if let Err(e) = mb.session()?.append_with_flags(&name, &draft.raw, &flags) {
                     refused = matches!(e, imap::Error::Append);
                     return Err(e.into());
                 }
@@ -1615,9 +1709,46 @@ impl Mailbox {
         });
         match result {
             // imap 2.4 does not say why; the connection is a new one by now.
-            Err(MailError::Network(_)) if refused => Err(MailError::Server("Gmail did not take the draft".into())),
+            Err(MailError::Network(_)) if refused => Err(MailError::Server("The draft was not accepted".into())),
             other => other,
         }
+    }
+
+    /// Puts a copy of a message that was just sent in the Sent folder, unless
+    /// the server did so by itself: Gmail always does, some others a moment
+    /// after they took the message.
+    pub fn keep_sent(&mut self, sent: &BuiltDraft) -> MailResult<()> {
+        if self.is_gmail()? {
+            return Ok(());
+        }
+        let folder = self
+            .folder_for("sent")?
+            .ok_or_else(|| MailError::Server("This account has no Sent folder".into()))?;
+        let name = append_name(&folder)?;
+        if self.run(|mb| mb.is_among_newest(&folder, &sent.message_id))? {
+            return Ok(());
+        }
+        std::thread::sleep(OWN_COPY_WAIT);
+        self.run(|mb| {
+            // Looked for in each try: the line may be cut after it was in.
+            if !mb.is_among_newest(&folder, &sent.message_id)? {
+                mb.session()?.append_with_flags(&name, &sent.raw, &[Flag::Seen])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether one of the last messages in `path` has this Message-ID.
+    fn is_among_newest(&mut self, path: &str, id: &str) -> MailResult<bool> {
+        self.select(path, true)?;
+        if self.exists == 0 {
+            return Ok(false);
+        }
+        let lo = self.exists.saturating_sub(19).max(1);
+        let fetches = self
+            .session()?
+            .fetch(format!("{lo}:*"), "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]<0.1024>)")?;
+        Ok(fetches.iter().any(|f| f.header().and_then(message_id).as_deref() == Some(id)))
     }
 
     /// The UID of the message with this Message-ID among those the selected
@@ -1897,9 +2028,15 @@ impl Mailbox {
     /// No second SELECT between looking and waiting: anything that arrives
     /// after the SELECT is pushed by the server, either in a reply (`arrived`)
     /// or during IDLE.
-    pub fn idle(&mut self, timeout: Duration) -> MailResult<bool> {
+    ///
+    /// Without IDLE, `nap` waits until it is time to look again.
+    pub fn idle(&mut self, timeout: Duration, nap: impl FnOnce(Duration) -> bool) -> MailResult<bool> {
         if self.session.is_none() || self.selected.is_none() || std::mem::take(&mut self.arrived) {
             return Ok(true);
+        }
+        if !self.has_capability("IDLE") {
+            nap(poll_every());
+            return Ok(false);
         }
         if let Some(t) = &self.tracked {
             t.set_read_timeout(IDLE_START_TIMEOUT);
@@ -1937,6 +2074,80 @@ impl Mailbox {
     }
 }
 
+/// Gives folders without a mark the role their name stands for, one each.
+fn name_roles(folders: &mut [Folder]) {
+    for (role, names) in ROLE_NAMES {
+        if folders.iter().any(|f| f.role == Some(role)) {
+            continue;
+        }
+        let at = names.iter().find_map(|name| {
+            let name = fold(name);
+            folders.iter().position(|f| f.role.is_none() && fold(&f.name) == name)
+        });
+        if let Some(i) = at {
+            folders[i].role = Some(role);
+        }
+    }
+}
+
+/// append_with_flags puts the name in quotes without escaping it.
+fn append_name(folder: &str) -> MailResult<String> {
+    let quoted = quote(folder)?;
+    Ok(quoted[1..quoted.len() - 1].to_string())
+}
+
+/// How long a server may take to put a sent message in Sent by itself.
+const OWN_COPY_WAIT: Duration = Duration::from_secs(3);
+
+/// Shorter in the tests against a local server (debug builds only).
+fn poll_every() -> Duration {
+    let set = std::env::var("OMAMAIL_TEST_POLL_MS").ok().filter(|_| cfg!(debug_assertions));
+    set.and_then(|ms| ms.parse().ok()).map_or(POLL_EVERY, Duration::from_millis)
+}
+
+/// One condition of a search, as IMAP has it.
+#[derive(Debug, PartialEq)]
+struct Term {
+    not: bool,
+    key: &'static str,
+    value: Option<String>,
+}
+
+/// A query in Gmail's syntax in IMAP's terms: every word has to be in the
+/// mail, "quoted words" together, a word with a minus must not be. Operators
+/// IMAP has no key for are looked for as they are.
+fn search_terms(query: &str) -> Vec<Term> {
+    let mut words = vec![String::new()];
+    let mut quoted = false;
+    for c in query.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => words.push(String::new()),
+            c => words.last_mut().expect("never empty").push(c),
+        }
+    }
+    let term = |word: String| {
+        let (not, word) = match word.strip_prefix('-') {
+            Some(rest) => (true, rest.to_string()),
+            None => (false, word),
+        };
+        let (operator, rest) = word.split_once(':').unwrap_or(("", &word));
+        let (key, value) = match (operator.to_ascii_lowercase().as_str(), rest) {
+            ("from", _) => ("FROM", Some(rest)),
+            ("to", _) => ("TO", Some(rest)),
+            ("cc", _) => ("CC", Some(rest)),
+            ("subject", _) => ("SUBJECT", Some(rest)),
+            ("is", "unread") => ("UNSEEN", None),
+            ("is", "read") => ("SEEN", None),
+            ("is", "starred") => ("FLAGGED", None),
+            ("has", "attachment") => ("HEADER Content-Type", Some("multipart/mixed")),
+            _ => ("TEXT", Some(word.as_str())),
+        };
+        (value != Some("")).then(|| Term { not, key, value: value.map(String::from) })
+    };
+    words.into_iter().filter_map(term).collect()
+}
+
 const INDEX_LIMIT: usize = 20_000;
 // At most 2 KB of headers per message: subjects and senders come from
 // strangers and the index holds up to INDEX_LIMIT of them.
@@ -1971,6 +2182,21 @@ fn fold(text: &str) -> String {
     text.to_lowercase().replace('\u{307}', "").replace('ı', "i")
 }
 
+/// A refusal that may be gone at the next try, whatever the password.
+fn is_passing(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    ["temporar", "try again", "too many", "unavailable", "timed out", "timeout", "in use"].iter().any(|k| m.contains(k))
+}
+
+/// The words after a response code: `[AUTHENTICATIONFAILED] Wrong password`.
+fn without_code(message: &str) -> &str {
+    let m = message.trim();
+    match m.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        Some((_, words)) if !words.trim().is_empty() => words.trim(),
+        _ => m,
+    }
+}
+
 /// Gmail answers NO for transient trouble too ("Too many simultaneous
 /// connections", "Temporary System Problem"); only credential problems
 /// should send the user back to the sign-in screen.
@@ -1991,6 +2217,14 @@ fn is_auth_failure(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_is_shown_without_its_code() {
+        assert_eq!(without_code("[AUTHENTICATIONFAILED] Turn on IMAP first"), "Turn on IMAP first");
+        assert_eq!(without_code(" Wrong password "), "Wrong password");
+        assert_eq!(without_code("[AUTHENTICATIONFAILED]"), "[AUTHENTICATIONFAILED]");
+        assert_eq!(without_code("[broken"), "[broken");
+    }
 
     #[test]
     fn reads_status_items() {
@@ -2055,6 +2289,59 @@ mod tests {
         assert!(!is_auth_failure(
             "Temporary System Problem. Try again later"
         ));
+    }
+
+    #[test]
+    fn other_servers_say_why_in_their_own_words() {
+        for refused in ["Authentication failed", "LOGIN invalid credentials or IMAP is disabled", "Application password is REQUIRED"] {
+            assert!(!is_passing(refused), "{refused}");
+        }
+        assert!(is_passing("Too many simultaneous connections") && is_passing("Service temporarily unavailable"));
+    }
+
+    fn named(names: &[(&str, Option<&'static str>)]) -> Vec<(String, Option<&'static str>)> {
+        let mut folders: Vec<Folder> = names
+            .iter()
+            .map(|(name, role)| Folder { path: name.to_string(), name: name.to_string(), role: *role, unread: 0 })
+            .collect();
+        name_roles(&mut folders);
+        folders.into_iter().map(|f| (f.name, f.role)).collect()
+    }
+
+    #[test]
+    fn folders_the_server_does_not_mark_are_known_by_name() {
+        let found = named(&[
+            ("Inbox", Some("inbox")),
+            ("Sent Messages", None),
+            ("ЧЕРНОВИКИ", None),
+            ("Deleted Messages", None),
+            ("Work/Sent", None),
+            ("Projects", None),
+        ]);
+        let roles: Vec<_> = found.iter().map(|(_, role)| *role).collect();
+        assert_eq!(roles, [Some("inbox"), Some("sent"), Some("drafts"), Some("trash"), None, None]);
+        // The server's word counts more than a name, and a role is given once.
+        let found = named(&[("Trash", None), ("Papierkorb", Some("trash")), ("Spam", None), ("Junk", None)]);
+        let roles: Vec<_> = found.iter().map(|(_, role)| *role).collect();
+        assert_eq!(roles, [None, Some("trash"), None, Some("junk")]);
+    }
+
+    #[test]
+    fn a_search_is_put_in_imap_terms() {
+        let terms = |query: &str| {
+            search_terms(query)
+                .into_iter()
+                .map(|t| format!("{}{}{}", if t.not { "NOT " } else { "" }, t.key, t.value.map(|v| format!(" {v}")).unwrap_or_default()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(terms("invoice may"), ["TEXT invoice", "TEXT may"]);
+        assert_eq!(terms("From:leyla subject:\"board meeting\" -draft"), ["FROM leyla", "SUBJECT board meeting", "NOT TEXT draft"]);
+        assert_eq!(terms("is:unread has:attachment -is:starred"), ["UNSEEN", "HEADER Content-Type multipart/mixed", "NOT FLAGGED"]);
+        assert_eq!(terms("at 12:30"), ["TEXT at", "TEXT 12:30"]);
+        assert!(terms("  \"\"  - from: ").is_empty());
+        let mb = Mailbox::new(super::Account::gmail("a@b.c"), String::new());
+        assert_eq!(mb.search_criteria("say \"a \\ b\"").unwrap(), "TEXT \"say\" TEXT \"a \\\\ b\"");
+        assert!(mb.search_criteria("ödəniş").unwrap().starts_with("CHARSET UTF-8 TEXT "));
     }
 
     #[test]

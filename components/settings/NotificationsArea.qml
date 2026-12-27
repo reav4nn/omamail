@@ -155,7 +155,7 @@ AreaPage {
         textFormat: Text.PlainText
         width: parent.width
         elide: Text.ElideRight
-        text: root.app.accounts.length > 0 ? String(root.app.accounts[0].email || "") : "you@gmail.com"
+        text: root.app.accounts.length > 0 ? String(root.app.accounts[0].email || "") : "you@example.com"
         color: root.muted
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall

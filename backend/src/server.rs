@@ -131,7 +131,7 @@ struct Failure {
 
 impl From<MailError> for Failure {
     fn from(e: MailError) -> Self {
-        let code = if matches!(e, MailError::Auth) {
+        let code = if matches!(e, MailError::Auth(_)) {
             "auth"
         } else {
             "error"
@@ -581,16 +581,22 @@ impl Server {
     fn move_messages(&mut self, req: &Value) -> Reply {
         let folder = str_arg(req, "folder")?.to_string();
         let uids = uids_arg(req)?;
-        let role = req.get("to").and_then(Value::as_str).unwrap_or_default().to_string();
+        let to_label = req.get("path").and_then(Value::as_str).is_some();
+        let mut made = false;
         let s = self.session()?;
         let dest = if let Some(path) = req.get("path").and_then(Value::as_str) {
             s.mailbox
                 .label(path)?
                 .ok_or_else(|| fail("Mail cannot be moved to that folder"))?
         } else {
-            let role = str_arg(req, "to")?;
+            // Archived mail is in All Mail only where that holds everything.
+            let role = match str_arg(req, "to")? {
+                "all" if !s.mailbox.is_gmail()? => "archive",
+                role => role,
+            };
+            made = s.mailbox.folder_by_role(role)?.is_none();
             s.mailbox
-                .folder_by_role(role)?
+                .folder_for(role)?
                 .ok_or_else(|| fail(format!("This account has no {role} folder")))?
         };
         if dest == folder {
@@ -598,12 +604,13 @@ impl Server {
         }
         // These hold mail by what it is, not by where it was put: moving it
         // out would delete it, or take its star. It gets the label and stays.
-        if role.is_empty() && s.mailbox.keeps_its_mail(&folder)? {
+        if to_label && s.mailbox.keeps_its_mail(&folder)? {
             s.mailbox.copy_to(&folder, &uids, &dest, optional_u32(req, "uidvalidity"))?;
             return Ok(json!({"undo": null, "copied": true}));
         }
         let validity = optional_u32(req, "uidvalidity");
         let moved = s.mailbox.move_to(&folder, &uids, &dest, validity)?;
+        let copy = !to_label && s.mailbox.folder_by_role("all")?.as_ref() == Some(&dest);
         self.raw_cache
             .retain(|((f, u, _), _)| !(f == &folder && uids.contains(u)));
         self.undo = moved.map(|m| {
@@ -617,10 +624,10 @@ impl Server {
                 // All Mail holds every message, so moving one out of it would
                 // delete it (Gmail trashes or expunges it, per account
                 // setting). Copying it back re-adds the label it lost.
-                copy: role == "all",
+                copy,
             }
         });
-        Ok(json!({"undo": self.undo.as_ref().map(|u| u.id), "copied": false}))
+        Ok(json!({"undo": self.undo.as_ref().map(|u| u.id), "copied": false, "made": made}))
     }
 
     /// Puts the last move back, if `undo` still names it. Kept for another
@@ -789,8 +796,15 @@ impl Server {
         let copy = inbox.hold(&draft["composer"], None).and_then(|h| h.copy);
         sending.store(true, Ordering::Release);
         std::thread::spawn(move || {
+            let mut to_keep = None;
             let reply = match send::send(&account, &password, &outgoing, forwarded) {
-                Ok(()) => {
+                Ok(sent) => {
+                    if account.service() != "Gmail" {
+                        // Counted before the message stops counting as being
+                        // sent, so a leaving backend waits for both.
+                        inbox.chores.fetch_add(1, Ordering::AcqRel);
+                        to_keep = Some(sent);
+                    }
                     remember_recipients(&contacts, epoch, &outgoing);
                     for old in outgoing.replaces.iter().chain(&copy) {
                         inbox.discard(&draft["owner"], old);
@@ -804,6 +818,14 @@ impl Server {
             };
             sending.store(false, Ordering::Release);
             out.emit(&reply);
+            if let Some(sent) = to_keep {
+                let mut mailbox = Mailbox::new(account, password);
+                if let Err(e) = mailbox.keep_sent(&sent) {
+                    out.emit(&json!({"event": "unfiled", "error": e.to_string()}));
+                }
+                mailbox.close();
+                inbox.chores.fetch_sub(1, Ordering::AcqRel);
+            }
         });
         None
     }
@@ -1003,7 +1025,7 @@ fn spawn_idle(account: Account, password: String, out: Out, stop: Arc<liveness::
                     out.emit(&json!({"event": "changed", "folder": "INBOX", "session": token}));
                 }
                 seen = Some(now);
-                mailbox.idle(IDLE_TIMEOUT)
+                mailbox.idle(IDLE_TIMEOUT, |wait| stop.sleep(wait, kicks))
             });
             match result {
                 Ok(changed) => {
@@ -1014,7 +1036,7 @@ fn spawn_idle(account: Account, password: String, out: Out, stop: Arc<liveness::
                 }
                 // The worker's requests report a rejected login to the window,
                 // and signing in again starts a fresh thread.
-                Err(MailError::Auth) => return,
+                Err(MailError::Auth(_)) => return,
                 Err(e) => {
                     // Changes may have been missed while disconnected.
                     woke = true;

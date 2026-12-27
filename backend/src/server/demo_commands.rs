@@ -38,11 +38,13 @@ impl Server {
                 {
                     return Err(fail("Use a synthetic address and the demo password: demo"));
                 }
-                if self.accounts.by_email(email).is_none() {
-                    self.accounts.accounts.push(Entry {
-                        id: accounts::nonce().map_err(fail_io)?,
-                        account: Account::gmail(email),
-                    });
+                let account = match account_commands::Servers::asked(req)? {
+                    Some(servers) => servers.account(email)?,
+                    None => Account::gmail(email),
+                };
+                match self.accounts.accounts.iter_mut().find(|e| e.account.email.eq_ignore_ascii_case(email)) {
+                    Some(saved) => saved.account = account,
+                    None => self.accounts.accounts.push(Entry { id: accounts::nonce().map_err(fail_io)?, account }),
                 }
                 self.accounts.active = self.accounts.by_email(email).map(|e| e.id.clone());
                 self.epoch += 1;

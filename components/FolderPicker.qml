@@ -165,7 +165,7 @@ Item {
           textFormat: Text.PlainText
           width: parent.width
           text: root.choices.length > 0 ? (root.moving ? "Enter moves · Esc closes" : "Enter opens · Esc closes")
-            : root.moving && field.text.length === 0 ? "No labels yet. They are made in Gmail."
+            : root.moving && field.text.length === 0 ? "No folders to move to yet. They are made on your mail service's site."
             : "No folder with that name"
           color: root.muted
           font.family: Style.font.family

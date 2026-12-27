@@ -25,6 +25,13 @@ test('late replies and IDLE are ignored, requests are not queued across a restar
   assert.deepEqual(calls,[false]); assert.equal(writes.length,1); assert.equal(writes[0].session,'boot:1');
 });
 
+test('a copy that could not be kept in Sent is reported', () => {
+  const said = [], b = controller('Backend.qml', {session:'boot:1', callbacks:{}});
+  b.root = b; b.unfiled = why => said.push(why);
+  b.handleLine(JSON.stringify({event:'unfiled', error:'Over quota'}));
+  assert.deepEqual(said, ['Over quota']);
+});
+
 function panel() {
   // Settings reads are kept apart: these tests follow the mailbox requests.
   const requests = [], settingsLoads = [];
