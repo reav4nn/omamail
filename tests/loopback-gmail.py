@@ -428,8 +428,10 @@ class Desk:
         for window in self.windows:
             if window.process.poll() is None:
                 window.process.kill()
-        subprocess.run(['pkill', '-xf', f'{re.escape(self.binary)} serve --linger', '--env', f'HOME={self.root}'],
-                       stderr=subprocess.DEVNULL)
+        try:
+            os.kill(self.backend(), signal.SIGKILL)
+        except OSError:
+            pass  # It has left already.
         for server in self.servers:
             server.shutdown()
 
