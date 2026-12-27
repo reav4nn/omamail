@@ -304,13 +304,33 @@ pub fn click(cmd: &str, args: &[String]) -> i32 {
         // The panel revalidates membership. Don't hold its settings lock
         // while synchronously waiting for the shell to open it.
         drop(lock);
-        return if Command::new("omarchy-shell").args(["shell","summon",PLUGIN_ID,&payload]).status().is_ok_and(|s|s.success()) {0} else {1};
+        return summon(&payload);
     }
     let Some(code) = state.code_for(uid, now_secs()) else { return 1 };
     if !pipe_to_wl_copy(&code) { return 1; }
     drop(lock);
     let _ = send_notification("omarchy-action", "Code copied", "", &[], 2000);
     0
+}
+
+fn summon(payload: &str) -> i32 {
+    let shown = Command::new("omarchy-shell").args(["shell", "summon", PLUGIN_ID, payload]).status();
+    if shown.is_ok_and(|s| s.success()) { 0 } else { 1 }
+}
+
+/// `omamail compose mailto:...`, run for mail links clicked elsewhere. The
+/// link only fills in the composer; nothing is sent from here.
+pub fn compose(args: &[String]) -> i32 {
+    const MAX_LINK: usize = 64 * 1024;
+    match args {
+        [link] if link.len() <= MAX_LINK && link.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("mailto:")) => {
+            summon(&serde_json::json!({"mailto": link}).to_string())
+        }
+        _ => {
+            eprintln!("usage: omamail compose mailto:address");
+            2
+        }
+    }
 }
 
 fn pipe_to_wl_copy(code: &str) -> bool {

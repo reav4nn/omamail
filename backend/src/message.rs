@@ -33,6 +33,8 @@ pub struct View {
 pub struct Draft {
     pub to: String,
     pub cc: String,
+    /// Only a saved draft that is being edited has one.
+    pub bcc: String,
     pub subject: String,
     pub body: String,
     pub in_reply_to: String,
@@ -409,7 +411,29 @@ fn thread_id(id: &str) -> Option<String> {
     valid.then(|| format!("<{id}>"))
 }
 
-/// `mode`: "reply", "reply_all" or "forward". `me` is left out of recipients.
+/// A saved draft as it was typed, to go on with it.
+fn edit(raw: &[u8], msg: &Message, text: &str) -> Draft {
+    let field = |list: Option<&mail_parser::Address>| format_people(&deliverable(people(list)));
+    let ids = |header: &mail_parser::HeaderValue| -> String {
+        let one = header.as_text().map(|r| vec![r]);
+        let list = header.as_text_list().map(|l| l.iter().map(|r| r.as_ref()).collect()).or(one).unwrap_or_default();
+        list.into_iter().filter_map(thread_id).collect::<Vec<_>>().join(" ")
+    };
+    let body = text.replace("\r\n", "\n");
+    Draft {
+        to: field(msg.to()),
+        cc: field(msg.cc()),
+        bcc: field(msg.bcc()),
+        subject: display_text(msg.subject().unwrap_or_default()),
+        body: body.strip_suffix('\n').unwrap_or(&body).to_string(),
+        in_reply_to: ids(msg.in_reply_to()),
+        references: ids(msg.references()),
+        attachments: all_attachments(raw).into_iter().map(|(name, _, _)| name).collect(),
+    }
+}
+
+/// `mode`: "reply", "reply_all", "forward", or "edit" for a saved draft.
+/// `me` is left out of recipients.
 pub fn draft(raw: &[u8], mode: &str, me: &str) -> Option<Draft> {
     let msg = parse(raw)?;
     let from = people(msg.from());
@@ -421,6 +445,9 @@ pub fn draft(raw: &[u8], mode: &str, me: &str) -> Option<Draft> {
     let subject = &display_text(msg.subject().unwrap_or_default());
     let date = msg.date().map(|d| d.to_rfc822()).unwrap_or_default();
     let text = msg.body_text(0).map(|t| t.into_owned()).unwrap_or_default();
+    if mode == "edit" {
+        return Some(edit(raw, &msg, &text));
+    }
     let not_me = |p: &&Person| !p.email.eq_ignore_ascii_case(me) && !p.email.is_empty();
 
     let message_id = msg.message_id().and_then(thread_id).unwrap_or_default();
@@ -446,6 +473,7 @@ pub fn draft(raw: &[u8], mode: &str, me: &str) -> Option<Draft> {
         return Some(Draft {
             to: String::new(),
             cc: String::new(),
+            bcc: String::new(),
             subject: prefixed(subject, "Fwd"),
             body: header + &text,
             in_reply_to: String::new(),
@@ -487,6 +515,7 @@ pub fn draft(raw: &[u8], mode: &str, me: &str) -> Option<Draft> {
     Some(Draft {
         to: format_people(&to_list),
         cc: format_people(&cc_list),
+        bcc: String::new(),
         subject: prefixed(subject, "Re"),
         body: format!("\n\nOn {date}, {who} wrote:\n{quoted}"),
         in_reply_to: message_id,

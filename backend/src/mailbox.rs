@@ -1,5 +1,6 @@
 use crate::config::Account;
 use crate::liveness;
+use crate::send::{BuiltDraft, DraftRef};
 use crate::utf7;
 use imap::types::{Fetch, Flag, NameAttribute, UnsolicitedResponse};
 use mail_parser::{Address, MessageParser};
@@ -458,6 +459,28 @@ fn status_value(raw: &[u8], key: &str) -> Option<u32> {
 pub struct Moved {
     pub uidvalidity: u32,
     pub uids: Vec<u32>,
+}
+
+/// The other messages of one, as Gmail groups them, in All Mail (which has
+/// the sent replies too).
+#[derive(Debug, Serialize)]
+pub struct Conversation {
+    pub folder: String,
+    pub uidvalidity: u32,
+    /// The UID there of the message that was asked about.
+    #[serde(rename = "self")]
+    pub this: u32,
+    /// Oldest first.
+    pub messages: Vec<Summary>,
+}
+
+/// The number after `key` in a FETCH reply without literals.
+fn fetched_number(raw: &[u8], key: &str) -> Option<u64> {
+    let text = String::from_utf8_lossy(raw);
+    let line = text.lines().find(|l| l.starts_with("* ") && l.contains(" FETCH ("))?;
+    let rest = &line[line.find(&format!("{key} "))? + key.len() + 1..];
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
 }
 
 /// Reads `* OK [COPYUID <validity> <from> <to>]` (RFC 4315) from a MOVE
@@ -1017,6 +1040,28 @@ impl Mailbox {
         }))
     }
 
+    fn role_of(&mut self, path: &str) -> MailResult<Option<Option<&'static str>>> {
+        if self.folders.is_none() {
+            self.folders(false)?;
+        }
+        Ok(self.folders.as_ref().and_then(|fs| fs.iter().find(|f| f.path == path).map(|f| f.role)))
+    }
+
+    /// `path`, if it is a folder mail can be filed in: the inbox or one of
+    /// the user's own labels.
+    pub fn label(&mut self, path: &str) -> MailResult<Option<String>> {
+        if self.role_of(path)?.is_none() {
+            // It may have been made since the folders were read.
+            self.folders(false)?;
+        }
+        Ok(matches!(self.role_of(path)?, Some(None | Some("inbox"))).then(|| path.to_string()))
+    }
+
+    /// Gmail's views: mail is in them for what it is, and is not moved out.
+    pub fn keeps_its_mail(&mut self, path: &str) -> MailResult<bool> {
+        Ok(matches!(self.role_of(path)?, Some(Some("all" | "flagged" | "sent" | "drafts"))))
+    }
+
     fn select(&mut self, path: &str, force: bool) -> MailResult<()> {
         if !force && self.selected.as_deref() == Some(path) {
             return Ok(());
@@ -1501,22 +1546,168 @@ impl Mailbox {
             mb.reject_reused_uids(expected_validity)?;
             if mb.has_capability("MOVE") {
                 let landing = mb.landing(path, dest, &set, uids, expected_validity)?;
-                // imap 2.4's uid_mv drops the reply; COPYUID can be in it, on
-                // an untagged OK before the EXPUNGEs (RFC 6851).
-                let raw = mb
-                    .session()?
-                    .run_command_and_read_response(format!("UID MOVE {set} {target}"))?;
+                let raw = mb.move_selected(&set, &target)?;
                 return Ok(mb.landed(&raw, uids, dest, landing));
             }
-            // uid_copy sends the name as given; "[Gmail]/All Mail" needs quotes.
-            mb.session()?.uid_copy(&set, &target)?;
-            mb.session()?.uid_store(&set, "+FLAGS.SILENT (\\Deleted)")?;
-            if mb.has_capability("UIDPLUS") {
-                mb.session()?.uid_expunge(&set)?;
-            } else {
-                mb.session()?.expunge()?;
-            }
+            mb.move_selected(&set, &target)?;
             Ok(None)
+        })
+    }
+
+    /// Moves `set` out of the selected folder. The reply is only there with
+    /// the MOVE capability.
+    fn move_selected(&mut self, set: &str, target: &str) -> MailResult<Vec<u8>> {
+        if self.has_capability("MOVE") {
+            // imap 2.4's uid_mv drops the reply; COPYUID can be in it, on
+            // an untagged OK before the EXPUNGEs (RFC 6851).
+            return Ok(self
+                .session()?
+                .run_command_and_read_response(format!("UID MOVE {set} {target}"))?);
+        }
+        // uid_copy sends the name as given; "[Gmail]/All Mail" needs quotes.
+        self.session()?.uid_copy(set, target)?;
+        self.session()?.uid_store(set, "+FLAGS.SILENT (\\Deleted)")?;
+        if self.has_capability("UIDPLUS") {
+            self.session()?.uid_expunge(set)?;
+        } else {
+            self.session()?.expunge()?;
+        }
+        Ok(vec![])
+    }
+
+    // -------------------------------------------------------------- drafts
+
+    /// Stores a draft in the Drafts folder and says where it is; its UID is
+    /// zero when the server does not show it there yet.
+    pub fn save_draft(&mut self, draft: &BuiltDraft) -> MailResult<DraftRef> {
+        let folder = self
+            .folder_by_role("drafts")?
+            .ok_or_else(|| MailError::Server("This account has no Drafts folder".into()))?;
+        // append_with_flags puts the name in quotes without escaping it.
+        let quoted = quote(&folder)?;
+        let name = &quoted[1..quoted.len() - 1];
+        let (mut before, mut tried, mut refused) = (None, false, false);
+        let result = self.run(|mb| {
+            mb.select(&folder, true)?;
+            let (validity, next) = *before.get_or_insert((mb.uidvalidity, mb.uidnext));
+            let floor = |mb: &Self| if mb.uidvalidity == validity { next } else { 0 };
+            // A second try: the line may have been cut after the draft was in.
+            let mut found = if tried { mb.new_message(&draft.message_id, floor(mb))? } else { None };
+            if found.is_none() {
+                tried = true;
+                let flags = [Flag::Draft, Flag::Seen];
+                if let Err(e) = mb.session()?.append_with_flags(name, &draft.raw, &flags) {
+                    refused = matches!(e, imap::Error::Append);
+                    return Err(e.into());
+                }
+                // It is in: failing to look it up must not store it again.
+                found = mb
+                    .select(&folder, true)
+                    .and_then(|_| mb.new_message(&draft.message_id, floor(mb)))
+                    .unwrap_or_else(|e| {
+                        if e.is_connection() {
+                            mb.poison();
+                        }
+                        None
+                    });
+            }
+            Ok(DraftRef { folder: folder.clone(), uid: found.unwrap_or(0), uidvalidity: mb.uidvalidity })
+        });
+        match result {
+            // imap 2.4 does not say why; the connection is a new one by now.
+            Err(MailError::Network(_)) if refused => Err(MailError::Server("Gmail did not take the draft".into())),
+            other => other,
+        }
+    }
+
+    /// The UID of the message with this Message-ID among those the selected
+    /// folder got since its UIDNEXT was `floor`. Not a SEARCH: Gmail's index
+    /// may not have a message that has just arrived.
+    fn new_message(&mut self, id: &str, floor: u32) -> MailResult<Option<u32>> {
+        if self.exists == 0 {
+            return Ok(None);
+        }
+        let floor = floor.max(1);
+        let fetches = self.session()?.uid_fetch(
+            format!("{floor}:*"),
+            "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]<0.1024>)",
+        )?;
+        Ok(fetches
+            .iter()
+            .filter(|f| f.header().and_then(message_id).as_deref() == Some(id))
+            .filter_map(|f| f.uid)
+            .filter(|uid| *uid >= floor)
+            .max())
+    }
+
+    /// Moves a saved draft to Trash. Anything else, in another folder or of
+    /// an earlier numbering of this one, is left alone.
+    pub fn discard_draft(&mut self, draft: &DraftRef) -> MailResult<()> {
+        let drafts = self.folder_by_role("drafts")?;
+        let Some(trash) = self.folder_by_role("trash")? else { return Ok(()) };
+        if drafts.as_deref() != Some(&draft.folder) || draft.uid == 0 || draft.uidvalidity == 0 {
+            return Ok(());
+        }
+        let target = quote(&trash)?;
+        self.run(|mb| {
+            mb.select(&draft.folder, false)?;
+            if mb.uidvalidity == draft.uidvalidity {
+                mb.move_selected(&draft.uid.to_string(), &target)?;
+            }
+            Ok(())
+        })
+    }
+
+    // -------------------------------------------------------- conversation
+
+    /// The conversation `uid` belongs to, at most its newest `limit`
+    /// messages, without drafts. None when it is alone in it, gone, or the
+    /// server is not Gmail. Marks nothing read.
+    pub fn conversation(
+        &mut self,
+        path: &str,
+        uid: u32,
+        expected_validity: u32,
+        limit: usize,
+    ) -> MailResult<Option<Conversation>> {
+        let Some(all) = self.folder_by_role("all")? else { return Ok(None) };
+        self.run(|mb| {
+            if !mb.has_capability("X-GM-EXT-1") {
+                return Ok(None);
+            }
+            mb.select(path, false)?;
+            mb.reject_reused_uids(expected_validity)?;
+            let raw = mb
+                .session()?
+                .run_command_and_read_response(format!("UID FETCH {uid} (UID X-GM-THRID X-GM-MSGID)"))?;
+            let (Some(thread), Some(message)) = (fetched_number(&raw, "X-GM-THRID"), fetched_number(&raw, "X-GM-MSGID"))
+            else {
+                return Ok(None);
+            };
+            mb.select(&all, false)?;
+            let mut uids: Vec<u32> = mb.session()?.uid_search(format!("X-GM-THRID {thread}"))?.into_iter().collect();
+            if uids.len() < 2 {
+                return Ok(None);
+            }
+            let found = mb.session()?.uid_search(format!("X-GM-MSGID {message}"))?;
+            let Some(this) = found.into_iter().find(|u| uids.contains(u)) else { return Ok(None) };
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+            uids.truncate(limit);
+            if !uids.contains(&this) {
+                uids.push(this);
+            }
+            let fetches = mb.session()?.uid_fetch(uid_set(&uids)?, HEADER_FETCH)?;
+            let mut messages: Vec<Summary> = fetches
+                .iter()
+                .filter(|f| f.uid == Some(this) || !f.flags().contains(&Flag::Draft))
+                .filter_map(summary)
+                .collect();
+            messages.sort_by_key(|m| (m.timestamp, m.uid));
+            messages.dedup_by_key(|m| m.uid);
+            if messages.len() < 2 {
+                return Ok(None);
+            }
+            Ok(Some(Conversation { folder: all.clone(), uidvalidity: mb.uidvalidity, this, messages }))
         })
     }
 

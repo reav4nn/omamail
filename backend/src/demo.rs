@@ -28,6 +28,63 @@ struct Mail {
     html: &'static str,
 }
 
+/// Around the newest mail from Maya, and one being written.
+const TRIP: [u32; 3] = [190, 191, 211];
+const ELSEWHERE: &[(&str, Mail)] = &[
+    (
+        "[Gmail]/All Mail",
+        Mail {
+            uid: 190,
+            from: ("Maya Chen", "maya@studio.example"),
+            subject: "Design review",
+            ago: 60 * 28,
+            seen: true,
+            flagged: false,
+            attachment: false,
+            html: "<p>Hi Alex, could you join the design review this Tuesday?</p>",
+        },
+    ),
+    (
+        "[Gmail]/Sent Mail",
+        Mail {
+            uid: 191,
+            from: ME,
+            subject: "Re: Design review",
+            ago: 60 * 27,
+            seen: true,
+            flagged: false,
+            attachment: false,
+            html: "<p>Tuesday is full on my side. Would Thursday work?</p>",
+        },
+    ),
+    (
+        "[Gmail]/Drafts",
+        Mail {
+            uid: 150,
+            from: ME,
+            subject: "Re: Photos from the weekend",
+            ago: 60 * 3,
+            seen: true,
+            flagged: false,
+            attachment: false,
+            html: "<p>Hi Jonas,</p><p>The lake one is going on my wall. Next time we take the long route.</p>",
+        },
+    ),
+];
+
+fn all() -> impl Iterator<Item = &'static Mail> {
+    INBOX.iter().chain(ELSEWHERE.iter().map(|(_, m)| m))
+}
+
+/// Who a mail is to: the user, unless the user wrote it.
+fn recipient(m: &Mail, me: (&'static str, &'static str)) -> (&'static str, &'static str) {
+    match m.uid {
+        191 => ("Maya Chen", "maya@studio.example"),
+        150 => ("Jonas Weber", "jonas@weber.example"),
+        _ => me,
+    }
+}
+
 const INBOX: &[Mail] = &[
     Mail {
         uid: 212,
@@ -165,7 +222,7 @@ fn summary(m: &Mail) -> Summary {
     Summary {
         uid: m.uid,
         from: vec![person(m.from)],
-        to: vec![person(ME)],
+        to: vec![person(recipient(m, ME))],
         subject: m.subject.into(),
         timestamp: now() - m.ago * 60,
         seen: m.seen,
@@ -197,27 +254,34 @@ fn folders() -> Vec<Folder> {
 }
 
 fn messages(folder: &str, email: &str) -> Vec<Summary> {
-    let keep = |m: &&Mail| match folder {
-        "INBOX" | "[Gmail]/All Mail" => true,
-        "[Gmail]/Starred" => m.flagged,
-        _ => false,
+    let keep = |m: &&Mail| {
+        let home = ELSEWHERE.iter().find(|(_, other)| other.uid == m.uid).map(|(path, _)| *path);
+        match folder {
+            "INBOX" => home.is_none(),
+            "[Gmail]/All Mail" => home != Some("[Gmail]/Drafts"),
+            "[Gmail]/Starred" => m.flagged,
+            _ => home == Some(folder),
+        }
     };
-    INBOX.iter().filter(keep).map(|m| {
+    let mut found: Vec<Summary> = all().filter(keep).map(|m| {
         let mut s = summary(m);
         if email != ME.1 { s.subject = format!("[{email}] {}", s.subject); }
         s
-    }).collect()
+    }).collect();
+    found.sort_by_key(|m| std::cmp::Reverse(m.timestamp));
+    found
 }
 
 fn raw(uid: u32, email: &str) -> Option<Vec<u8>> {
-    let m = INBOX.iter().find(|m| m.uid == uid)?;
+    let m = all().find(|m| m.uid == uid)?;
+    let to = recipient(m, ("Demo", ""));
     let subject = if email == ME.1 { m.subject.into() } else { format!("[{email}] {}", m.subject) };
     let date = rfc2822(now() - m.ago * 60);
     Some(
         format!(
             "From: {} <{}>\r\nTo: {} <{}>\r\nSubject: {}\r\nDate: {date}\r\nMIME-Version: 1.0\r\n\
              Content-Type: text/html; charset=utf-8\r\n\r\n<html><body>{}</body></html>\r\n",
-            m.from.0, m.from.1, "Demo", email, subject, m.html
+            m.from.0, m.from.1, to.0, if to.1.is_empty() { email } else { to.1 }, subject, m.html
         )
         .into_bytes(),
     )
@@ -316,6 +380,14 @@ pub fn dispatch(req: &Value, email: &str) -> Result<Value, String> {
                 .map(|d| json!(d))
                 .ok_or_else(|| "No such message".into())
         }
+        "thread" if TRIP.contains(&uid) => {
+            let mut messages = messages("[Gmail]/All Mail", email);
+            messages.retain(|m| TRIP.contains(&m.uid));
+            messages.reverse();
+            Ok(json!({"folder": "[Gmail]/All Mail", "uidvalidity": 1, "self": uid, "messages": messages}))
+        }
+        "thread" => Ok(json!({"messages": []})),
+        "save_draft" => Ok(json!({"folder": "[Gmail]/Drafts", "uid": 151, "uidvalidity": 1})),
         "settings" => Ok(json!(*SETTINGS.lock().unwrap_or_else(|e| e.into_inner()))),
         "set_setting" => {
             let key = req.get("key").and_then(Value::as_str).ok_or("missing key")?;
@@ -369,6 +441,34 @@ mod tests {
         assert!(ask(json!({"cmd": "set_setting", "key": "linger", "value": 5})).is_err());
         assert!(ask(json!({"cmd": "set_setting", "value": 10})).is_err());
         assert_eq!(ask(json!({"cmd": "settings"})).unwrap(), changed);
+    }
+
+    #[test]
+    fn a_conversation_lists_the_replies_around_a_message() {
+        let found = dispatch(&json!({"cmd": "thread", "folder": "INBOX", "uid": 211}), ME.1).unwrap();
+        let list = found["messages"].as_array().unwrap();
+        assert!(list.len() >= 3);
+        assert_eq!(found["self"], 211);
+        assert!(list.iter().any(|m| m["uid"] == 211));
+        assert!(list.windows(2).all(|w| w[0]["timestamp"].as_i64() <= w[1]["timestamp"].as_i64()));
+        for m in list {
+            let open = json!({"cmd": "open", "folder": found["folder"], "uid": m["uid"]});
+            assert_eq!(dispatch(&open, ME.1).unwrap()["subject"], m["subject"]);
+        }
+        assert_eq!(dispatch(&json!({"cmd": "thread", "folder": "INBOX", "uid": 210}), ME.1).unwrap()["messages"], json!([]));
+    }
+
+    #[test]
+    fn a_sample_draft_can_be_edited() {
+        let page = dispatch(&json!({"cmd": "list", "folder": "[Gmail]/Drafts"}), ME.1).unwrap();
+        let uid = &page["messages"][0]["uid"];
+        let draft = dispatch(&json!({"cmd": "draft", "folder": "[Gmail]/Drafts", "uid": uid, "mode": "edit"}), ME.1).unwrap();
+        assert_eq!(draft["to"], "\"Jonas Weber\" <jonas@weber.example>");
+        assert!(draft["body"].as_str().unwrap().starts_with("Hi Jonas,\n"), "{draft}");
+        // Nothing is stored, but the window gets the answer it expects.
+        let saved = dispatch(&json!({"cmd": "save_draft", "subject": "x"}), ME.1).unwrap();
+        assert_eq!(saved["folder"], "[Gmail]/Drafts");
+        assert!(saved["uid"].as_u64().unwrap() > 0);
     }
 
     #[test]

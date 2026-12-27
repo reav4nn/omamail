@@ -3,8 +3,9 @@ use lettre::message::header::ContentType;
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters, TlsVersion};
+use lettre::address::Envelope;
 use lettre::{Message, SmtpTransport, Transport};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
 
@@ -23,9 +24,33 @@ pub struct Outgoing {
     pub in_reply_to: String,
     pub references: String,
     /// Forward the original mail's attachments: (folder, uid) of the source.
+    /// A draft being edited is its own source.
     pub forward_folder: String,
     pub forward_uid: u32,
+    /// Only the first so many of them; None for all. A draft saved from the
+    /// composer holds the originals first, then the files picked there.
+    pub forward_take: Option<usize>,
+    /// The saved draft this mail came from, to be removed once this one is
+    /// sent or saved.
+    pub replaces: Option<DraftRef>,
 }
+
+/// A draft in Gmail's Drafts folder.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DraftRef {
+    pub folder: String,
+    pub uid: u32,
+    pub uidvalidity: u32,
+}
+
+/// A draft ready to be stored, and the Message-ID to find it by afterwards.
+pub struct BuiltDraft {
+    pub raw: Vec<u8>,
+    pub message_id: String,
+}
+
+type Forwarded = Vec<(String, String, Vec<u8>)>;
 
 /// `<random@sender-domain>`: lettre's default would put this machine's
 /// hostname into every sent mail.
@@ -40,8 +65,9 @@ fn message_id(email: &str) -> String {
     format!("<{id}@{domain}>")
 }
 
-pub fn parse_recipients(field: &str) -> Result<Vec<Mailbox>, String> {
-    // Split on commas outside quotes so `"Doe, John" <j@x.az>` stays whole.
+/// The recipients as written, one text each. Splits on commas outside
+/// quotes so `"Doe, John" <j@x.az>` stays whole.
+fn split_recipients(field: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
     // Inside quotes, `\"` and `\\` are escapes, as the composer writes them.
@@ -71,6 +97,12 @@ pub fn parse_recipients(field: &str) -> Result<Vec<Mailbox>, String> {
         .into_iter()
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
+        .collect()
+}
+
+pub fn parse_recipients(field: &str) -> Result<Vec<Mailbox>, String> {
+    split_recipients(field)
+        .into_iter()
         .map(|p| p.parse::<Mailbox>().map_err(|_| format!("Not a valid address: {p}")))
         .collect()
 }
@@ -86,7 +118,7 @@ pub fn send(
     account: &Account,
     password: &str,
     out: &Outgoing,
-    forwarded: Vec<(String, String, Vec<u8>)>,
+    forwarded: Forwarded,
 ) -> Result<(), String> {
     let message = build_message(account, out, forwarded)?;
     // Gmail stores a copy in Sent by itself, so nothing is appended over IMAP.
@@ -111,21 +143,70 @@ pub fn send(
     Ok(())
 }
 
-fn build_message(account: &Account, out: &Outgoing, forwarded: Vec<(String, String, Vec<u8>)>) -> Result<Message, String> {
+fn build_message(account: &Account, out: &Outgoing, forwarded: Forwarded) -> Result<Message, String> {
+    assemble(account, out, forwarded, message_id(&account.email), false)
+}
+
+/// The mail as a draft: it may have no recipient yet, and it keeps its Bcc
+/// header, which is how the draft remembers them.
+pub fn build_draft(account: &Account, out: &Outgoing, forwarded: Forwarded) -> Result<BuiltDraft, String> {
+    let message_id = message_id(&account.email);
+    let message = assemble(account, out, forwarded, message_id.clone(), true)?;
+    Ok(BuiltDraft { raw: message.formatted(), message_id })
+}
+
+/// The same for a draft nobody is there to correct: what cannot be stored as
+/// it is must not cost the rest. Text that is no address yet goes on top of
+/// the body, and files that cannot be read any more are left out.
+pub fn build_draft_leniently(account: &Account, out: &Outgoing, forwarded: Forwarded) -> Result<BuiltDraft, String> {
+    let mut aside = String::new();
+    let mut keep = |label: &str, field: &str| {
+        let (good, bad): (Vec<_>, Vec<_>) =
+            split_recipients(field).into_iter().partition(|p| p.parse::<Mailbox>().is_ok());
+        if !bad.is_empty() {
+            aside.push_str(&format!("{label}: {}\n", bad.join(", ")));
+        }
+        good.join(", ")
+    };
+    let (to, cc, bcc) = (keep("To", &out.to), keep("Cc", &out.cc), keep("Bcc", &out.bcc));
+    let plain = |text: &str| text.split(['\r', '\n']).collect::<Vec<_>>().join(" ");
+    let mut draft = Outgoing {
+        to,
+        cc,
+        bcc,
+        subject: plain(&out.subject),
+        body: if aside.is_empty() { out.body.clone() } else { format!("{aside}\n{}", out.body) },
+        files: out.files.iter().filter(|f| Path::new(f).is_file()).cloned().collect(),
+        in_reply_to: plain(&out.in_reply_to),
+        references: plain(&out.references),
+        ..Default::default()
+    };
+    build_draft(account, &draft, forwarded).or_else(|_| {
+        draft.files.clear();
+        build_draft(account, &draft, vec![])
+    })
+}
+
+fn assemble(account: &Account, out: &Outgoing, forwarded: Forwarded, message_id: String, draft: bool) -> Result<Message, String> {
     let to = parse_recipients(&out.to)?;
     let cc = parse_recipients(&out.cc)?;
     let bcc = parse_recipients(&out.bcc)?;
-    if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+    if !draft && to.is_empty() && cc.is_empty() && bcc.is_empty() {
         return Err("Add at least one recipient".into());
     }
     let from: Mailbox = account.email.parse().map_err(|_| "Your account address is invalid".to_string())?;
 
     // lettre only generates a Message-ID when asked; replies need one.
     let mut builder = Message::builder()
-        .from(from)
+        .from(from.clone())
         .subject(single_line(&out.subject, "Subject")?)
         .date_now()
-        .message_id(Some(message_id(&account.email)));
+        .message_id(Some(message_id));
+    if draft {
+        // lettre wants an envelope, which a draft never uses.
+        let envelope = Envelope::new(Some(from.email.clone()), vec![from.email]).map_err(|e| e.to_string())?;
+        builder = builder.envelope(envelope).keep_bcc();
+    }
     for m in to {
         builder = builder.to(m);
     }
@@ -340,6 +421,27 @@ mod tests {
         let message = build_message(&Account::gmail("me@example.test"), &only_bcc, vec![]).unwrap();
         assert_eq!(message.envelope().to().iter().map(|a| a.to_string()).collect::<Vec<_>>(), ["hidden@example.test"]);
         assert!(!String::from_utf8(message.formatted()).unwrap().contains("hidden@example.test"));
+    }
+
+    #[test]
+    fn a_draft_nobody_can_correct_keeps_everything_typed() {
+        let out = Outgoing {
+            to: "Ann <ann@example.test>, ley".into(),
+            bcc: "carl@".into(),
+            subject: "Two\nlines".into(),
+            body: "Salam".into(),
+            files: vec!["/nonexistent/omamail.pdf".into()],
+            ..Default::default()
+        };
+        let account = Account::gmail("me@example.test");
+        assert!(build_draft(&account, &out, vec![]).is_err());
+        let built = build_draft_leniently(&account, &out, vec![]).unwrap();
+        let draft = crate::message::draft(&built.raw, "edit", "me@example.test").unwrap();
+        assert_eq!(draft.to, "\"Ann\" <ann@example.test>");
+        assert_eq!(draft.subject, "Two lines");
+        assert_eq!(draft.body, "To: ley\nBcc: carl@\n\nSalam");
+        assert!(draft.attachments.is_empty());
+        assert!(String::from_utf8(built.raw).unwrap().contains(&built.message_id));
     }
 
     #[test]

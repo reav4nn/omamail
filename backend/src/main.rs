@@ -31,7 +31,7 @@ fn main() {
     tls::install_default_provider();
     match std::env::args().nth(1).as_deref() {
         // The demo build (screenshots) must never act on the real account.
-        Some("watch" | "update-check" | "copy" | "open") if cfg!(feature = "demo") => {
+        Some("watch" | "update-check" | "copy" | "open" | "compose") if cfg!(feature = "demo") => {
             eprintln!("omamail: the demo build only serves the window");
             std::process::exit(2);
         }
@@ -41,6 +41,7 @@ fn main() {
         Some("watch") => std::process::exit(watch::run()),
         Some("update-check") => std::process::exit(update::check()),
         Some(cmd @ ("copy" | "open")) => std::process::exit(watch::click(cmd, &std::env::args().skip(2).collect::<Vec<_>>())),
+        Some("compose") => std::process::exit(watch::compose(&std::env::args().skip(2).collect::<Vec<_>>())),
         Some("--version") => println!("omamail {}", env!("CARGO_PKG_VERSION")),
         _ => {
             eprintln!(
@@ -48,6 +49,7 @@ fn main() {
             );
             eprintln!("       omamail attach  # the same, through a backend kept signed in between windows");
             eprintln!("       omamail watch   # new-mail notifications (run as a user service)");
+            eprintln!("       omamail compose mailto:...   # start a mail to that address in the window");
             eprintln!(
                 "       omamail update-check   # notify when the plugin has updates (run by a user timer)"
             );

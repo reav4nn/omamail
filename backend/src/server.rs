@@ -7,8 +7,11 @@
 //!   event    {"event": "changed", "folder": "INBOX", "session": token}
 //! Requests run one at a time on a worker thread that owns the IMAP
 //! connection; a second connection sits in IDLE on INBOX to push changes.
+//! The one exception is `hold`, the mail being written in the window, which
+//! is answered as it is read (see drafts.rs).
 
 mod account_commands;
+mod drafts;
 mod linger;
 #[cfg(feature = "demo")]
 mod demo_commands;
@@ -90,6 +93,11 @@ impl Out {
         Out { sink: Arc::clone(&self.sink), client: None }
     }
 
+    /// Whether the window this answers is still there.
+    fn attached(&self) -> bool {
+        self.sink.lock().is_ok_and(|s| s.writer.is_some() && self.client.is_none_or(|c| c == s.client))
+    }
+
     fn attach(&self, client: u64, writer: Box<dyn Write + Send>) {
         if let Ok(mut sink) = self.sink.lock() {
             sink.client = client;
@@ -113,6 +121,8 @@ fn client_of(req: &Value) -> u64 {
 
 /// Set on each request by the backend itself, never taken from the window.
 const CLIENT: &str = "_client";
+/// Marks the backend's own requests, likewise.
+const CHORE: &str = "_chore";
 
 struct Failure {
     code: &'static str,
@@ -221,6 +231,8 @@ struct Server {
     /// account of `epoch`. Memory only; shared with the send thread, which
     /// adds the recipients of a message once it went out.
     contacts: Arc<Mutex<Option<(u64, crate::contacts::Index)>>>,
+    /// The way back into the worker, for work that is not the window's.
+    inbox: Inbox,
 }
 
 /// Messages moved into `folder` as `uids`, and where they came from.
@@ -520,6 +532,8 @@ impl Server {
             }
             "move" => self.move_messages(req),
             "undo" => self.undo_move(req),
+            "thread" => self.conversation(req),
+            "save_draft" => self.save_draft(req),
             "attachment" => self.save_attachment(req),
             "draft" => {
                 let folder = str_arg(req, "folder")?.to_string();
@@ -548,17 +562,44 @@ impl Server {
         }
     }
 
+    /// The rest of a message's conversation, for the list over the reader.
+    fn conversation(&mut self, req: &Value) -> Reply {
+        let folder = str_arg(req, "folder")?.to_string();
+        let uid = u32_arg(req, "uid")?;
+        let validity = optional_u32(req, "uidvalidity");
+        // Whatever the window asks next goes first, and it asks again.
+        if self.waiting() || !self.session()?.mailbox.is_connected() {
+            return Ok(no_conversation());
+        }
+        let found = self.session()?.mailbox.conversation(&folder, uid, validity, CONVERSATION_MAX)?;
+        Ok(found.map_or_else(no_conversation, |c| json!(c)))
+    }
+
+    /// Moves messages to a system folder (`to`, a role) or to one of the
+    /// user's own labels or the inbox (`path`).
     fn move_messages(&mut self, req: &Value) -> Reply {
         let folder = str_arg(req, "folder")?.to_string();
         let uids = uids_arg(req)?;
-        let role = str_arg(req, "to")?.to_string();
+        let role = req.get("to").and_then(Value::as_str).unwrap_or_default().to_string();
         let s = self.session()?;
-        let dest = s
-            .mailbox
-            .folder_by_role(&role)?
-            .ok_or_else(|| fail(format!("This account has no {role} folder")))?;
+        let dest = if let Some(path) = req.get("path").and_then(Value::as_str) {
+            s.mailbox
+                .label(path)?
+                .ok_or_else(|| fail("Mail cannot be moved to that folder"))?
+        } else {
+            let role = str_arg(req, "to")?;
+            s.mailbox
+                .folder_by_role(role)?
+                .ok_or_else(|| fail(format!("This account has no {role} folder")))?
+        };
         if dest == folder {
             return Err(fail("The message is already there"));
+        }
+        // These hold mail by what it is, not by where it was put: moving it
+        // out would delete it, or take its star. It gets the label and stays.
+        if role.is_empty() && s.mailbox.keeps_its_mail(&folder)? {
+            s.mailbox.copy_to(&folder, &uids, &dest, optional_u32(req, "uidvalidity"))?;
+            return Ok(json!({"undo": null, "copied": true}));
         }
         let validity = optional_u32(req, "uidvalidity");
         let moved = s.mailbox.move_to(&folder, &uids, &dest, validity)?;
@@ -578,7 +619,7 @@ impl Server {
                 copy: role == "all",
             }
         });
-        Ok(json!({"undo": self.undo.as_ref().map(|u| u.id)}))
+        Ok(json!({"undo": self.undo.as_ref().map(|u| u.id), "copied": false}))
     }
 
     /// Puts the last move back, if `undo` still names it. Kept for another
@@ -726,18 +767,9 @@ impl Server {
             Ok(o) => o,
             Err(e) => return Some(Err(fail(format!("bad message: {e}")))),
         };
-        let forwarded = if outgoing.forward_uid > 0 {
-            match self.raw(
-                &outgoing.forward_folder,
-                outgoing.forward_uid,
-                false,
-                optional_u32(req, "uidvalidity"),
-            ) {
-                Ok(raw) => message::all_attachments(&raw),
-                Err(e) => return Some(Err(e)),
-            }
-        } else {
-            vec![]
+        let forwarded = match self.forwarded(&outgoing, optional_u32(req, "uidvalidity")) {
+            Ok(files) => files,
+            Err(e) => return Some(Err(e)),
         };
         let (account, password) = match self.session() {
             Ok(s) => (s.account.clone(), s.password.clone()),
@@ -747,20 +779,38 @@ impl Server {
         let sending = self.sending.clone();
         let contacts = Arc::clone(&self.contacts);
         let epoch = self.epoch;
+        // On its way out it is no draft any more; if it does not get out, it
+        // is one again.
+        let inbox = self.inbox.clone();
+        let draft = held_form(req, self.active_id());
+        inbox.hold(None);
         sending.store(true, Ordering::Release);
         std::thread::spawn(move || {
             let reply = match send::send(&account, &password, &outgoing, forwarded) {
                 Ok(()) => {
                     remember_recipients(&contacts, epoch, &outgoing);
+                    if let Some(old) = &outgoing.replaces {
+                        inbox.chore(json!({"cmd": DISCARD_DRAFT, "owner": draft["owner"], "draft": old}));
+                    }
                     json!({"id": id, "ok": true, "data": null})
                 }
-                Err(e) => json!({"id": id, "ok": false, "code": "error", "error": e}),
+                Err(e) => {
+                    inbox.put_back(draft, &e, &out);
+                    json!({"id": id, "ok": false, "code": "error", "error": e})
+                }
             };
             sending.store(false, Ordering::Release);
             out.emit(&reply);
         });
         None
     }
+}
+
+/// Messages listed of one conversation.
+const CONVERSATION_MAX: usize = 50;
+
+fn no_conversation() -> Value {
+    json!({"messages": []})
 }
 
 /// Recipients scanned in the Sent folder when the suggestions are built.
@@ -982,21 +1032,25 @@ fn cmd_of(req: &Value) -> &str {
 /// Requests that only read. A request may run ahead of these, never ahead
 /// of one that changes the mailbox or the account.
 fn reads_only(req: &Value) -> bool {
-    matches!(cmd_of(req), "status" | "cached" | "list" | "search" | "folders" | "unread" | "prefetch")
+    matches!(cmd_of(req), "status" | "cached" | "list" | "search" | "folders" | "unread" | "prefetch" | "thread")
 }
+
+/// Requests for what the user may look at next.
+const AHEAD: [&str; 2] = ["thread", "prefetch"];
 
 /// Picks the next request to run. Requests run one at a time on one IMAP
 /// connection, so a message the user clicked would otherwise wait behind
 /// the folder counts and list pages queued when the window opened. An
-/// `open` goes first when only reads are ahead of it, and a read-ahead
-/// (`prefetch`) waits for everything else; a newer one replaces it.
-/// Read-aheads replaced by a newer one are put in `dropped`, to be answered
-/// with nothing warmed.
+/// `open` goes first when only reads are ahead of it, and what is only read
+/// ahead (`AHEAD`) waits for everything else; a newer one replaces it. Those
+/// replaced are put in `dropped`, to be answered with nothing found.
 fn next_request(queue: &mut VecDeque<Value>, dropped: &mut Vec<Value>) -> Option<Value> {
-    let prefetches: Vec<usize> = (0..queue.len()).filter(|&i| cmd_of(&queue[i]) == "prefetch").collect();
-    if let Some((_, older)) = prefetches.split_last() {
-        for &i in older.iter().rev() {
-            dropped.extend(queue.remove(i));
+    for cmd in AHEAD {
+        let asked: Vec<usize> = (0..queue.len()).filter(|&i| cmd_of(&queue[i]) == cmd).collect();
+        if let Some((_, older)) = asked.split_last() {
+            for &i in older.iter().rev() {
+                dropped.extend(queue.remove(i));
+            }
         }
     }
     let mut pick = None;
@@ -1010,7 +1064,7 @@ fn next_request(queue: &mut VecDeque<Value>, dropped: &mut Vec<Value>) -> Option
         }
     }
     let pick = pick
-        .or_else(|| queue.iter().position(|r| cmd_of(r) != "prefetch"))
+        .or_else(|| queue.iter().position(|r| !AHEAD.contains(&cmd_of(r))))
         .unwrap_or(0);
     queue.remove(pick)
 }
@@ -1077,11 +1131,14 @@ struct Inbox {
     tx: mpsc::SyncSender<Value>,
     queued: Arc<AtomicUsize>,
     limit: usize,
+    held: Arc<Mutex<Option<Held>>>,
+    /// Work the backend gave the worker and that is not done yet.
+    chores: Arc<AtomicUsize>,
 }
 
 impl Inbox {
     fn new(tx: mpsc::SyncSender<Value>, queued: Arc<AtomicUsize>, limit: usize) -> Self {
-        Inbox { tx, queued, limit }
+        Inbox { tx, queued, limit, held: Arc::default(), chores: Arc::default() }
     }
 
     fn try_send(&self, req: Value) -> Result<(), SendError> {
@@ -1142,6 +1199,12 @@ fn ingest_requests(
                         obj.remove(CLIENT);
                     }
                 }
+                obj.remove(CHORE);
+                if obj.get("cmd").and_then(Value::as_str) == Some("hold") {
+                    tx.hold(obj.remove("draft"));
+                    replies.emit(&json!({"id": obj.get("id"), "ok": true, "data": null}));
+                    continue;
+                }
                 match tx.try_send(Value::Object(obj)) {
                     Ok(()) => {}
                     Err(SendError::Full(req)) => {
@@ -1171,6 +1234,7 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
     let (tx, rx) = mpsc::sync_channel::<Value>(MAX_PENDING);
     let queued = Arc::new(AtomicUsize::new(0));
     let inbox = Inbox::new(tx, Arc::clone(&queued), MAX_PENDING);
+    let worker_inbox = inbox.clone();
     let worker_out = out;
     std::thread::spawn(move || {
         let boot = accounts::nonce();
@@ -1184,7 +1248,7 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
             };
             Ok((panel, Server { out: worker_out.clone(), session: None, accounts, boot, epoch: 0,
                 credential_error: String::new(), sending, images: vec![],
-                raw_cache: VecDeque::new(), pending: Arc::clone(&queued), deferred_seen: None, undo: None, undo_seq: 0, contacts: Arc::new(Mutex::new(None)) }))
+                raw_cache: VecDeque::new(), pending: Arc::clone(&queued), deferred_seen: None, undo: None, undo_seq: 0, contacts: Arc::new(Mutex::new(None)), inbox: worker_inbox }))
         });
         let (_panel, mut server) = match init {
             Ok(s) => s,
@@ -1220,11 +1284,18 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
                 server.pending.fetch_sub(taken, Ordering::AcqRel);
             }
             for req in dropped {
+                let nothing = if cmd_of(&req) == "thread" { no_conversation() } else { json!([]) };
                 worker_out
                     .for_client(client_of(&req))
-                    .emit(&json!({"id": req.get("id").cloned().unwrap_or(Value::Null), "ok": true, "data": []}));
+                    .emit(&json!({"id": req.get("id").cloned().unwrap_or(Value::Null), "ok": true, "data": nothing}));
             }
             let Some(req) = next else { continue };
+            if req.get(CHORE).is_some() {
+                server.out = worker_out.events();
+                server.do_chore(&req);
+                server.inbox.chores.fetch_sub(1, Ordering::AcqRel);
+                continue;
+            }
             let id = req.get("id").cloned().unwrap_or(Value::Null);
             server.out = worker_out.for_client(client_of(&req));
             server.announce_connect(&req);
@@ -1243,17 +1314,22 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
     inbox
 }
 
+use drafts::{DISCARD_DRAFT, Held, held_form};
 pub use linger::{attach, linger};
 
 /// `omamail serve`: one window on stdin and stdout, ending with it.
 pub fn run() {
     if !cfg!(feature="demo") { liveness::start(); }
     let out = Out::new(Some(Box::new(std::io::stdout())));
-    let tx = start_worker(out.clone(), Arc::default(), false);
+    let sending = Arc::new(AtomicBool::new(false));
+    let tx = start_worker(out.clone(), Arc::clone(&sending), false);
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     ingest_requests(&mut reader, None, &tx, &out);
-    // stdin closed: the window is gone, so the process ends with it.
+    // stdin closed: the window is gone, so the process ends with it, once
+    // what was written in it is out or in Drafts.
+    out.detach(0);
+    tx.settle(&sending);
 }
 
 #[cfg(test)]
@@ -1344,6 +1420,33 @@ mod tests {
         let last = next_request(&mut q, &mut dropped).unwrap();
         assert_eq!(last["id"], 2);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn a_conversation_waits_like_the_read_ahead_does() {
+        let mut q = queue_of(&["thread", "prefetch", "thread", "folders", "open"]);
+        let mut dropped = vec![];
+        let order: Vec<String> = std::iter::from_fn(|| next_request(&mut q, &mut dropped))
+            .map(|r| format!("{}{}", cmd_of(&r), r["id"]))
+            .collect();
+        assert_eq!(order, ["open4", "folders3", "prefetch1", "thread2"]);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0]["id"], 0);
+    }
+
+    #[test]
+    fn a_mail_being_written_is_held_even_when_the_worker_is_busy() {
+        let (tx, _rx) = mpsc::sync_channel::<Value>(1);
+        let inbox = Inbox::new(tx, Arc::new(AtomicUsize::new(1)), 1);
+        let buf = Shared::default();
+        let out = Out::new(Some(Box::new(buf.clone())));
+        let input = "{\"id\":5,\"cmd\":\"hold\",\"draft\":{\"owner\":\"a\",\"body\":\"x\"}}\n";
+        ingest_requests(&mut std::io::Cursor::new(input), None, &inbox, &out);
+        assert_eq!(inbox.held("a"), Some(json!({"owner": "a", "body": "x"})));
+        let reply: Value = serde_json::from_slice(&buf.0.lock().unwrap()).unwrap();
+        assert_eq!(reply, json!({"id": 5, "ok": true, "data": null}));
+        ingest_requests(&mut std::io::Cursor::new("{\"id\":6,\"cmd\":\"hold\",\"draft\":null}\n"), None, &inbox, &out);
+        assert_eq!(inbox.held("a"), None);
     }
 
     #[test]

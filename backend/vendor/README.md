@@ -15,6 +15,9 @@ The MIT and Apache licenses come from that upstream commit.
 keeps that API and all existing parser behavior, removing the trailing
 semicolon from the four function-forwarding arms in `src/macros.rs`.
 These macros must return their parser result in expression position.
+One addition: `FETCH` replies may carry Gmail's `X-GM-MSGID` and
+`X-GM-THRID` (`GmailMsgId`, `GmailThrId`), which the reader's conversation
+list asks for; the original parser fails on the whole reply.
 The crate denies `semicolon_in_expressions_from_macros` to prevent regression.
 
 As a path dependency, this crate no longer receives Cargo's registry lint

@@ -13,7 +13,8 @@ impl Server {
         json!({"configured": self.session.is_some() || (cfg!(feature="demo") && self.accounts.selected().is_some()),
             "email": self.accounts.selected().map(|e| &e.account.email), "account": self.active_id(),
             "accounts": self.accounts.accounts.iter().map(|e| json!({"id":e.id, "email":e.account.email})).collect::<Vec<_>>(),
-            "session": self.token(), "version":VERSION, "error":self.credential_error})
+            "session": self.token(), "version":VERSION, "error":self.credential_error,
+            "held": self.inbox.held(self.active_id())})
     }
     pub(super) fn restore(&mut self) {
         self.credential_error.clear();
@@ -63,6 +64,9 @@ impl Server {
                 .map_err(fail)?;
             self.accounts = next;
             drop(lock);
+            if self.inbox.held(id).is_some() {
+                self.inbox.hold(None);
+            }
             // Best effort: what is left behind only names an address.
             let mut settings = Settings::load();
             let before = settings.clone();

@@ -13,6 +13,7 @@
 //! is checked to be the same user (SO_PEERCRED), so mail never crosses to
 //! another account on the machine.
 
+use super::drafts::Saving;
 use super::{Inbox, Out, VERSION, ingest_requests, start_worker};
 use crate::liveness;
 use crate::settings::Settings;
@@ -32,8 +33,6 @@ use std::time::{Duration, Instant};
 const START_WAIT: Duration = Duration::from_secs(5);
 const HELLO_WAIT: Duration = Duration::from_secs(3);
 const HELLO: &str = "omamail-attach";
-/// How long a leaving backend waits for a message being sent.
-const SEND_WAIT: Duration = Duration::from_secs(60);
 
 fn my_uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
@@ -225,16 +224,13 @@ pub fn linger() {
     let sending = Arc::new(AtomicBool::new(false));
     let tx = start_worker(out.clone(), Arc::clone(&sending), true);
     let leave = |path: &Path| {
-        // A message on its way out is finished first.
-        let deadline = Instant::now() + SEND_WAIT;
-        while sending.load(Ordering::Acquire) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        tx.settle(&sending);
         let _ = std::fs::remove_file(path);
         std::process::exit(0);
     };
     let mut client = 0u64;
     let mut current: Option<UnixStream> = None;
+    let mut saving = Saving::default();
     // When the last window left; None while one is attached.
     let alone = Arc::new(Mutex::new(Some((Instant::now(), startup_wait(linger_wait())))));
     loop {
@@ -277,9 +273,20 @@ pub fn linger() {
                 current = Some(stream);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                let gone = alone.lock().ok().and_then(|a| *a).is_some_and(|(t, wait)| t.elapsed() >= wait);
-                if gone {
-                    leave(&path);
+                match alone.lock().ok().and_then(|a| *a) {
+                    None => saving.reset(),
+                    // What was being written is saved before leaving, however
+                    // long Gmail stays out of reach; a window opened
+                    // meanwhile finds this backend, and the mail.
+                    Some((left, wait)) if tx.unsaved() => {
+                        if !tx.busy() && !sending.load(Ordering::Acquire) && saving.due(left.elapsed(), wait) {
+                            tx.save_held();
+                        }
+                    }
+                    Some((left, wait)) if left.elapsed() >= wait => {
+                        leave(&path);
+                    }
+                    Some(_) => {}
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }

@@ -144,6 +144,8 @@ pub enum AttributeValue<'a> {
     Envelope(Box<Envelope<'a>>),
     Flags(Vec<&'a str>),
     InternalDate(&'a str),
+    GmailMsgId(u64), // X-GM-EXT-1
+    GmailThrId(u64), // X-GM-EXT-1
     ModSeq(u64), // RFC 4551, section 3.3.2
     Rfc822(Option<&'a [u8]>),
     Rfc822Header(Option<&'a [u8]>),

@@ -416,6 +416,18 @@ named!(msg_att_uid<AttributeValue>, do_parse!(
     (AttributeValue::Uid(num))
 ));
 
+named!(msg_att_gmail_msg_id<AttributeValue>, do_parse!(
+    tag_no_case!("X-GM-MSGID ") >>
+    num: number_64 >>
+    (AttributeValue::GmailMsgId(num))
+));
+
+named!(msg_att_gmail_thr_id<AttributeValue>, do_parse!(
+    tag_no_case!("X-GM-THRID ") >>
+    num: number_64 >>
+    (AttributeValue::GmailThrId(num))
+));
+
 named!(msg_att<AttributeValue>, alt!(
     msg_att_body_section |
     msg_att_body_structure |
@@ -427,6 +439,8 @@ named!(msg_att<AttributeValue>, alt!(
     msg_att_rfc822_header |
     msg_att_rfc822_size |
     msg_att_rfc822_text |
+    msg_att_gmail_msg_id |
+    msg_att_gmail_thr_id |
     msg_att_uid
 ));
 
@@ -629,6 +643,21 @@ mod tests {
                 assert_eq!(ids[0], 12345);
                 assert_eq!(ids[1], 67890);
             },
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+    }
+
+    #[test]
+    fn test_gmail_ids() {
+        match parse_response(b"* 4 FETCH (X-GM-THRID 1266894439832287888 X-GM-MSGID 18446744073709551615 UID 12)\r\n") {
+            Ok((_, Response::Fetch(4, attrs))) => assert_eq!(
+                attrs,
+                [
+                    AttributeValue::GmailThrId(1_266_894_439_832_287_888),
+                    AttributeValue::GmailMsgId(u64::MAX),
+                    AttributeValue::Uid(12),
+                ]
+            ),
             rsp => panic!("unexpected response {:?}", rsp),
         }
     }
