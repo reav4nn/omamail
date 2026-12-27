@@ -410,6 +410,20 @@ fn summary(fetch: &Fetch) -> Option<Summary> {
     })
 }
 
+/// The list rows of a HEADER_FETCH reply, newest first. imap 2.4 mixes
+/// unsolicited FETCH responses (a flag change made elsewhere, without
+/// headers) into the result: they are not rows of their own.
+fn listed(fetches: &[Fetch]) -> Vec<Summary> {
+    let mut messages: Vec<Summary> = fetches
+        .iter()
+        .filter(|f| f.header().is_some())
+        .filter_map(summary)
+        .collect();
+    messages.sort_by_key(|m| std::cmp::Reverse(m.uid));
+    messages.dedup_by_key(|m| m.uid);
+    messages
+}
+
 pub fn uid_set(uids: &[u32]) -> MailResult<String> {
     let mut sorted: Vec<u32> = uids.to_vec();
     sorted.sort_unstable();
@@ -1074,8 +1088,7 @@ impl Mailbox {
             }
             let lo = hi.saturating_sub(limit - 1).max(1);
             let fetches = mb.session()?.fetch(format!("{lo}:{hi}"), HEADER_FETCH)?;
-            let mut messages: Vec<Summary> = fetches.iter().filter_map(summary).collect();
-            messages.sort_by_key(|m| std::cmp::Reverse(m.uid));
+            let messages = listed(&fetches);
             Ok(Page {
                 messages,
                 total,
@@ -1122,7 +1135,7 @@ impl Mailbox {
             if mb.uidnext > hi + 1 {
                 // `N:*` also answers with the highest UID when it is below N.
                 let fetches = mb.session()?.uid_fetch(format!("{}:*", hi + 1), HEADER_FETCH)?;
-                messages.extend(fetches.iter().filter_map(summary).filter(|m| m.uid > hi));
+                messages.extend(listed(&fetches).into_iter().filter(|m| m.uid > hi));
             }
             messages.sort_by_key(|m| std::cmp::Reverse(m.uid));
             let wanted = (limit as usize).min(mb.exists as usize);
@@ -1268,9 +1281,7 @@ impl Mailbox {
         }
         let set = uid_set(uids)?;
         let fetches = self.session()?.uid_fetch(set, HEADER_FETCH)?;
-        let mut messages: Vec<Summary> = fetches.iter().filter_map(summary).collect();
-        messages.sort_by_key(|m| std::cmp::Reverse(m.uid));
-        Ok(messages)
+        Ok(listed(&fetches))
     }
 
     /// Selects `path` and fetches the headers of messages with a UID above
@@ -1955,6 +1966,55 @@ mod tests {
         assert_eq!(message_id(b"Message-ID: <a b@y>\r\n"), None);
         assert_eq!(message_id("Message-ID: <ə@y>\r\n".as_bytes()), None);
         assert_eq!(message_id("Mə: <x@y>\r\n".as_bytes()), None);
+    }
+
+    #[test]
+    fn flag_updates_in_a_header_fetch_add_no_rows() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut lines = BufReader::new(stream);
+            out.write_all(b"* OK ready\r\n").unwrap();
+            let mut line = String::new();
+            lines.read_line(&mut line).unwrap();
+            let tag = line.split(' ').next().unwrap().to_string();
+            out.write_all(format!("{tag} OK logged in\r\n").as_bytes()).unwrap();
+            line.clear();
+            lines.read_line(&mut line).unwrap();
+            let tag = line.split(' ').next().unwrap().to_string();
+            let header = "From: Ada <ada@example.test>\r\nSubject: Hello\r\n\r\n";
+            let row = |seq: u32, uid: u32| {
+                format!(
+                    "* {seq} FETCH (UID {uid} FLAGS () INTERNALDATE \"01-Jan-2026 10:00:00 +0000\" \
+                     BODY[HEADER.FIELDS (FROM TO SUBJECT DATE CONTENT-TYPE)] {{{}}}\r\n{header})\r\n",
+                    header.len()
+                )
+            };
+            let reply = format!(
+                "{}* 2 FETCH (UID 12 FLAGS (\\Seen))\r\n{}* 1 FETCH (UID 11 FLAGS (\\Seen))\r\n{}{tag} OK done\r\n",
+                row(1, 11),
+                row(2, 12),
+                row(2, 12),
+            );
+            out.write_all(reply.as_bytes()).unwrap();
+        });
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut client = imap::Client::new(tcp);
+        client.read_greeting().unwrap();
+        let mut session = client.login("me@example.test", "secret").map_err(|(e, _)| e).unwrap();
+        let fetches = session.fetch("1:2", HEADER_FETCH).unwrap();
+        server.join().unwrap();
+
+        let rows = listed(&fetches);
+        let shown: Vec<(u32, &str)> = rows.iter().map(|m| (m.uid, m.subject.as_str())).collect();
+        assert_eq!(shown, [(12, "Hello"), (11, "Hello")]);
+        assert!(rows.iter().all(|m| m.from.len() == 1));
     }
 
     #[test]
