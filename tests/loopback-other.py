@@ -16,6 +16,7 @@ import os
 import socket
 import socketserver
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -23,7 +24,7 @@ import time
 spec = importlib.util.spec_from_file_location('loopback_gmail', Path(__file__).with_name('loopback-gmail.py'))
 gmail = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gmail)
-from loopback_tls import server_context
+from loopback_tls import make_certs, server_context
 
 ME, DRAFT, mail, parsed, unquote = gmail.ME, gmail.DRAFT, gmail.mail, gmail.parsed, gmail.unquote
 INBOX, SENT, DRAFTS, TRASH, SPAM = 'INBOX', 'Sent Messages', 'Drafts', 'Deleted Messages', 'Junk'
@@ -42,6 +43,7 @@ class Store(gmail.Store):
         self.can = 'MOVE UIDPLUS'
         self.full = False           # the server mentions things nobody asked about
         self.login_answer = None
+        self.expunge_answer = None
         self.cut_after = None       # a command after which the line is cut, once
 
     def deliver(self, path, raw, thread=None, seen=True):
@@ -75,10 +77,17 @@ class Imap(gmail.Imap):
             path = unquote(rest.split(' ', 1)[1])
             if store.inside and not path.startswith('INBOX.'):
                 return 'NO only inside INBOX'
+            if path in store.folders:
+                return 'NO [ALREADYEXISTS] it is there'
             store.folders[path], store.next[path], store.validity[path] = {}, 1, 99
+            if store.cut_after == word:
+                store.cut_after = None
+                return None
         elif word == 'LIST' and store.inside:
             for path in store.folders:
                 self.send(f'* LIST () "." "{path}"\r\n')
+        elif word == 'EXPUNGE' and store.expunge_answer:
+            return store.expunge_answer
         elif word == 'EXPUNGE':
             self.expunge(store, set(store.folders[self.path]))
         else:
@@ -475,47 +484,103 @@ def the_smtp_port_need_not_say_how_it_does_tls(desk):
     assert 'smtp_starttls' not in desk.saved()[0]
     direct.refuse = True
     assert w.error('login', email=ME, password=SECRET, server=plain) == '127.0.0.1 rejected the password'
+    # What is wrong is said at once, not what the other way would have met.
+    (desk.root / 'other').mkdir()
+    make_certs(desk.root / 'other')
+    untrusted = gmail.TlsServer(('127.0.0.1', 0), Direct)
+    untrusted.store, untrusted.keeps_copy = desk.store, None
+    untrusted.socket = server_context(desk.root / 'other').wrap_socket(untrusted.socket, server_side=True)
+    threading.Thread(target=untrusted.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True).start()
+    desk.servers.append(untrusted)
+    plain['smtp_port'], begun = untrusted.server_address[1], time.time()
+    assert 'certificate' in w.error('login', email=ME, password=SECRET, server=plain) and time.time() - begun < 5
 
 
 def a_forged_alert_does_not_allow_older_tls(desk):
-    real, hits = desk.imap.server_address[1], []
-    class Between(socketserver.BaseRequestHandler):
-        def handle(self):
-            hits.append(1)
-            if len(hits) == 1:
-                self.request.recv(4096)
-                return self.request.sendall(b'\x15\x03\x03\x00\x02\x02\x28')
-            with socket.create_connection(('127.0.0.1', real)) as on:
-                def pump(a, b):
-                    try:
-                        while data := a.recv(65536):
-                            b.sendall(data)
-                        b.shutdown(socket.SHUT_WR)
-                    except OSError:
-                        pass
-                back = threading.Thread(target=pump, args=(on, self.request), daemon=True)
-                back.start(); pump(self.request, on); back.join()
-    between = socketserver.ThreadingTCPServer(('127.0.0.1', 0), Between)
-    between.daemon_threads = True
-    threading.Thread(target=between.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True).start()
-    desk.servers.append(between)
+    def between(real, starttls):
+        """Passes everything on, but the first try at TLS gets an alert."""
+        hits = []
+        class Between(socketserver.BaseRequestHandler):
+            def handle(self):
+                hits.append(1)
+                with socket.create_connection(('127.0.0.1', real)) as on:
+                    if len(hits) == 1:
+                        for _ in range(2 if starttls else 0):
+                            self.request.sendall(on.recv(4096)); on.sendall(self.request.recv(4096))
+                        if starttls:
+                            self.request.sendall(on.recv(4096))
+                        self.request.recv(4096)
+                        return self.request.sendall(b'\x15\x03\x03\x00\x02\x02\x46')
+                    def pump(a, b):
+                        try:
+                            while data := a.recv(65536):
+                                b.sendall(data)
+                            b.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+                    back = threading.Thread(target=pump, args=(on, self.request), daemon=True)
+                    back.start(); pump(self.request, on); back.join()
+        server = socketserver.ThreadingTCPServer(('127.0.0.1', 0), Between)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True).start()
+        desk.servers.append(server)
+        return server.server_address[1], hits
     w = desk.window()
-    w.ok('login', email=ME, password=SECRET, server=desk.server(imap_port=between.server_address[1]))
-    assert len(hits) >= 2 and 'tls12' not in desk.saved()[0]
+    for key, real, starttls in [('imap_port', desk.imap, False), ('smtp_port', desk.smtp, True)]:
+        port, hits = between(real.server_address[1], starttls)
+        w.session = w.ok('login', email=ME, password=SECRET, server=desk.server(**{key: port}))['session']
+        assert len(hits) >= 2 and 'tls12' not in desk.saved()[0], key
 
 
-def the_next_window_hears_of_a_copy_that_was_refused(desk):
+def a_refused_copy_is_notified_when_the_window_is_gone(desk):
+    path, heard = desk.root / 'bus', []
+    class Bus(socketserver.StreamRequestHandler):
+        def handle(self):
+            assert self.rfile.read(1) == b'\0'
+            while (line := self.rfile.readline()).startswith(b'AUTH') or line.startswith(b'NEGOTIATE'):
+                self.wfile.write(b'OK 0123456789abcdef0123456789abcdef\r\n')
+            for serial in (1, 2):
+                heard.append(self.request.recv(65536))
+                self.wfile.write(b'l\2\0\1' + struct.pack('<IIIBBBBI', 0, serial, 8, 5, 1, ord('u'), 0, serial))
+    bus = socketserver.ThreadingUnixStreamServer(str(path), Bus)
+    bus.daemon_threads = True
+    threading.Thread(target=bus.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True).start()
+    desk.servers.append(bus)
+    desk.env['DBUS_SESSION_BUS_ADDRESS'] = f'unix:path={path}'
     desk.store.append_answer = 'no'
-    w = desk.signed_in('attach')
+    w = desk.signed_in()
     desk.smtp.delay = 0.5
     w.tell('send', **DRAFT)
     time.sleep(0.2)
     w.close()
-    desk.wait('the mail', lambda: desk.store.sent)
-    time.sleep(4)
-    again = desk.window('attach')
-    assert again.status['unfiled'], again.status
-    assert again.ok('status')['unfiled'] is None, 'said once'
+    assert len(desk.store.sent) == 1 and len(heard) == 2, heard
+    assert b'Sent, but not kept in Sent' in heard[1] and ME.encode() in heard[1] and b'Pl' not in heard[1]
+
+
+def a_move_that_is_refused_midway_leaves_the_marks_as_they_were(desk):
+    desk.store.can = ''
+    one, other = desk.store.deliver(INBOX, mail('One')), desk.store.deliver(INBOX, mail('Marked by another program'))
+    desk.folder(INBOX)[other].flags.add('\\Deleted')
+    w = desk.signed_in()
+    desk.store.expunge_answer = 'NO not now'
+    assert 'not now' in w.error('move', folder=INBOX, uids=[one], to='trash')
+    assert '\\Deleted' in desk.folder(INBOX)[other].flags and '\\Deleted' not in desk.folder(INBOX)[one].flags
+
+
+def a_folder_made_elsewhere_meanwhile_is_found(desk):
+    one, two = desk.store.deliver(INBOX, mail('One')), desk.store.deliver(INBOX, mail('Two'))
+    w = desk.signed_in()
+    w.ok('folders')
+    desk.store.folders['Archive'], desk.store.next['Archive'], desk.store.validity['Archive'] = {}, 1, 99
+    w.ok('move', folder=INBOX, uids=[one], to='all')
+    assert len(desk.folder('Archive')) == 1 and not [p for p in desk.store.folders if p.startswith('INBOX/')]
+    # Its answer lost, a CREATE is tried again and refused: it is there.
+    del desk.store.folders[TRASH]
+    w.close()
+    w = desk.window()
+    desk.store.cut_after = 'CREATE'
+    w.ok('move', folder=INBOX, uids=[two], to='trash')
+    assert len(desk.folder('Trash')) == 1 and not [p for p in desk.store.folders if p.startswith('INBOX/')]
 
 
 SCENARIOS = [f for f in list(globals().values()) if callable(f) and getattr(f, '__code__', None) and f.__code__.co_varnames[:1] == ('desk',)

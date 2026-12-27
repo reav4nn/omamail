@@ -17,14 +17,16 @@ Item {
   property string picked: ""
   property string pickedFor: ""
   property bool byHand: false
+  // The domain it was chosen by hand for; "" before there is one.
+  property string handFor: ""
   readonly property string provider: Providers.choose(emailField.text, picked, pickedFor)
   readonly property var service: Providers.byId(provider)
   readonly property bool other: provider === "other"
   readonly property bool asksUser: Providers.asksUser(provider, emailField.text)
   readonly property string refused: Providers.refused(emailField.text, provider, imapRow.host)
-  // The server fields follow the address until something is typed in them or
-  // comes from a saved account. That holds for its domain only (for a saved
-  // user name, for its address), or a password could go to another's server.
+  // The server fields follow the address until something is typed in them,
+  // which holds for that domain, or comes from a saved account, which holds
+  // for its address. Else a password could go to another account's server.
   property var serversFor: null
   property var userFor: null
   // The address the saved account in the fields has.
@@ -42,6 +44,7 @@ Item {
 
   function pick(id) {
     picked = id; pickedFor = Providers.byAddress(emailField.text); byHand = true
+    handFor = Providers.domainOf(emailField.text)
     root.app.signInError = ""
     focusFirst()
   }
@@ -72,6 +75,10 @@ Item {
     if (loaded && address === loaded) return false
     var before = JSON.stringify([provider, fields()])
     loaded = ""
+    if (Providers.whole(domain)) {
+      if (handFor && handFor !== domain) byHand = false
+      handFor = byHand ? domain : ""
+    }
     if (serversFor && serversFor !== domain) serversFor = null
     if (userFor && userFor !== domain) userFor = null
     var saved = root.app.accounts.find(function(a) { return a.email.toLowerCase() === address })
@@ -80,7 +87,7 @@ Item {
       picked = Providers.formFor(saved); pickedFor = Providers.byAddress(address)
       if (saved.server) {
         showServers(Providers.fields(saved)); userField.text = Providers.fields(saved).user
-        serversFor = domain; userFor = address
+        serversFor = address; userFor = address
       } else follow()
     } else {
       // Not to Gmail unasked: the servers are shown, and Gmail can be chosen.

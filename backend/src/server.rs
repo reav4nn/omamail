@@ -818,14 +818,15 @@ impl Server {
             sending.store(false, Ordering::Release);
             out.emit(&reply);
             if let Some((sent, _filing)) = to_keep {
+                let email = account.email.clone();
                 let mut mailbox = Mailbox::new(account, password);
                 if let Err(e) = mailbox.keep_sent(&sent) {
-                    // Any window will do, or the next one.
+                    // Any window will do.
                     let out = out.events();
                     if out.attached() {
                         out.emit(&json!({"event": "unfiled", "error": e.to_string()}));
                     } else {
-                        *lock(&inbox.unfiled) = Some(e.to_string());
+                        crate::watch::notify_unfiled(&email, &e.to_string());
                     }
                 }
                 mailbox.close();
@@ -1181,13 +1182,11 @@ struct Inbox {
     chores: Arc<AtomicUsize>,
     /// Sent messages on their way to the Sent folder.
     filing: Arc<AtomicUsize>,
-    /// Why one did not get there, for the next window that asks.
-    unfiled: Arc<Mutex<Option<String>>>,
 }
 
 impl Inbox {
     fn new(tx: mpsc::SyncSender<Value>, queued: Arc<AtomicUsize>, limit: usize) -> Self {
-        Inbox { tx, queued, limit, held: Arc::default(), chores: Arc::default(), filing: Arc::default(), unfiled: Arc::default() }
+        Inbox { tx, queued, limit, held: Arc::default(), chores: Arc::default(), filing: Arc::default() }
     }
 
     fn try_send(&self, req: Value) -> Result<(), SendError> {

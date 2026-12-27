@@ -10,7 +10,7 @@ function screen(app = {}) {
   const field = () => ({text: '', forceActiveFocus() { s.focus = this; }});
   const sent = [];
   const s = controller('components/SignIn.qml', {Providers, picked: '', pickedFor: '', focus: null,
-    byHand: false, serversFor: null, userFor: null, loaded: '',
+    byHand: false, handFor: '', serversFor: null, userFor: null, loaded: '',
     app: {busy: false, loginAddress: '', accounts: [], signInError: '', signIn: (...args) => sent.push(plain(args)), ...app},
     emailField: field(), passwordField: field(), userField: field(), imapRow: {host: '', port: ''}, smtpRow: {host: '', port: ''}});
   s.root = s;
@@ -116,6 +116,25 @@ test('an address typed over a saved one does not go to the saved servers', () =>
   const other = screen();
   other.s.pick('icloud'); other.address('me@company.org'); other.s.userField.text = 'me@icloud.com'; other.s.userEdited();
   other.address('hans@gmx.de'); assert.deepEqual(other.hosts(), ['other', 'imap.gmx.net', 'mail.gmx.net', '']);
+});
+
+test('each saved address has its own servers, also next to another of its domain', () => {
+  const two = [ACCOUNTS[0], {id: 'D', email: 'bob@example.org', server: {...OWN, imap_host: 'mx.b.example', user: 'bob7'}}];
+  let {s, address, hosts} = screen({loginAddress: 'me@example.org', accounts: two});
+  address('bob@example.org'); assert.deepEqual([hosts()[1], hosts()[3]], ['mx.b.example', 'bob7']);
+  address('bo@example.org'); address('me@example.org'); assert.deepEqual([hosts()[1], hosts()[3]], ['mail.example.org', 'me']);
+  // A server corrected by hand is kept for the address it was corrected for.
+  s.imapRow.host = 'new.example.org'; s.serversEdited(); s.leaveAddress(); assert.equal(hosts()[1], 'new.example.org');
+});
+
+test('a service chosen for one domain is not kept for the next', () => {
+  const {s, address} = screen();
+  address('me@work.example'); s.pick('gmail'); address('you@work.example'); assert.equal(s.provider, 'gmail');
+  address('me@home.example'); assert.equal(s.provider, 'other');
+  // Chosen first, it goes with the first address.
+  const first = screen();
+  first.s.pick('gmail'); first.address('me@work.example'); assert.equal(first.s.provider, 'gmail');
+  first.address('me@home.example'); assert.equal(first.s.provider, 'other');
 });
 
 test('adding a saved address again finds its servers', () => {

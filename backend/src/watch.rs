@@ -199,6 +199,14 @@ fn notify(state: &State, summary: String, body: String, open_uid: Option<u32>) {
     post(summary, body, hints);
 }
 
+/// Says that a mail went out but is not in Sent, when no window is there to
+/// say it.
+pub(crate) fn notify_unfiled(email: &str, error: &str) {
+    let body = format!("{}\n{}", markup_escape(email), markup_escape(error));
+    let hints = [("omarchy-glyph".to_string(), GLYPH.to_string())];
+    let _ = send_notification("Omamail", "Sent, but not kept in Sent", &body, &hints, -1);
+}
+
 /// Waits between attempts to post a notification while nobody shows them
 /// (the shell restarting): about half a minute in all.
 const NOTIFY_RETRIES: [u64; 5] = [1, 2, 4, 8, 15];

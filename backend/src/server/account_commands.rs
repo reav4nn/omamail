@@ -87,17 +87,24 @@ fn try_servers(account: &mut Account, password: &str, ways: &[bool]) -> Result<(
     for starttls in ways {
         account.smtp_starttls = *starttls;
         result = match send::check(account, password) {
-            Err(e) if tls::is_too_old(&e.message) && !account.tls12 => {
+            Err(e) if tls::is_too_old(&e) && !account.tls12 => {
                 account.tls12 = true;
-                send::check(account, password)
+                let older = send::check(account, password);
+                if older.is_ok() {
+                    // The alert may have been forged on the way.
+                    account.tls12 = false;
+                    account.tls12 = send::check(account, password).is_err_and(|e| tls::is_too_old(&e));
+                }
+                older
             }
             result => result,
         };
-        if result.as_ref().map_or_else(|e| e.refused, |()| true) {
+        // The other way is worth a try only after a greeting in plain text.
+        if !result.as_ref().is_err_and(|e| e.contains("InvalidContentType")) {
             break;
         }
     }
-    result.map_err(|e| fail(e.message))
+    result.map_err(fail)
 }
 
 impl Server {
@@ -115,7 +122,7 @@ impl Server {
                 "imap_host":e.account.imap_host, "imap_port":e.account.imap_port,
                 "smtp_host":e.account.smtp_host, "smtp_port":e.account.smtp_port, "user":e.account.user}})).collect::<Vec<_>>(),
             "session": self.token(), "version":VERSION, "error":self.credential_error,
-            "held": held, "held_saved": held_saved.unwrap_or(false), "unfiled": lock(&self.inbox.unfiled).take()})
+            "held": held, "held_saved": held_saved.unwrap_or(false)})
     }
     pub(super) fn restore(&mut self) {
         self.credential_error.clear();

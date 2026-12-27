@@ -1099,6 +1099,11 @@ impl Mailbox {
         if self.is_gmail()? {
             return Ok(None);
         }
+        // Another program may have made it since the folders were read.
+        self.folders(false)?;
+        if let Some(path) = self.folder_by_role(role)? {
+            return Ok(Some(path));
+        }
         // Where every folder has to be inside the inbox, the first is refused.
         let mut made = Err(MailError::Gone);
         for path in [names[0].to_string(), format!("INBOX{}{}", self.delimiter, names[0])] {
@@ -1110,7 +1115,14 @@ impl Mailbox {
                     let _ = self.run(|mb| Ok(mb.session()?.run_command_and_read_response(format!("SUBSCRIBE {name}"))?));
                     break;
                 }
-                Err(MailError::Server(_)) => {}
+                Err(MailError::Server(_)) => {
+                    // Also when it is there: made just now, but the line was
+                    // cut before the server said so.
+                    self.folders(false)?;
+                    if let Some(path) = self.folder_by_role(role)? {
+                        return Ok(Some(path));
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -1684,12 +1696,22 @@ impl Mailbox {
         if let Some(others) = &others {
             self.session()?.uid_store(others, "-FLAGS.SILENT (\\Deleted)")?;
         }
-        self.session()?.uid_store(set, "+FLAGS.SILENT (\\Deleted)")?;
-        self.session()?.expunge()?;
-        if let Some(others) = &others {
-            self.session()?.uid_store(others, "+FLAGS.SILENT (\\Deleted)")?;
+        let mut done = self.session()?.uid_store(set, "+FLAGS.SILENT (\\Deleted)").map(drop);
+        if done.is_ok() {
+            done = self.session()?.expunge().map(drop);
         }
-        Ok(vec![])
+        let done = done.map_err(MailError::from);
+        // After a cut line all of this is tried again. After a refusal the
+        // marks are put back as they were.
+        if !done.as_ref().is_err_and(MailError::is_connection) {
+            if done.is_err() {
+                self.session()?.uid_store(set, "-FLAGS.SILENT (\\Deleted)")?;
+            }
+            if let Some(others) = &others {
+                self.session()?.uid_store(others, "+FLAGS.SILENT (\\Deleted)")?;
+            }
+        }
+        done.map(|()| vec![])
     }
 
     // -------------------------------------------------------------- drafts
