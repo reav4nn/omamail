@@ -120,3 +120,23 @@ test('marked rows change it too', () => {
   answer('flag', true, null);
   assert.equal(p.conversation.messages[2].flagged, p.messages.get(p.cursor).flagged);
 });
+
+test('it is still asked for when the images were loaded before it came', () => {
+  const {p, answer} = panel();
+  p.openCurrent(false); answer('open', true, {uid: 11, uidvalidity: 7, remote_images: 2, images_loaded: false});
+  p.loadImages();
+  assert.equal(p.threadTimer.running, false);
+  answer('open', true, {uid: 11, uidvalidity: 7, remote_images: 2, images_loaded: true});
+  assert.equal(p.threadTimer.running, true);
+});
+
+test('a message moved away leaves the list though the reader has gone on', () => {
+  const {p, requests, answer} = reading();
+  p.openInThread(0); answer('open', true, {uid: 70, uidvalidity: 5});
+  p.moveCurrent('trash'); p.moveInThread(1);
+  answer('move', true, {undo: 2});
+  assert.deepEqual(plain(p.conversation.messages.map(m => m.uid)), [71, 72]);
+  assert.deepEqual(requests.map(r => r.args.uid), [71], 'the one gone on to is still opened');
+  answer('open', true, {uid: 71, uidvalidity: 5});
+  assert.equal(p.view.uid, 71); assert.equal(p.threadIndex(), 0);
+});

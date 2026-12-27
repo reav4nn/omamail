@@ -17,10 +17,25 @@ Item {
   readonly property bool moving: root.app.pickerMode === "move"
   readonly property var choices: root.opened ? root.app.pickerFolders(field.text) : []
   property int activeIndex: 0
+  // The folder chosen with the arrow keys, if any: `choices` is made anew
+  // whenever an unread count changes.
+  property string activePath: ""
   readonly property color muted: Qt.darker(Commons.Color.foreground, 1.6)
 
   function step(by) {
-    if (choices.length > 0) activeIndex = (activeIndex + by + choices.length) % choices.length
+    if (choices.length === 0) return
+    activeIndex = (activeIndex + by + choices.length) % choices.length
+    activePath = choices[activeIndex].path
+  }
+
+  function typed() {
+    activePath = ""
+  }
+
+  function keepActive() {
+    var at = 0
+    for (var i = 0; i < choices.length; i++) if (choices[i].path === activePath) at = i
+    activeIndex = at
   }
 
   function handleKey(event) {
@@ -43,10 +58,11 @@ Item {
   onOpenedChanged: {
     if (!opened) return
     field.text = ""
-    activeIndex = 0
+    typed()
+    keepActive()
     field.forceActiveFocus()
   }
-  onChoicesChanged: activeIndex = 0
+  onChoicesChanged: keepActive()
 
   Rectangle {
     anchors.fill: parent
@@ -84,6 +100,7 @@ Item {
           placeholderText: root.moving
             ? "Move " + (root.app.marked.length > 0 ? root.app.messageCount(root.app.marked.length) + " " : "") + "to…"
             : "Go to…"
+          onTextEdited: { root.typed(); root.keepActive() }
           Keys.onPressed: function(event) { if (root.handleKey(event)) event.accepted = true }
         }
 

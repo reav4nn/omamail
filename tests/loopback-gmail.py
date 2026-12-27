@@ -15,8 +15,11 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
+import socket
 import socketserver
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -56,6 +59,7 @@ class Store:
         self.sent = []
         self.append_answer = None   # 'no': refuse; 'drop': store it, then cut the line
         self.lost = []
+        self.fetch_delay = 0
 
     def add(self, path, message):
         with self.lock:
@@ -221,6 +225,7 @@ class Imap(socketserver.StreamRequestHandler):
         uids, _, tail = args.partition(' ')
         uids = expand(uids, held)
         if verb == 'FETCH':
+            time.sleep(store.fetch_delay)
             for uid in uids:
                 self.fetch(store, uid, tail)
         elif verb == 'STORE':
@@ -353,9 +358,10 @@ class Window:
         self.process.stdin.flush()
 
     def event(self, name):
-        while (reply := json.loads(self.process.stdout.readline())).get('event') != name:
-            pass
-        return reply
+        while text := self.process.stdout.readline():
+            if (reply := json.loads(text)).get('event') == name:
+                return reply
+        raise AssertionError(f'no {name} event')
 
     def close(self):
         self.process.stdin.close()
@@ -387,6 +393,12 @@ class Desk:
                         XDG_CACHE_HOME=str(root / 'cache'), XDG_STATE_HOME=str(root / 'state'),
                         XDG_RUNTIME_DIR=str(root / 'run'), SSL_CERT_FILE=str(certs / 'ca.crt'),
                         DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/omamail-test')
+
+    def backend(self):
+        """The process number of the backend that stays between windows."""
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(str(self.root / 'run/omamail/panel.sock'))
+            return struct.unpack('3i', s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
 
     def script(self, name, body):
         path = self.root / name
@@ -433,6 +445,7 @@ def parsed(raw):
     return email.message_from_bytes(raw, policy=email.policy.default)
 
 
+LIMIT = 30  # seconds for one scenario
 DRAFT = dict(to='"Lee, Ann" <ann@example.test>', cc='carl@example.test', bcc='hidden@example.test', subject='Pläne', body='Salam\n\n-- \nR')
 
 
@@ -619,6 +632,69 @@ def a_backend_stays_until_the_mail_is_saved(desk):
     desk.wait('the held draft in Drafts', lambda: len(desk.folder(DRAFTS)) == 1)
 
 
+def files_that_do_not_fit_stay_in_the_version_before(desk):
+    desk.settings(linger=0)
+    small, big = desk.root / 'small.txt', desk.root / 'big.bin'
+    small.write_text('one')
+    big.write_bytes(b'')
+    os.truncate(big, 19 << 20)
+    w = desk.window('attach')
+    first = w.ok('save_draft', **DRAFT, files=[str(small)])
+    w.ok('hold', draft=dict(DRAFT, subject='Later', owner=ACCOUNT, replaces=first, files=[str(big)],
+                            forward_folder=DRAFTS, forward_uid=first['uid'], uidvalidity=first['uidvalidity']))
+    w.close()
+    desk.wait('the text in Drafts', lambda: len(desk.folder(DRAFTS)) == 2)
+    assert not desk.folder(TRASH) and b'small.txt' in desk.folder(DRAFTS)[first['uid']].raw
+
+
+def a_file_gone_from_the_disk_stays_in_the_version_before(desk):
+    desk.settings(linger=0)
+    notes = desk.root / 'notes.txt'
+    notes.write_text('one')
+    w = desk.window('attach')
+    first = w.ok('save_draft', **DRAFT, files=[str(notes)])
+    notes.unlink()
+    w.ok('hold', draft=dict(DRAFT, subject='Later', owner=ACCOUNT, replaces=first, files=[str(notes)]))
+    w.close()
+    desk.wait('the text in Drafts', lambda: len(desk.folder(DRAFTS)) == 2)
+    assert not desk.folder(TRASH)
+
+
+def a_backend_told_to_end_saves_the_mail_first(desk):
+    w = desk.window('attach')
+    w.ok('hold', draft=dict(DRAFT, owner=ACCOUNT))
+    w.close()
+    # What install.sh does to the backend of the version before.
+    os.kill(desk.backend(), signal.SIGTERM)
+    desk.wait('the backend to leave', lambda: not (desk.root / 'run/omamail/panel.sock').exists())
+    assert [parsed(m.raw)['Subject'] for m in desk.folder(DRAFTS).values()] == ['Pläne']
+
+
+def a_mail_whose_files_cannot_be_fetched_is_not_lost_with_the_window(desk):
+    uid = desk.store.deliver(INBOX, mail('Files'))
+    w = desk.window('attach')
+    desk.store.fetch_delay = 1
+    w.tell('send', **DRAFT, forward_folder=INBOX, forward_uid=uid + 50, uidvalidity=desk.store.validity[INBOX])
+    time.sleep(0.3)
+    w.close()
+    again = desk.window('attach')
+    if not again.status['held']:
+        again.event('unsent')
+    held = again.ok('status')['held']
+    assert held['subject'] == 'Pläne' and held['error'] and not desk.store.sent, held
+
+
+def tells_whether_a_draft_is_still_there(desk):
+    w = desk.window('attach')
+    first = w.ok('save_draft', **DRAFT)
+    w.ok('hold', draft=dict(DRAFT, owner=ACCOUNT, replaces=first))
+    assert w.ok('draft_there', draft=first) is True
+    # Sent from the phone.
+    desk.store.relabel(DRAFTS, first['uid'], SENT, False)
+    assert w.ok('draft_there', draft=first) is False
+    assert w.ok('draft_there', draft=dict(first, uidvalidity=first['uidvalidity'] + 1)) is False
+
+
 def a_mail_that_fails_after_the_window_closed_comes_back(desk):
     desk.smtp.refuse, desk.smtp.delay = True, 1
     w = desk.window('attach')
@@ -760,11 +836,16 @@ def main(binary, names):
             home = root / scenario.__name__[:40]
             home.mkdir()
             desk = Desk(home, binary, root / 'certs')
+            # An answer that never comes ends the scenario, not the run.
+            watchdog = threading.Timer(LIMIT, lambda: [w.process.kill() for w in desk.windows])
+            watchdog.daemon = True
+            watchdog.start()
             try:
                 scenario(desk)
             except Exception:
                 return traceback.format_exc(limit=-2)
             finally:
+                watchdog.cancel()
                 desk.end()
 
         with ThreadPoolExecutor(8) as pool:

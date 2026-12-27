@@ -290,3 +290,38 @@ test('Sent and Drafts list who a mail is to', () => {
   const {p} = panel();
   assert.equal(p.flatten(m).fromName, 'Me'); assert.equal(p.flatten(m).fromEmail, 'a@example.test');
 });
+
+test('a restored mail that was finished elsewhere is not offered again', () => {
+  const restored = saved => {
+    const h = panel();
+    h.p.start(); h.answer('status', true, {...STATUS, held: HELD, held_saved: saved});
+    return h;
+  };
+  let {p, answer, cmds} = restored(true);
+  assert.deepEqual(answer('draft_there', true, false).draft, REF);
+  assert.equal(p.draft, null); assert.match(p.status, /elsewhere/); assert.equal(answer('hold', true, null).draft, null);
+
+  ({p, answer} = restored(true));
+  answer('draft_there', true, true); assert.ok(p.draft); assert.equal(p.sendError, '');
+  ({p, answer} = restored(true));
+  answer('draft_there', false, 'offline'); assert.ok(p.draft); assert.equal(p.sendError, '');
+
+  // What Drafts never had is not thrown away.
+  ({p, answer} = restored(false));
+  answer('draft_there', true, false); assert.ok(p.draft); assert.match(p.sendError, /no longer in Drafts/);
+  ({p, answer} = restored(true));
+  p.composerLoader.item.bodyArea.text = 'more'; answer('draft_there', true, false); assert.ok(p.draft); assert.match(p.sendError, /no longer in Drafts/);
+
+  const fresh = panel();
+  fresh.p.start(); fresh.answer('status', true, {...STATUS, held: {...HELD, replaces: null}, held_saved: false});
+  assert.ok(!fresh.cmds().includes('draft_there'));
+});
+
+test('a held mail that is in Drafts is not saved there again for a notification', () => {
+  const {p, answer, cmds} = panel();
+  p.pendingTarget = {account: 'A', folder: 'INBOX', uid: 42, uidvalidity: 7};
+  p.start();
+  answer('status', true, {...STATUS, held: HELD, held_saved: true});
+  assert.ok(!cmds().includes('save_draft')); assert.equal(answer('hold', true, null).draft, null);
+  assert.equal(p.draft, null); assert.match(p.status, /in Drafts/); assert.ok(cmds().includes('open'));
+});

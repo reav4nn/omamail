@@ -10,11 +10,12 @@ impl Server {
         format!("{}:{}", self.boot, self.epoch)
     }
     pub(super) fn status(&self) -> Value {
+        let (held, held_saved) = self.inbox.held(self.active_id()).unzip();
         json!({"configured": self.session.is_some() || (cfg!(feature="demo") && self.accounts.selected().is_some()),
             "email": self.accounts.selected().map(|e| &e.account.email), "account": self.active_id(),
             "accounts": self.accounts.accounts.iter().map(|e| json!({"id":e.id, "email":e.account.email})).collect::<Vec<_>>(),
             "session": self.token(), "version":VERSION, "error":self.credential_error,
-            "held": self.inbox.held(self.active_id())})
+            "held": held, "held_saved": held_saved.unwrap_or(false)})
     }
     pub(super) fn restore(&mut self) {
         self.credential_error.clear();

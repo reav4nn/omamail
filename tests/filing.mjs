@@ -2,7 +2,7 @@
 // spam and going to a folder by name.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {Fmt, FOLDERS, panel, plain} from './support/panel.mjs';
+import {controller, Fmt, FOLDERS, panel, plain} from './support/panel.mjs';
 
 const ALL = '[Gmail]/All Mail', SPAM = '[Gmail]/Spam', DRAFTS = '[Gmail]/Drafts';
 const names = (...args) => plain(Fmt.matchFolders(FOLDERS, ...args)).map(f => f.name);
@@ -80,4 +80,15 @@ test('! reports spam, and takes it back in Spam', () => {
   for (const folder of ['[Gmail]/Sent Mail', DRAFTS, '[Gmail]/Trash']) {
     ({p, cmds} = panel({folder})); p.reportSpam(); assert.deepEqual(cmds(), [], folder);
   }
+});
+
+test('the chosen folder stays chosen when the unread counts change', () => {
+  const list = names => names.map(name => ({name, path: name}));
+  const c = controller('components/FolderPicker.qml', {choices: list(['Inbox', 'Home', 'Work']), activeIndex: 0, activePath: '', app: {}});
+  c.step(1); c.step(1);
+  c.choices = list(['Inbox', 'Home', 'Work']); c.keepActive();
+  assert.equal(c.choices[c.activeIndex].name, 'Work');
+  c.choices = list(['Inbox', 'Work']); c.keepActive(); assert.equal(c.activeIndex, 1);
+  c.choices = list(['Inbox', 'Home']); c.keepActive(); assert.equal(c.activeIndex, 0, 'gone');
+  c.step(1); c.typed(); c.choices = list(['Travel', 'Home']); c.keepActive(); assert.equal(c.activeIndex, 0, 'typing starts from the best match');
 });

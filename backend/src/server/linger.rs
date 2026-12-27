@@ -211,8 +211,31 @@ fn linger_wait_from(path: &Path) -> Duration {
     Settings::load_from(path).linger()
 }
 
+/// Set by SIGTERM: an update replacing this backend, or the session ending.
+static TOLD_TO_END: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn told_to_end(_: libc::c_int) {
+    TOLD_TO_END.store(true, Ordering::Release);
+}
+
+/// SIGTERM only sets the flag, so that what was being written is saved
+/// before the process ends.
+fn end_on_request() {
+    let handler: extern "C" fn(libc::c_int) = told_to_end;
+    // SAFETY: storing to an atomic is safe in a signal handler, and the
+    // action is fully set up before it is passed on.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handler as usize;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+    }
+}
+
 /// `omamail serve --linger`, started by `attach`.
 pub fn linger() {
+    end_on_request();
     let Some(path) = socket_path() else { return };
     let Some(listener) = bind(&path) else { return };
     if listener.set_nonblocking(true).is_err() {
@@ -234,6 +257,9 @@ pub fn linger() {
     // When the last window left; None while one is attached.
     let alone = Arc::new(Mutex::new(Some((Instant::now(), startup_wait(linger_wait())))));
     loop {
+        if TOLD_TO_END.load(Ordering::Acquire) {
+            leave(&path);
+        }
         match listener.accept() {
             Ok((mut stream, _)) => {
                 if stream.set_nonblocking(false).is_err() || !peer_is_me(&stream) {

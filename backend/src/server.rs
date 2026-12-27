@@ -534,6 +534,7 @@ impl Server {
             "undo" => self.undo_move(req),
             "thread" => self.conversation(req),
             "save_draft" => self.save_draft(req),
+            "draft_there" => self.draft_there(req),
             "attachment" => self.save_attachment(req),
             "draft" => {
                 let folder = str_arg(req, "folder")?.to_string();
@@ -767,22 +768,24 @@ impl Server {
             Ok(o) => o,
             Err(e) => return Some(Err(fail(format!("bad message: {e}")))),
         };
-        let forwarded = match self.forwarded(&outgoing, optional_u32(req, "uidvalidity")) {
-            Ok(files) => files,
-            Err(e) => return Some(Err(e)),
-        };
-        let (account, password) = match self.session() {
-            Ok(s) => (s.account.clone(), s.password.clone()),
-            Err(e) => return Some(Err(e)),
-        };
         let out = self.out.clone();
+        let draft = held_form(req, self.active_id());
+        let ready = self
+            .forwarded(&outgoing, optional_u32(req, "uidvalidity"))
+            .and_then(|files| self.session().map(|s| (files, s.account.clone(), s.password.clone())));
+        let (forwarded, account, password) = match ready {
+            Ok(ready) => ready,
+            Err(e) => {
+                self.inbox.put_back(draft, &e.message, &out);
+                return Some(Err(e));
+            }
+        };
         let sending = self.sending.clone();
         let contacts = Arc::clone(&self.contacts);
         let epoch = self.epoch;
         // On its way out it is no draft any more; if it does not get out, it
         // is one again.
         let inbox = self.inbox.clone();
-        let draft = held_form(req, self.active_id());
         inbox.hold(&draft["composer"], None);
         sending.store(true, Ordering::Release);
         std::thread::spawn(move || {
@@ -1444,7 +1447,7 @@ mod tests {
         let out = Out::new(Some(Box::new(buf.clone())));
         let input = "{\"id\":5,\"cmd\":\"hold\",\"draft\":{\"owner\":\"a\",\"body\":\"x\"}}\n";
         ingest_requests(&mut std::io::Cursor::new(input), None, &inbox, &out);
-        assert_eq!(inbox.held("a"), Some(json!({"owner": "a", "body": "x"})));
+        assert_eq!(inbox.held("a"), Some((json!({"owner": "a", "body": "x"}), false)));
         let reply: Value = serde_json::from_slice(&buf.0.lock().unwrap()).unwrap();
         assert_eq!(reply, json!({"id": 5, "ok": true, "data": null}));
         ingest_requests(&mut std::io::Cursor::new("{\"id\":6,\"cmd\":\"hold\",\"draft\":null}\n"), None, &inbox, &out);

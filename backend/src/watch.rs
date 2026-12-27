@@ -689,8 +689,8 @@ fn announce(mailbox: &mut Mailbox, state: &mut State, new: &[Summary]) {
     let mut found = Vec::new();
     let mut without = Vec::new();
     for s in candidates {
-        let body = previews.iter().find(|(uid, _)| *uid == s.uid).map(|(_, raw)| message::plain_text(raw));
-        match body.and_then(|text| otp::find_code(&s.subject, &text)) {
+        let preview = previews.iter().find(|(uid, _)| *uid == s.uid);
+        match preview.and_then(|(_, raw)| message::find_code(&s.subject, raw)) {
             Some(code) => found.push((s, code)),
             None => without.push(s),
         }

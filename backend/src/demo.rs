@@ -389,6 +389,7 @@ pub fn dispatch(req: &Value, email: &str) -> Result<Value, String> {
             Ok(json!({"folder": "[Gmail]/All Mail", "uidvalidity": 1, "self": uid, "messages": messages}))
         }
         "thread" => Ok(json!({"messages": []})),
+        "draft_there" => Ok(json!(true)),
         "save_draft" => Ok(json!({"folder": "[Gmail]/Drafts", "uid": 151, "uidvalidity": 1})),
         "settings" => Ok(json!(*SETTINGS.lock().unwrap_or_else(|e| e.into_inner()))),
         "set_setting" => {

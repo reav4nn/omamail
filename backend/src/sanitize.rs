@@ -124,11 +124,9 @@ pub fn clean_html_resolved(
                         if cid.is_empty() {
                             return None;
                         }
-                        // RFC 2392: "cid:logo%40x" names <logo@x>.
-                        let cid = percent_decode(cid).unwrap_or_else(|| cid.to_string());
                         let mut list = filter_inline.lock().ok()?;
                         let index = list.len();
-                        list.push(cid);
+                        list.push(cid.to_string());
                         return Some(format!("{INLINE}{index}").into());
                     }
                     if is_web(value) {
@@ -967,7 +965,7 @@ fn is_link(value: &str) -> bool {
 
 /// `%XX` escapes decoded, or None when one is malformed or the result is
 /// not UTF-8.
-fn percent_decode(text: &str) -> Option<String> {
+pub fn percent_decode(text: &str) -> Option<String> {
     let raw = text.as_bytes();
     let mut bytes = Vec::with_capacity(raw.len());
     let mut i = 0;
@@ -1261,18 +1259,12 @@ mod tests {
     }
 
     #[test]
-    fn cid_urls_are_percent_decoded() {
-        let mut asked = Vec::new();
-        clean_html_resolved(
-            r#"<img src="cid:logo%40x"><img src="cid:plain@x"><img src="cid:bad%zz"><img src="cid:a%+1"><img src="cid:end%4">"#,
-            |cid| {
-                asked.push(cid.to_string());
-                None
-            },
-            None,
-            &[],
-        );
-        assert_eq!(asked, ["logo@x", "plain@x", "bad%zz", "a%+1", "end%4"]);
+    fn percent_escapes_are_decoded_or_left_alone() {
+        assert_eq!(percent_decode("logo%40x").as_deref(), Some("logo@x"));
+        assert_eq!(percent_decode("plain@x").as_deref(), Some("plain@x"));
+        for bad in ["bad%zz", "a%+1", "end%4", "%ff"] {
+            assert_eq!(percent_decode(bad), None, "{bad}");
+        }
     }
 
     #[test]

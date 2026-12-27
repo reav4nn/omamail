@@ -75,9 +75,10 @@ impl Inbox {
         }
     }
 
-    /// The newest mail held for this account.
-    pub(super) fn held(&self, owner: &str) -> Option<Value> {
-        lock(&self.held).iter().rev().find(|h| h.draft["owner"] == owner).map(|h| h.draft.clone())
+    /// The newest mail held for this account, and whether Drafts has it as
+    /// it is.
+    pub(super) fn held(&self, owner: &str) -> Option<(Value, bool)> {
+        lock(&self.held).iter().rev().find(|h| h.draft["owner"] == owner).map(|h| (h.draft.clone(), h.saved))
     }
 
     /// An account that is removed takes what was written in it along.
@@ -181,9 +182,16 @@ impl Server {
         // The window may close before it learns where its draft is now.
         if let Some(held) = lock(&self.inbox.held).iter_mut().find(|h| h.is(&req["composer"])) {
             held.saved = ["to", "cc", "bcc", "subject", "body", "files"].iter().all(|key| held.draft[key] == req[key]);
-            held.draft = moved_on(&held.draft, &saved, count);
+            held.draft = moved_on(&held.draft, &saved, Some(count));
         }
         Ok(json!(saved))
+    }
+
+    /// Whether a saved draft is still in Drafts: sent or changed elsewhere,
+    /// it is not.
+    pub(super) fn draft_there(&mut self, req: &Value) -> Reply {
+        let draft: DraftRef = serde_json::from_value(req["draft"].clone()).map_err(|e| fail(format!("bad draft: {e}")))?;
+        Ok(json!(self.session()?.mailbox.has_draft(&draft)?))
     }
 
     pub(super) fn do_chore(&mut self, req: &Value) {
@@ -274,21 +282,26 @@ fn keep_in(mailbox: &mut Mailbox, account: &Account, draft: &Value, out: &Outgoi
         }
     }
     let count = forwarded.len();
-    let built = send::build_draft_leniently(account, out, forwarded).map_err(fail)?;
+    let (built, all) = send::build_draft_leniently(account, out, forwarded).map_err(fail)?;
+    whole &= all;
+    // The version before may be the only place the missing files are in.
     let saved = store(mailbox, &built, out.replaces.as_ref().filter(|_| whole))?;
-    Ok(moved_on(draft, &saved, count))
+    Ok(moved_on(draft, &saved, whole.then_some(count)))
 }
 
 /// The held mail after it was saved as `saved` with `count` files from
-/// where it came from.
-fn moved_on(draft: &Value, saved: &DraftRef, count: usize) -> Value {
+/// where it came from; None when files were left out, which are then still
+/// to be fetched from there.
+fn moved_on(draft: &Value, saved: &DraftRef, count: Option<usize>) -> Value {
     let mut draft = draft.clone();
     if saved.uid == 0 {
         return draft;
     }
     // The files came from the version just removed; the new one has them.
     let old = &draft["replaces"];
-    if old.is_object() && old["uid"] == draft["forward_uid"] && old["folder"] == draft["forward_folder"] {
+    if let Some(count) = count
+        && old.is_object()
+        && old["uid"] == draft["forward_uid"] && old["folder"] == draft["forward_folder"] {
         draft["forward_folder"] = json!(saved.folder);
         draft["forward_uid"] = json!(saved.uid);
         draft["uidvalidity"] = json!(saved.uidvalidity);
@@ -330,9 +343,9 @@ mod tests {
         let draft = |composer: &str, body: &str| Some(json!({"owner": "a", "composer": composer, "body": body}));
         inbox.hold(&json!("1"), draft("1", "one"));
         inbox.hold(&json!("2"), draft("2", "two"));
-        assert_eq!(inbox.held("a").unwrap()["body"], "two");
+        assert_eq!(inbox.held("a").unwrap().0["body"], "two");
         inbox.hold(&json!("2"), None);
-        assert_eq!(inbox.held("a").unwrap()["body"], "one");
+        assert_eq!(inbox.held("a").unwrap().0["body"], "one");
         for n in 0..20 {
             inbox.hold(&json!(n), Some(json!({"owner": "a", "composer": n})));
         }

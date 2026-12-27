@@ -265,7 +265,7 @@ Item {
         // was opened for, once it is safe in Drafts.
         pendingLink = ""
         loadMailbox()
-        return backend.request("save_draft", held, function(ok, error) {
+        function kept(ok, error) {
           if (!ok) {
             if (!draft) { restoreDraft(held); sendError = "Not saved: " + error }
             return
@@ -274,9 +274,10 @@ Item {
           flash("Your draft is in Drafts")
           if (target) routeTarget(target)
           else openMailLink(link)
-        })
+        }
+        return data.held_saved ? kept(true) : backend.request("save_draft", held, kept)
       }
-      if (held) restoreDraft(held)
+      if (held) restoreDraft(held, data.held_saved)
       if (target && !draft && routeTarget(target, true)) return
       loadMailbox()
       if (target && draft) routeTarget(target)
@@ -855,7 +856,7 @@ Item {
       var index = rowFor(path, uid)
       currentFlagged = index >= 0 ? messages.get(index).flagged : inThread >= 0 ? conversation.messages[inThread].flagged : false
       if (markSent) setInThread(path, uid, "seen", true)
-      if (inThread < 0 && !images && ["trash", "junk", "drafts"].indexOf(roleOf(path)) < 0) threadTimer.restart()
+      if (!conversation && ["trash", "junk", "drafts"].indexOf(roleOf(path)) < 0) threadTimer.restart()
       if (!images && markSent && index >= 0 && !messages.get(index).seen) {
         messages.setProperty(index, "seen", true)
         adjustUnread(path, -1)
@@ -973,13 +974,13 @@ Item {
     if (at >= 0) openInThread(at + step)
   }
 
-  // A message of it other than the folder's own has moved away: the reader
-  // goes back to that one.
-  function leaveThreadMessage(index) {
+  // A message of it other than the folder's own has moved away. shown: it
+  // was open, and the reader goes back to that one.
+  function leaveThreadMessage(index, shown) {
     var list = conversation.messages.slice()
     list.splice(index, 1)
     setThread(list)
-    for (var i = 0; i < list.length; i++) if (list[i].uid === conversation.self) openInThread(i)
+    for (var i = 0; shown && i < list.length; i++) if (list[i].uid === conversation.self) openInThread(i)
     if (list.length < 2) endConversation()
   }
 
@@ -1246,11 +1247,10 @@ Item {
       if (!ok) return handleError(data, code)
       if (data && data.copied) return moveDone(role, label, 0, data)
       var index = rowFor(t.folder, t.uid)
-      if (view && view.uid === t.uid && viewFolder === t.folder) {
-        var inThread = index < 0 ? threadIndex() : -1
-        if (inThread >= 0) leaveThreadMessage(inThread)
-        else dropView()
-      }
+      var shown = !!view && view.uid === t.uid && viewFolder === t.folder
+      var inThread = index < 0 ? threadIndexOf(t.folder, t.uid) : -1
+      if (inThread >= 0) leaveThreadMessage(inThread, shown)
+      else if (shown) dropView()
       if (index >= 0) {
         messages.remove(index)
         total = Math.max(0, total - 1)
@@ -1407,20 +1407,36 @@ Item {
     })
   }
 
-  // The mail kept from a window that closed.
-  function restoreDraft(held) {
+  // The mail kept from a window that closed. saved: Drafts has it like this.
+  function restoreDraft(held, saved) {
     var d = {}
     for (var k in held) d[k] = held[k]
     d.restored = true
     openComposer(d)
     sendError = held.error ? "Not sent: " + held.error : ""
     flash("Draft restored")
+    if (held.replaces) checkRestored(held.replaces, saved)
+  }
+
+  // It may have been finished on another device since.
+  function checkRestored(ref, saved) {
+    var key = draft.composer
+    var before = JSON.stringify(composerLoader.item.fields())
+    backend.request("draft_there", { draft: ref }, function(ok, there) {
+      if (!ok || there || !draft || draft.composer !== key || sending || saving) return
+      if (saved && JSON.stringify(composerLoader.item.fields()) === before) {
+        closeDraft()
+        flash("The draft was sent, changed or deleted elsewhere")
+      } else {
+        sendError = "This draft is no longer in Drafts. It may have been sent from another device."
+      }
+    })
   }
 
   function onUnsent() {
     if (draft) return flash("A message could not be sent. It is kept as a draft.")
     backend.request("status", {}, function(ok, data) {
-      if (ok && data.held && !draft) restoreDraft(data.held)
+      if (ok && data.held && !draft) restoreDraft(data.held, data.held_saved)
     })
   }
 

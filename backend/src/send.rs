@@ -157,8 +157,9 @@ pub fn build_draft(account: &Account, out: &Outgoing, forwarded: Forwarded) -> R
 
 /// The same for a draft nobody is there to correct: what cannot be stored as
 /// it is must not cost the rest. Text that is no address yet goes on top of
-/// the body, and files that cannot be read any more are left out.
-pub fn build_draft_leniently(account: &Account, out: &Outgoing, forwarded: Forwarded) -> Result<BuiltDraft, String> {
+/// the body, and files that cannot be read any more, or are too large
+/// together, are left out. The second value says whether all files are in.
+pub fn build_draft_leniently(account: &Account, out: &Outgoing, forwarded: Forwarded) -> Result<(BuiltDraft, bool), String> {
     let mut aside = String::new();
     let mut keep = |label: &str, field: &str| {
         let (good, bad): (Vec<_>, Vec<_>) =
@@ -181,9 +182,10 @@ pub fn build_draft_leniently(account: &Account, out: &Outgoing, forwarded: Forwa
         references: plain(&out.references),
         ..Default::default()
     };
-    build_draft(account, &draft, forwarded).or_else(|_| {
+    let whole = draft.files.len() == out.files.len();
+    build_draft(account, &draft, forwarded).map(|built| (built, whole)).or_else(|_| {
         draft.files.clear();
-        build_draft(account, &draft, vec![])
+        Ok((build_draft(account, &draft, vec![])?, false))
     })
 }
 
@@ -435,7 +437,8 @@ mod tests {
         };
         let account = Account::gmail("me@example.test");
         assert!(build_draft(&account, &out, vec![]).is_err());
-        let built = build_draft_leniently(&account, &out, vec![]).unwrap();
+        let (built, whole) = build_draft_leniently(&account, &out, vec![]).unwrap();
+        assert!(!whole, "the file is missing");
         let draft = crate::message::draft(&built.raw, "edit", "me@example.test").unwrap();
         assert_eq!(draft.to, "\"Ann\" <ann@example.test>");
         assert_eq!(draft.subject, "Two lines");

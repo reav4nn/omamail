@@ -1,6 +1,7 @@
 use crate::images;
 use crate::mailbox::{Person, display_text, is_format_char, people};
-use crate::sanitize::{clean_html_resolved, clean_html_with, text_to_html};
+use crate::otp;
+use crate::sanitize::{clean_html_resolved, clean_html_with, percent_decode, text_to_html};
 use mail_parser::{Encoding, Message, MessageParser, MessagePart, MimeHeaders, PartType};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -139,6 +140,12 @@ fn content_id(part: &MessagePart) -> Option<String> {
     part.content_id().map(|id| id.trim().trim_matches(['<', '>']).to_string())
 }
 
+/// The part a `cid:` link names. RFC 2392: "cid:logo%40x" is <logo@x>, but
+/// some senders write the escaped form in both places.
+fn part_for<'a, 'b>(parts: &'a HashMap<String, InlinePart<'b>>, cid: &str) -> Option<&'a InlinePart<'b>> {
+    parts.get(cid).or_else(|| parts.get(&percent_decode(cid)?))
+}
+
 /// The web addresses in List-Unsubscribe: `<https://…>, <mailto:…>`.
 fn list_unsubscribe(msg: &Message) -> Vec<String> {
     msg.header_raw("List-Unsubscribe")
@@ -213,7 +220,7 @@ fn render_with_cache(
                             if let Some(existing) = written.get(cid) {
                                 return Some(existing.clone());
                             }
-                            let part = parts.get(cid)?;
+                            let part = part_for(&parts, cid)?;
                             if count >= MAX_INLINE_IMAGES
                                 || batch_bytes.saturating_add(part.bytes.len()) > MAX_INLINE_BATCH_BYTES
                             {
@@ -246,7 +253,7 @@ fn render_with_cache(
                         &unsubscribe,
                     );
                     let shown_parts = |cids: Vec<String>| -> Vec<usize> {
-                        cids.iter().filter_map(|cid| parts.get(cid).map(|p| p.index)).collect()
+                        cids.iter().filter_map(|cid| part_for(&parts, cid).map(|p| p.index)).collect()
                     };
                     let inline_keep: HashSet<PathBuf> = first
                         .inline_shown
@@ -352,9 +359,12 @@ fn collect_inline_parts<'a>(msg: &'a Message<'a>) -> HashMap<String, InlinePart<
     parts
 }
 
-/// Plain text of the body (HTML converted), for reading codes out of it.
-pub fn plain_text(raw: &[u8]) -> String {
-    parse(raw).map(|m| body_text(&m)).unwrap_or_default()
+/// The one-time code in a mail with this subject. Digits that have a table
+/// cell each are only in one piece in the parser's text, which puts nothing
+/// between blocks.
+pub fn find_code(subject: &str, raw: &[u8]) -> Option<String> {
+    let msg = parse(raw)?;
+    otp::find_code(subject, &body_text(&msg)).or_else(|| otp::find_code(subject, &msg.body_text(0)?))
 }
 
 fn body_text(msg: &Message) -> String {
@@ -626,6 +636,10 @@ Content-Transfer-Encoding: base64\r\n\
 JVBERi0=\r\n\
 --b--\r\n";
 
+    fn plain_text(raw: &[u8]) -> String {
+        body_text(&parse(raw).unwrap())
+    }
+
     fn html_mail(html: &str) -> Vec<u8> {
         format!("From: a@example.test\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}").into_bytes()
     }
@@ -642,6 +656,15 @@ JVBERi0=\r\n\
             assert_eq!(plain_text(&html_mail(html)).trim(), text, "{html}");
         }
         assert_eq!(plain_text(b"From: a@example.test\r\nContent-Type: text/plain\r\n\r\na <div>\n\n\n\nb"), "a <div>\n\n\n\nb");
+    }
+
+    #[test]
+    fn a_code_is_found_however_its_digits_are_laid_out() {
+        let code = |html: &str| find_code("Your verification code", &html_mail(html));
+        let cells: String = "483920".chars().map(|d| format!("<td>{d}</td>")).collect();
+        assert_eq!(code(&format!("<p>Your code is:</p><table><tr>{cells}</tr></table>")).as_deref(), Some("483920"));
+        assert_eq!(code("<div>Your code</div><div>483920</div><div>Thanks</div>").as_deref(), Some("483920"));
+        assert_eq!(code("<p>No code here</p>"), None);
     }
 
     #[test]
@@ -918,15 +941,18 @@ Content-Transfer-Encoding: base64\r\n\
         png.extend_from_slice(&2u32.to_be_bytes());
         png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
         let b64 = STANDARD.encode(&png);
-        let mail = format!(
-            "Subject: inline\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=b\r\n\r\n\
---b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hi</p><img src=\"cid:logo%40x\">\r\n\
---b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Disposition: inline; filename=\"logo.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64}\r\n\
+        // Some senders put the escaped form in both places.
+        for (id, link) in [("logo@x", "logo%40x"), ("image%20001@x", "image%20001@x"), ("bad%zz", "bad%zz")] {
+            let mail = format!(
+                "Subject: inline\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hi</p><img src=\"cid:{link}\">\r\n\
+--b\r\nContent-Type: image/png\r\nContent-ID: <{id}>\r\nContent-Disposition: inline; filename=\"logo.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64}\r\n\
 --b--\r\n"
-        );
-        let view = render_with_cache(mail.as_bytes(), 1, false, Some("acct1"), Some(dir.path()));
-        assert!(view.html.contains("width=\"4\" height=\"2\""), "{}", view.html);
-        assert!(view.attachments.is_empty(), "{:?}", view.attachments.iter().map(|a| &a.name).collect::<Vec<_>>());
+            );
+            let view = render_with_cache(mail.as_bytes(), 1, false, Some("acct1"), Some(dir.path()));
+            assert!(view.html.contains("width=\"4\" height=\"2\""), "{}", view.html);
+            assert!(view.attachments.is_empty(), "{:?}", view.attachments.iter().map(|a| &a.name).collect::<Vec<_>>());
+        }
     }
 
     #[test]

@@ -1640,6 +1640,14 @@ impl Mailbox {
             .max())
     }
 
+    /// Whether a saved draft is still where it was saved.
+    pub fn has_draft(&mut self, draft: &DraftRef) -> MailResult<bool> {
+        self.run(|mb| {
+            mb.select(&draft.folder, true)?;
+            Ok(mb.uidvalidity == draft.uidvalidity && !mb.session()?.uid_search(format!("UID {}", draft.uid))?.is_empty())
+        })
+    }
+
     /// Moves a saved draft to Trash. Anything else, in another folder or of
     /// an earlier numbering of this one, is left alone.
     pub fn discard_draft(&mut self, draft: &DraftRef) -> MailResult<()> {
