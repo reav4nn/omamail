@@ -233,6 +233,7 @@ struct Server {
     contacts: Arc<Mutex<Option<(u64, crate::contacts::Index)>>>,
     /// The way back into the worker, for work that is not the window's.
     inbox: Inbox,
+    visiting: Option<Arc<account_commands::Visiting>>,
 }
 
 /// Messages moved into `folder` as `uids`, and where they came from.
@@ -459,6 +460,13 @@ impl Server {
     fn dispatch(&mut self, cmd: &str, req: &Value) -> Reply {
         match cmd {
             "login" | "select" | "remove" => self.change_account(cmd, req),
+            "browse" => self.browse(req),
+            "stop_browsing" => {
+                self.stop_browsing();
+                Ok(Value::Null)
+            }
+            "online_accounts" => self.online_accounts(),
+            "open_online_accounts" => crate::signin::online::open().map(|()| Value::Null).map_err(fail),
             "contacts" => self.contacts(req),
             "folders" => self
                 .session()
@@ -1303,7 +1311,7 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
             };
             Ok((panel, Server { out: worker_out.clone(), session: None, accounts, boot, epoch: 0,
                 credential_error: String::new(), sending, images: vec![],
-                raw_cache: VecDeque::new(), pending: Arc::clone(&queued), deferred_seen: None, undo: None, undo_seq: 0, contacts: Arc::new(Mutex::new(None)), inbox: worker_inbox }))
+                raw_cache: VecDeque::new(), pending: Arc::clone(&queued), deferred_seen: None, undo: None, undo_seq: 0, contacts: Arc::new(Mutex::new(None)), inbox: worker_inbox, visiting: None }))
         });
         let (_panel, mut server) = match init {
             Ok(s) => s,

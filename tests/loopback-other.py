@@ -6,6 +6,7 @@ a non-demo debug binary:
 
 Like loopback-gmail.py, only temporary servers on 127.0.0.1 are used.
 """
+import base64
 import copy
 import importlib.util
 import json
@@ -140,6 +141,10 @@ class Imap(gmail.Imap):
 
 class Smtp(gmail.Smtp):
     """Starts in plain text; nothing but EHLO is answered before STARTTLS."""
+    how, refusal = 'PLAIN', '535 5.7.8 no'
+
+    def knows(self, answer):
+        return base64.b64decode(answer).decode().split('\0')[1:] == [USER, SECRET]
 
     def handle(self):
         try:
@@ -163,11 +168,10 @@ class Smtp(gmail.Smtp):
         for line in self.rfile:
             verb = line.decode().strip().split(' ', 1)[0].upper()
             if verb == 'EHLO':
-                reply('250-hello'); reply('250 AUTH PLAIN')
+                reply('250-hello'); reply('250 AUTH ' + self.how)
             elif verb == 'AUTH':
-                import base64
-                known = base64.b64decode(line.split()[2]).decode().split('\0')[1:] == [USER, SECRET]
-                reply('235 ok' if known and not self.server.refuse else '535 5.7.8 no')
+                how, answer = line.decode().split()[1:]
+                reply('235 ok' if how == self.how and self.knows(answer) and not self.server.refuse else self.refusal)
             elif verb == 'RCPT':
                 rcpt.append(re.search('<(.*)>', line.decode()).group(1)); reply('250 ok')
             elif verb == 'DATA':
@@ -200,6 +204,7 @@ class Direct(Smtp):
 
 class Desk(gmail.Desk):
     """Nobody is signed in yet, and the servers are of another service."""
+    kinds = Imap, Smtp
 
     def __init__(self, root, binary, certs):
         super().__init__(root, binary, certs)
@@ -213,6 +218,7 @@ class Desk(gmail.Desk):
 case "$1" in
   lookup) f="$HOME/secret-$5"; [ -f "$f" ] || exit 1; IFS= read -r p < "$f"; printf %s "$p";;
   store) IFS= read -r p; printf "%s\\n" "$p" > "$f";;
+  clear) echo "$5" >> "$HOME/forgotten";;
 esac''')
         self.env['OMAMAIL_TEST_POLL_MS'] = '200'
         self.serve()
@@ -223,10 +229,10 @@ esac''')
         if newest:
             tls.maximum_version = newest
         self.servers = []
-        for handler in (Imap, Smtp):
+        for handler in self.kinds:
             server = gmail.TlsServer(('127.0.0.1', 0), handler)
             server.store, server.tls, server.keeps_copy = self.store, tls, None
-            if handler is Imap:
+            if issubclass(handler, gmail.Imap):
                 server.socket = tls.wrap_socket(server.socket, server_side=True)
             threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True).start()
             self.servers.append(server)

@@ -12,7 +12,7 @@ cd backend && cargo test --locked && cargo clippy --locked   # before every comm
 cargo test --locked --features demo                          # if demo.rs or server.rs changed
 bash tests/install-script.sh                                 # offline install.sh checks
 node --test tests/*.mjs                                      # QML functions, without a window
-python3 tests/loopback-imap.py backend/target/debug/omamail  # against local mail servers; also loopback-gmail.py, loopback-other.py
+python3 tests/loopback-imap.py backend/target/debug/omamail  # against local mail servers; also loopback-gmail.py, loopback-other.py, loopback-tokens.py
 ./install.sh             # install backend (source in dev checkouts), units, and plugin files
 omarchy restart shell    # reload QML
 tools/make-preview.sh    # regenerate preview.png from the `demo` build (switches themes, restores them)
@@ -67,9 +67,10 @@ there: `omarchy plugin update` may `git reset --hard` it.
   left when you have to stop, say exactly that and link the issue.
 - **Builds are `--locked`.** Never run a plain `cargo update`; add crates
   only when necessary, with the lockfile change in the same commit.
-- **The app password stays in the keyring.** Never put it, mail text or
-  verification codes in argv, logs or files (codes go to the 0600 state
-  file, `wl-copy` via stdin, notifications over D-Bus directly). The one
+- **App passwords and refresh tokens stay in the keyring**, access tokens in
+  memory (`signin.rs`). Never put them, mail text or verification codes in
+  argv, logs or files (codes go to the 0600 state file, `wl-copy` via
+  stdin, notifications over D-Bus directly). The one
   other file is the 0600 header cache (`listcache.rs`): subjects and
   senders, never bodies, deleted on sign-out.
 - **Mail is hostile input.** HTML only through `sanitize.rs`; subjects and
@@ -86,7 +87,7 @@ there: `omarchy plugin update` may `git reset --hard` it.
   after delivery (measured; Thunderbird is the same). Don't chase 1–2 s.
 - **Gmail and the others differ.** What only Gmail does (labels, All Mail,
   `X-GM-*`, its own Sent copy) sits behind `is_gmail()` in `mailbox.rs`; the
-  rest must work on a plain IMAP server. Run both loopback tests.
+  rest must work on a plain IMAP server. Run all loopback tests.
 - Tests must not need a real account or Internet access.
 - **Review every change before committing:** run `/code-review` and
   `/security-review` on the diff (other agents: an equivalent independent

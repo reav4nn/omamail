@@ -1,7 +1,8 @@
-use crate::config::Account;
+use crate::config::{Account, SignIn};
+use crate::signin;
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
-use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{Tls, TlsParameters, TlsVersion};
 use lettre::address::Envelope;
 use lettre::{Message, SmtpTransport, Transport};
@@ -114,37 +115,74 @@ fn single_line(value: &str, field: &str) -> Result<String, String> {
     Ok(value.trim().to_string())
 }
 
-fn transport(account: &Account, password: &str, timeout: Duration) -> Result<SmtpTransport, String> {
+/// proof: the password, or the token that stands for it.
+fn transport(account: &Account, proof: String, timeout: Duration) -> Result<SmtpTransport, String> {
     crate::tls::install_default_provider();
     let tls = TlsParameters::builder(account.smtp_host.clone())
         .set_min_tls_version(if account.tls12 { TlsVersion::Tlsv12 } else { TlsVersion::Tlsv13 })
         .build_rustls()
         .map_err(|e| e.to_string())?;
-    Ok(SmtpTransport::builder_dangerous(&account.smtp_host)
+    let builder = SmtpTransport::builder_dangerous(&account.smtp_host)
         .port(account.smtp_port)
         // Required: a server that offers no TLS gets neither password nor mail.
         .tls(if account.smtp_starttls { Tls::Required(tls) } else { Tls::Wrapper(tls) })
-        .credentials(Credentials::new(account.login().to_string(), password.to_string()))
-        .timeout(Some(timeout))
-        .build())
+        .credentials(Credentials::new(account.login().to_string(), proof))
+        .timeout(Some(timeout));
+    Ok(match account.sign_in {
+        SignIn::Password => builder,
+        _ => builder.authentication(vec![Mechanism::Xoauth2]),
+    }
+    .build())
+}
+
+/// Signs in and does `act`. A token may be withdrawn before its time is over;
+/// then nothing was sent yet, and a new one is tried.
+fn signed_in<T>(
+    account: &Account,
+    password: &str,
+    timeout: Duration,
+    what: &str,
+    act: impl Fn(&SmtpTransport) -> Result<T, lettre::transport::smtp::Error>,
+) -> Result<T, String> {
+    let attempt = |fresh| {
+        let proof = signin::bearer(account, password, fresh).map_err(|e| (e.to_string(), false))?;
+        let transport = transport(account, proof, timeout).map_err(|e| (e, false))?;
+        act(&transport).map_err(|e| (refused(account, &e, what), is_refusal(&e)))
+    };
+    match attempt(false) {
+        Err((_, true)) if account.sign_in != SignIn::Password => attempt(true),
+        result => result,
+    }
+    .map_err(|(e, _)| e)
+}
+
+/// Whether the server turned the sign-in down. For a token some ask back
+/// first, which lettre does not expect.
+fn is_refusal(error: &lettre::transport::smtp::Error) -> bool {
+    error.status().is_some_and(|code| u16::from(code) == 535)
+        || (error.is_client() && error.to_string().contains("does not expect a challenge"))
 }
 
 fn refused(account: &Account, error: &lettre::transport::smtp::Error, what: &str) -> String {
-    if error.is_permanent() && error.to_string().contains("535") {
-        let by = if account.service() == "Gmail" { "Gmail" } else { &account.smtp_host };
-        format!("{by} rejected the password")
-    } else {
-        format!("{what}: {error}")
+    if !is_refusal(error) {
+        return format!("{what}: {error}");
+    }
+    let by = if account.service() == "Gmail" { "Gmail" } else { &account.smtp_host };
+    match account.sign_in {
+        SignIn::Password => format!("{by} rejected the password"),
+        // Such as "SmtpClientAuthentication is disabled for the Tenant".
+        _ => format!("{by} did not accept the sign-in: {error}"),
     }
 }
 
 /// Signs in to the SMTP server and leaves, so that a mistake in its settings
 /// shows at sign-in and not with the first mail.
 pub fn check(account: &Account, password: &str) -> Result<(), String> {
-    match transport(account, password, Duration::from_secs(20))?.test_connection() {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(format!("{} does not answer", account.smtp_host)),
-        Err(e) => Err(refused(account, &e, &format!("Could not connect to {}", account.smtp_host))),
+    let what = format!("Could not connect to {}", account.smtp_host);
+    if signed_in(account, password, Duration::from_secs(20), &what, SmtpTransport::test_connection)? {
+        Ok(())
+    } else {
+        Err(format!("{} does not answer", account.smtp_host))
     }
 }
 
@@ -158,9 +196,7 @@ pub fn send(
 ) -> Result<BuiltDraft, String> {
     let message_id = message_id(&account.email);
     let message = assemble(account, out, forwarded, message_id.clone(), false)?;
-    transport(account, password, Duration::from_secs(60))?
-        .send(&message)
-        .map_err(|e| refused(account, &e, "Sending failed"))?;
+    signed_in(account, password, Duration::from_secs(60), "Sending failed", |transport| transport.send(&message))?;
     let mut raw = message.formatted();
     // What was sent does not name them; one's own copy does.
     let hidden: Vec<String> = parse_recipients(&out.bcc)?.into_iter().map(|m| m.email.to_string()).collect();
@@ -492,7 +528,7 @@ mod tests {
         let mut account = Account::gmail("me@example.test");
         for (tls12, smtp_starttls) in [(false, false), (true, false), (false, true), (true, true)] {
             (account.tls12, account.smtp_starttls) = (tls12, smtp_starttls);
-            assert!(transport(&account, "secret", Duration::from_secs(1)).is_ok());
+            assert!(transport(&account, "secret".into(), Duration::from_secs(1)).is_ok());
         }
         let provider = rustls::crypto::CryptoProvider::get_default().expect("default provider");
         assert_eq!(provider.cipher_suites, crate::tls::mail_provider().cipher_suites);

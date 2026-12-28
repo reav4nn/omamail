@@ -112,9 +112,11 @@ Item {
     onStage: function(name) { if (mailApp.loadingList || mailApp.loadingView) mailApp.syncStage = name }
     onUnsent: mailApp.onUnsent()
     onUnfiled: function(message) { mailApp.flash("Sent, but no copy could be kept in Sent: " + message) }
+    onGranted: function(address, error) { mailApp.onGranted(address, error) }
     onReady: mailApp.start()
     onFailed: function(message) {
       mailApp.busy = false
+      mailApp.signInPage = ""; mailApp.grantedFor = ""
       if (mailApp.sending) mailApp.sendError = "Delivery unknown: the backend stopped. Check Sent before retrying."
       else if (mailApp.saving) mailApp.sendError = "The backend stopped while saving. Check Drafts before saving again."
       mailApp.sending = false
@@ -136,6 +138,16 @@ Item {
   property string loginAddress: ""
   property string signInError: ""
   property bool busy: false
+  // Signing in with Microsoft: whether the backend can, the page that is open
+  // in the browser meanwhile, and whom it let in.
+  property bool microsoft: false
+  property string signInPage: ""
+  property string grantedFor: ""
+  // The Google accounts in the desktop's Online Accounts. knownOnline: the ones
+  // there when its window was opened to add one; null when nobody waits for it.
+  property var onlineAccounts: []
+  property var knownOnline: null
+  property bool askingOnline: false
   property var pendingTarget: null
   // A mail link from another program, until the account is known.
   property string pendingLink: ""
@@ -317,6 +329,7 @@ Item {
     if (backend.session !== data.session) resetMailbox()
     backend.session = data.session
     accountId = data.account || ""; accounts = data.accounts; email = data.email || ""
+    microsoft = data.microsoft === true; signInPage = ""; grantedFor = ""; knownOnline = null
     version = data.version; configured = data.configured; signInError = data.error || ""
     loginAddress = email
     phase = configured ? "mail" : "signin"
@@ -433,16 +446,80 @@ Item {
     if (cmd === "remove") {
       var row = accounts.find(function(a) { return a.id === args.account })
       if (!row) return
-      askConfirm("Remove " + row.email + " from Omamail? Its saved password and local mail data will be removed."
+      askConfirm("Remove " + row.email + " from Omamail? Its saved sign-in and local mail data will be removed."
           + (discard && draft ? " The current draft will be discarded." : ""), "Remove", run)
     } else if (discard) afterDraft("Save this draft and change account?", run, true)
     else run()
   }
 
   function signIn(address, password, server) {
-    changeAccount("login", {email: address, password: password, server: server}, !!draft && draft.owner !== (accounts.find(function(a) {
+    login(address, {email: address, password: password, server: server})
+  }
+
+  function login(address, args) {
+    changeAccount("login", args, !!draft && draft.owner !== (accounts.find(function(a) {
       return a.email.toLowerCase() === address.trim().toLowerCase()
     }) || {}).id)
+  }
+
+  // Microsoft's page asks for the password, in the browser.
+  function browseSignIn(address) {
+    if (busy) return
+    stopSignIn()
+    signInError = ""
+    backend.request("browse", {hint: address}, function(ok, data) {
+      if (phase !== "signin") return
+      if (!ok) { signInError = data; return }
+      signInPage = data.url
+      Qt.openUrlExternally(data.url)
+    })
+  }
+
+  function onGranted(address, error) {
+    if (!signInPage) return
+    signInPage = ""; signInError = error
+    if (error) return
+    grantedFor = address
+    finishSignIn()
+  }
+
+  // Again after a refusal too: what the browser brought stays good.
+  function finishSignIn() {
+    login(grantedFor, {microsoft: true})
+  }
+
+  function stopSignIn() {
+    knownOnline = null
+    if (!signInPage && !grantedFor) return
+    signInPage = ""; grantedFor = ""
+    backend.request("stop_browsing", {})
+  }
+
+  function lookOnline() {
+    if (askingOnline) return
+    askingOnline = true
+    backend.request("online_accounts", {}, function(ok, found) {
+      askingOnline = false
+      onlineAccounts = ok ? found : []
+      var fresh = knownOnline && phase === "signin" && !busy && onlineAccounts.find(function(a) {
+        return !a.attention && knownOnline.indexOf(a.id) < 0
+      })
+      if (fresh) signInOnline(fresh)
+    })
+  }
+
+  function signInOnline(account) {
+    knownOnline = null
+    login(account.email, {online: account.id})
+  }
+
+  // The desktop's own window signs in to Google; lookOnline() sees it happen.
+  function openOnline() {
+    signInError = ""
+    backend.request("open_online_accounts", {}, function(ok, data) {
+      if (!ok) { signInError = data; return }
+      knownOnline = onlineAccounts.filter(function(a) { return !a.attention }).map(function(a) { return a.id })
+    })
   }
 
   function routeTarget(target, starting) {
@@ -1876,6 +1953,7 @@ Item {
       Loader {
         anchors.fill: parent
         active: mailApp.phase === "signin"
+        onActiveChanged: if (!active) mailApp.stopSignIn()
         sourceComponent: SignIn { app: mailApp }
       }
 

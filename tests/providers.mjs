@@ -8,7 +8,7 @@ const P = library('Providers.js');
 test('an address of a known service picks that service', () => {
   for (const [address, id] of [['a@gmail.com', 'gmail'], ['a@googlemail.com', 'gmail'], [' A@iCloud.com ', 'icloud'], ['a@me.com', 'icloud'],
     ['a@yahoo.co.uk', 'yahoo'], ['a@yahoo.com', 'yahoo'], ['a@ymail.com', 'yahoo'], ['a@fastmail.com', 'fastmail'], ['a@fastmail.net', 'fastmail'], ['a@fastmail.co.uk', 'fastmail'], ['a@yandex.ru', 'yandex'],
-    ['a@ya.ru', 'yandex'], ['a@mail.ru', 'mailru'], ['a@bk.ru', 'mailru'], ['a@aol.com', 'other'], ['a@gmx.de', 'other']])
+    ['a@Hotmail.co.uk', 'outlook'], ['a@outlook.com', 'outlook'], ['a@live.nl', 'outlook'], ['a@msn.com', 'outlook'], ['a@ya.ru', 'yandex'], ['a@mail.ru', 'mailru'], ['a@bk.ru', 'mailru'], ['a@aol.com', 'other'], ['a@gmx.de', 'other']])
     assert.equal(P.byAddress(address), id, address);
   for (const address of ['', 'gmail.com', 'a@', 'a@example.org', 'a@notyahoo.com', 'a@yahoo.example.org', 'a@gmail.com.example.org'])
     assert.equal(P.byAddress(address), '', address);
@@ -28,14 +28,16 @@ test('the service chosen by hand stays until an address says otherwise', () => {
 
 test('every service on the screen says all the form needs', () => {
   const ids = P.LIST.map(p => p.id);
-  assert.deepEqual(plain(ids), ['gmail', 'icloud', 'yahoo', 'fastmail', 'yandex', 'mailru', 'other']);
+  assert.deepEqual(plain(ids), ['gmail', 'outlook', 'icloud', 'yahoo', 'fastmail', 'yandex', 'mailru', 'other']);
   for (const p of P.LIST) {
-    for (const key of ['name', 'address', 'secret', 'help']) assert.ok(p[key], `${p.id} has no ${key}`);
+    for (const key of ['name', 'address', p.browser ? 'browser' : 'secret', 'help']) assert.ok(p[key], `${p.id} has no ${key}`);
     if (p.id === 'other') continue;
-    assert.match(p.link, /^https:\/\//);
+    if (!p.browser) assert.match(p.link, /^https:\/\//);
     assert.ok(p.domains.length && p.imap && p.smtp && p.port);
     assert.equal(P.byAddress('me@' + p.domains[0]), p.id);
   }
+  assert.deepEqual(plain(P.list(true)), plain(P.LIST));
+  assert.deepEqual(plain(P.list(false)).map(p => p.id), plain(ids).filter(id => id !== 'outlook'));
 });
 
 test('the servers follow the service', () => {
@@ -91,6 +93,17 @@ test('services no password opens are named, with the reason', () => {
   for (const address of ['', 'a@gmail.com', 'a@example.org', 'a@outlook.example.org', 'a@delive.com']) assert.equal(P.refused(address, 'gmail'), '', address);
   // Only the servers in the fields count, not ones left there.
   assert.equal(P.refused('me@example.org', 'gmail', 'outlook.office365.com'), '');
+  assert.match(P.refused('me@example.org', 'outlook'), /cannot be added/, 'a saved one, in a build that cannot');
+});
+
+test('Microsoft is signed in to through its own page only', () => {
+  for (const address of ['a@outlook.com', 'me@example.org', '']) {
+    assert.equal(P.refused(address, 'outlook', '', true), '', address);
+    assert.equal(P.missing('outlook', address, '', null), '', 'its page asks for the rest');
+  }
+  assert.match(P.refused('a@hotmail.com', 'gmail', '', true), /choose Outlook/);
+  assert.match(P.refused('me@example.org', 'other', 'outlook.office365.com', true), /choose Outlook/);
+  assert.match(P.refused('a@proton.me', 'gmail', '', true), /Proton/);
 });
 
 test('a saved account is recognised by its servers', () => {
@@ -111,6 +124,11 @@ test('a saved account is recognised by its servers', () => {
   assert.equal(as('gmail', 'me@gmail.com', {smtp_host: 'relay.example.org'}), 'other');
   assert.equal(as('gmail', 'me@gmail.com', {smtp_port: 587}), 'other');
   assert.equal(P.formFor({email: 'me@example.org'}), 'gmail');
+  // Without a password, the way in says it.
+  const work = {email: 'me@example.org', sign_in: 'microsoft', server: {imap_host: 'outlook.office365.com', imap_port: 993, smtp_host: 'smtp.office365.com', smtp_port: 587, user: ''}};
+  assert.equal(P.formFor(work), 'outlook'); assert.equal(P.serviceName(work), 'Outlook');
+  assert.equal(P.formFor({...saved('imap.gmail.com', {smtp_port: 587}), sign_in: 'online'}), 'gmail');
+  assert.equal(P.formFor({...saved('imap.gmail.com', {smtp_port: 587}), sign_in: 'password'}), 'other');
   assert.equal(P.serviceName(saved('imap.gmail.com')), 'Gmail');
   assert.equal(P.serviceName(saved('imap.mail.yahoo.com')), 'Yahoo');
   assert.equal(P.serviceName(saved('mail.example.org')), 'mail.example.org');

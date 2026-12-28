@@ -105,8 +105,9 @@ and uses about 7 MB of memory.
 | | |
 |---|---|
 | **Desktop** | [Omarchy](https://omarchy.org) with `omarchy-shell`. The panel is built from the shell's components, so other desktops need a port. |
-| **Account** | Gmail, iCloud Mail, Yahoo, Fastmail, Yandex, Mail.ru or another service with IMAP and SMTP over TLS, and an app password where the service asks for one. Not Outlook.com, Hotmail or Microsoft 365: see [Sign in](#sign-in). |
+| **Account** | Gmail, iCloud Mail, Yahoo, Fastmail, Yandex, Mail.ru or another service with IMAP and SMTP over TLS, and an app password where the service asks for one (Gmail works [without](#sign-in) too). Not Outlook.com, Hotmail or Microsoft 365: see [Sign in](#sign-in). |
 | **Attachments** | zenity, for the attachment file picker. |
+| **Gmail without a password (optional)** | `gnome-online-accounts-gtk`, the desktop's Online Accounts window. |
 | **Build (optional)** | Rust 1.89 or newer with Cargo, available through Omarchy’s development tools, only needed when building from source (`--source` or architectures without a release binary). |
 
 Install the desktop and attachment prerequisites before running `install.sh`.
@@ -147,6 +148,13 @@ verification is on:
 | **Other** | The help pages of your service | Omamail fills in the servers it knows and guesses the rest from your address. |
 
 ![Adding a Fastmail account in the Everforest theme](docs/images/sign-in.png)
+
+**Gmail without a password.** *Sign in with Google* on the sign-in screen opens
+your desktop's Online Accounts, where you sign in to Google in the browser. Leave
+*Mail* switched on there; Omamail notices the account and opens it. An account
+that is there already shows as *Use you@gmail.com*. Omamail asks Online Accounts
+for a short-lived access token when it connects and keeps no password for the
+account. Removing it in Online Accounts ends Omamail's access.
 
 The password is kept in the desktop keyring, never in a file. An account is
 saved only after signing in to it worked. Everything goes over TLS, usually on
@@ -294,7 +302,7 @@ changes besides enabling the plugin.
 | | |
 |---|---|
 | **Network** | The IMAP and SMTP server of each account you add (for Gmail `imap.gmail.com:993` and `smtp.gmail.com:465`), TLS only. TLS 1.3, or 1.2 for a server that has nothing newer. A daily `git fetch` of this repository for the update check, and downloading the checksum-verified release binary from this repository during install. |
-| **Secrets** | The app password lives only in the keyring (`secret-tool`): never in argv, a file or a log. Notifications go straight to D-Bus and codes are piped to `wl-copy`, so senders, subjects and codes never appear in process arguments. The one exception is a mail link you click in another program, which the desktop passes as an argument. |
+| **Secrets** | The app password lives only in the keyring (`secret-tool`): never in argv, a file or a log. Access tokens from Online Accounts stay in memory. Notifications go straight to D-Bus and codes are piped to `wl-copy`, so senders, subjects and codes never appear in process arguments. The one exception is a mail link you click in another program, which the desktop passes as an argument. |
 | **Files** | Backend in `~/.local/lib/omamail/`, account settings and `settings.json` in `~/.config/omamail/`, image, build and update caches in `~/.cache/omamail/`, service state and saved headers in `~/.local/state/omamail/` (including `unread.json`, the INBOX unread count per account, which only you can read), the window's socket in `$XDG_RUNTIME_DIR/omamail/` (only you can open it), attachments in `$XDG_DOWNLOAD_DIR` (or `~/Downloads`) unless you choose another folder in Settings. |
 | **Desktop** | Launcher entry, mail link entry and icon in `~/.local/share/`; `omamail-watch.service`, `omamail-update-check.service` and `.timer` in `~/.config/systemd/user/`. |
 
@@ -320,7 +328,7 @@ How mail is handled:
   not run.
 - **Verification codes** stay out of clipboard history, but do appear in
   Omarchy's notification history.
-- **Removing an account** deletes its password, settings, cached headers and
+- **Removing an account** deletes its saved sign-in, settings, cached headers and
   images, watcher position and saved codes. Downloads stay in your Downloads
   folder. Pre-upgrade files without verifiable ownership (including the old
   shared image cache) are never reused; uninstall removes those files.
@@ -369,9 +377,10 @@ node --test tests/*.mjs
 python3 tests/loopback-imap.py backend/target/debug/omamail
 python3 tests/loopback-gmail.py backend/target/debug/omamail
 python3 tests/loopback-other.py backend/target/debug/omamail
+python3 tests/loopback-tokens.py backend/target/debug/omamail
 ```
 
-The last three use Python, OpenSSL and temporary loopback TLS servers. The
+The last four use Python, OpenSSL and temporary loopback TLS servers. The
 second plays the parts of Gmail that drafts, labels and conversations need, the
 third a service that is not Gmail.
 The QML controller tests do not render the desktop. On Omarchy, the `demo`

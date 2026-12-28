@@ -1,6 +1,7 @@
-use crate::config::Account;
+use crate::config::{Account, SignIn};
 use crate::liveness;
 use crate::send::{BuiltDraft, DraftRef};
+use crate::signin::{self, TokenError};
 use crate::utf7;
 use imap::types::{Fetch, Flag, NameAttribute, UnsolicitedResponse};
 use mail_parser::{Address, MessageParser};
@@ -46,8 +47,38 @@ const ROLE_NAMES: [(&str, &[&str]); 5] = [
     ("drafts", &["Drafts", "Draft", "Черновики", "Entwürfe", "Taslaklar", "Qaralamalar"]),
     ("archive", &["Archive", "Archives", "Архив", "Archiv", "Arşiv", "Arxiv"]),
     ("junk", &["Junk", "Spam", "Junk E-mail", "Junk Email", "Bulk", "Bulk Mail", "Спам", "Spamverdacht", "Gereksiz"]),
-    ("trash", &["Trash", "Deleted Messages", "Deleted Items", "Bin", "Корзина", "Papierkorb", "Çöp Kutusu", "Zibil qutusu"]),
+    ("trash", &["Trash", "Deleted", "Deleted Messages", "Deleted Items", "Bin", "Корзина", "Papierkorb", "Çöp Kutusu", "Zibil qutusu"]),
 ];
+
+/// Shows a token in the place of a password (SASL XOAUTH2). A server that
+/// refuses it first tells why, and waits for an empty answer to that.
+struct Bearer {
+    first: String,
+    said: std::cell::Cell<bool>,
+}
+
+impl Bearer {
+    fn new(user: &str, token: &str) -> Self {
+        Bearer { first: format!("user={user}\x01auth=Bearer {token}\x01\x01"), said: false.into() }
+    }
+}
+
+impl imap::Authenticator for Bearer {
+    type Response = String;
+
+    fn process(&self, _challenge: &[u8]) -> String {
+        if self.said.replace(true) { String::new() } else { self.first.clone() }
+    }
+}
+
+fn token_refused(service: &str, words: &str) -> String {
+    match service {
+        "Outlook" => "Outlook did not let Omamail read this mailbox. In Outlook on the web, open Settings > Mail > Forwarding and IMAP \
+                      and turn on IMAP, then sign in again. At work or school the administrator decides."
+            .into(),
+        _ => format!("{service} did not accept the sign-in from Online Accounts: {}", display_text(without_code(words)).chars().take(200).collect::<String>()),
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ReadBudget {
@@ -685,6 +716,26 @@ impl Mailbox {
     }
 
     pub fn connect(&mut self) -> MailResult<()> {
+        let first = self.proof(false)?;
+        match self.dial(&first) {
+            // A token may be withdrawn before its time is over.
+            Err(MailError::Auth(_)) if self.account.sign_in != SignIn::Password => {
+                let next = self.proof(true)?;
+                self.dial(&next)
+            }
+            result => result,
+        }
+    }
+
+    /// The password, or the token that stands for it.
+    fn proof(&self, fresh: bool) -> MailResult<String> {
+        signin::bearer(&self.account, &self.password, fresh).map_err(|e| match e {
+            TokenError::Refused(e) => MailError::Auth(e),
+            TokenError::Passing(e) => MailError::Offline(e),
+        })
+    }
+
+    fn dial(&mut self, proof: &str) -> MailResult<()> {
         self.close();
         self.check_cancel()?;
         let host = self.account.imap_host.clone();
@@ -726,7 +777,7 @@ impl Mailbox {
             cancel.track(socket).map_err(|e| MailError::Offline(e.to_string()))?;
         }
         self.tracked = tracked;
-        match self.open_session(&host, tcp) {
+        match self.open_session(&host, tcp, proof) {
             Ok(session) => {
                 self.session = Some(session);
                 Ok(())
@@ -741,7 +792,7 @@ impl Mailbox {
     }
 
     /// TLS, greeting, LOGIN and (once) CAPABILITY over a fresh connection.
-    fn open_session(&mut self, host: &str, mut tcp: TcpStream) -> MailResult<Session> {
+    fn open_session(&mut self, host: &str, mut tcp: TcpStream, proof: &str) -> MailResult<Session> {
         let tls = match &self.tls {
             Some(tls) => Arc::clone(tls),
             None => {
@@ -785,9 +836,17 @@ impl Mailbox {
             budget,
         });
         client.read_greeting()?;
-        let mut session = client
-            .login(self.account.imap_login(), &self.password)
+        let signed_in = match self.account.sign_in {
+            SignIn::Password => client.login(self.account.imap_login(), proof),
+            _ => client.authenticate("XOAUTH2", &Bearer::new(self.account.login(), proof)),
+        };
+        let mut session = signed_in
             .map_err(|(e, _)| match (e, self.account.service()) {
+                (imap::Error::No(msg) | imap::Error::Bad(msg), service)
+                    if self.account.sign_in != SignIn::Password && !is_passing(&msg) =>
+                {
+                    MailError::Auth(token_refused(service, &msg))
+                }
                 (imap::Error::No(msg) | imap::Error::Bad(msg), "Gmail") if is_auth_failure(&msg) => MailError::Auth(
                     "Gmail rejected the login. Check the address and that you used a 16-character app password.".into(),
                 ),
@@ -807,6 +866,14 @@ impl Mailbox {
                 .filter(|c| caps.has_str(c))
                 .map(String::from)
                 .collect();
+            // Outlook with IMAP turned off lets one in, and then says "User is
+            // authenticated but not connected" to everything.
+            if self.account.sign_in == SignIn::Microsoft
+                && let Err(imap::Error::Bad(words) | imap::Error::No(words)) = session.examine("INBOX")
+                && words.contains("not connected")
+            {
+                return Err(MailError::Auth(token_refused("Outlook", &words)));
+            }
             self.capabilities_known = true;
         }
         Ok(session)
@@ -2276,6 +2343,17 @@ fn is_auth_failure(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_is_said_once() {
+        use imap::Authenticator;
+        let bearer = Bearer::new("me@example.org", "abc");
+        assert_eq!(bearer.process(b""), "user=me@example.org\x01auth=Bearer abc\x01\x01");
+        // The server's reason for a refusal wants an empty answer.
+        assert_eq!(bearer.process(br#"{"status":"400"}"#), "");
+        assert!(token_refused("Outlook", "AUTHENTICATE failed.").contains("Forwarding and IMAP"));
+        assert!(token_refused("Gmail", "[AUTHENTICATIONFAILED] Invalid credentials").ends_with(": Invalid credentials"));
+    }
 
     #[test]
     fn a_refusal_is_shown_without_its_code() {

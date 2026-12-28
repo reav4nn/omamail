@@ -21,6 +21,8 @@ Item {
   signal unsent()
   // A message went out, but no copy of it could be kept in Sent.
   signal unfiled(string message)
+  // The browser came back from the sign-in page, as this address or not.
+  signal granted(string address, string error)
   signal failed(string message)
 
   function request(cmd, args, callback) {
@@ -53,6 +55,10 @@ Item {
     }
     if (msg.event === "stage") {
       if (root.session && msg.session === root.session) root.stage(msg.stage || "")
+      return
+    }
+    if (msg.event === "granted") {
+      if (root.session && msg.session === root.session) root.granted(msg.email || "", msg.error || "")
       return
     }
     if (msg.event === "unsent") return root.unsent()

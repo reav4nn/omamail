@@ -23,7 +23,16 @@ Item {
   readonly property var service: Providers.byId(provider)
   readonly property bool other: provider === "other"
   readonly property bool asksUser: Providers.asksUser(provider, emailField.text)
-  readonly property string refused: Providers.refused(emailField.text, provider, imapRow.host)
+  readonly property string refused: Providers.refused(emailField.text, provider, imapRow.host, root.app.microsoft)
+  // Signed in on the service's own page, in the browser.
+  readonly property bool browser: service.browser === true
+  readonly property bool waiting: root.app.signInPage.length > 0 || !!root.app.knownOnline
+  // Another way in to Gmail: what the desktop signed in to.
+  readonly property var online: provider !== "gmail" || refused ? [] : root.app.onlineAccounts.filter(function(a) {
+    return !root.app.accounts.some(function(s) {
+      return s.sign_in === "online" && s.email === a.email && s.email !== root.app.loginAddress
+    })
+  })
   // The server fields follow the address until something is typed in them,
   // which holds for that domain, or comes from a saved account, which holds
   // for its address, corrected by hand or not. Else a password could go to
@@ -34,7 +43,7 @@ Item {
   property string loaded: ""
 
   function focusFirst() {
-    if (emailField.text.length === 0) emailField.forceActiveFocus()
+    if (emailField.text.length === 0 || browser) emailField.forceActiveFocus()
     else passwordField.forceActiveFocus()
   }
 
@@ -107,15 +116,34 @@ Item {
     var address = emailField.text.trim(), typedIn = fields()
     var problem = refused || Providers.missing(provider, address, passwordField.text, typedIn)
     if (problem) { root.app.signInError = problem; return }
+    if (browser) { root.app.browseSignIn(address); return }
     root.app.signIn(address, Providers.password(provider, passwordField.text, imapRow.host), Providers.server(provider, address, typedIn))
   }
 
-  Component.onCompleted: { begin(); Qt.callLater(focusFirst) }
+  Component.onCompleted: { begin(); Qt.callLater(focusFirst); root.app.lookOnline() }
+
+  onProviderChanged: root.app.stopSignIn()
+
+  Timer {
+    interval: 2000
+    repeat: true
+    running: !!root.app.knownOnline
+    onTriggered: root.app.lookOnline()
+  }
 
   component Label: Text {
     textFormat: Text.PlainText
     width: Style.space(104)
     elide: Text.ElideRight
+    color: Qt.darker(Commons.Color.foreground, 1.4)
+    font.family: Style.font.family
+    font.pixelSize: Style.font.bodySmall
+  }
+
+  component Note: Text {
+    textFormat: Text.PlainText
+    width: parent.width
+    wrapMode: Text.WordWrap
     color: Qt.darker(Commons.Color.foreground, 1.4)
     font.family: Style.font.family
     font.pixelSize: Style.font.bodySmall
@@ -180,7 +208,7 @@ Item {
         spacing: Style.space(6)
 
         Repeater {
-          model: Providers.LIST
+          model: Providers.list(root.app.microsoft)
           delegate: Button {
             required property var modelData
             bordered: true
@@ -199,7 +227,8 @@ Item {
         color: root.refused ? Commons.Color.foreground : Qt.darker(Commons.Color.foreground, 1.4)
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall
-        text: root.refused || root.service.help + " The password is stored in your system keyring, never in a file."
+        text: root.refused || root.service.help + (root.browser ? " Omamail never sees the password; Microsoft's permission is kept in your system keyring."
+          : " The password is stored in your system keyring, never in a file.")
       }
 
       TextField {
@@ -209,14 +238,15 @@ Item {
         inputMethodHints: Qt.ImhEmailCharactersOnly | Qt.ImhNoAutoUppercase
         onTextEdited: root.addressEdited()
         onActiveFocusChanged: if (!activeFocus) root.leaveAddress()
-        onAccepted: passwordField.forceActiveFocus()
+        onAccepted: root.browser ? root.submit() : passwordField.forceActiveFocus()
       }
 
       TextField {
         id: passwordField
         width: parent.width
+        visible: !root.browser
         password: true
-        placeholderText: root.service.secret
+        placeholderText: root.service.secret || ""
         onAccepted: root.submit()
       }
 
@@ -272,9 +302,37 @@ Item {
         text: root.app.signInError
       }
 
+      Flow {
+        width: parent.width
+        spacing: Style.space(10)
+        visible: root.browser && !root.refused
+
+        Button {
+          bordered: true
+          focusable: true
+          visible: root.app.busy || !root.app.signInPage
+          text: root.app.busy ? "Signing in…" : root.app.grantedFor ? "Continue as " + root.app.grantedFor : "Sign in with Microsoft"
+          onClicked: if (root.app.grantedFor) root.app.finishSignIn(); else root.submit()
+        }
+
+        Button {
+          bordered: true
+          focusable: true
+          visible: root.app.signInPage.length > 0
+          text: "Open the page again"
+          onClicked: Qt.openUrlExternally(root.app.signInPage)
+        }
+
+        Button {
+          visible: !root.app.busy && (root.app.signInPage.length > 0 || root.app.grantedFor.length > 0)
+          text: "Cancel"
+          onClicked: { root.app.signInError = ""; root.app.stopSignIn() }
+        }
+      }
+
       Row {
         spacing: Style.space(10)
-        visible: !root.refused
+        visible: !root.browser && !root.refused
 
         Button {
           bordered: true
@@ -289,6 +347,50 @@ Item {
           foreground: Commons.Color.accent
           tooltipText: root.service.link ? root.service.link.replace("https://", "") : ""
           onClicked: Qt.openUrlExternally(root.service.link)
+        }
+      }
+
+      Note {
+        visible: root.waiting
+        text: root.app.signInPage ? "Finish signing in in your browser; Omamail goes on by itself."
+          : "Add your Google account in the window that opened; Omamail goes on by itself."
+      }
+
+      Note {
+        topPadding: Style.space(10)
+        visible: google.visible && !root.waiting
+        text: "Or without a password: sign in to Google in your desktop's Online Accounts, and Omamail opens your mail with that."
+      }
+
+      Flow {
+        id: google
+        width: parent.width
+        spacing: Style.space(10)
+        visible: root.provider === "gmail" && !root.refused
+
+        Repeater {
+          model: root.app.knownOnline ? [] : root.online
+          delegate: Button {
+            required property var modelData
+            bordered: true
+            focusable: true
+            text: modelData.attention ? "Sign in to " + modelData.email + " again" : "Use " + modelData.email
+            onClicked: if (modelData.attention) root.app.openOnline(); else root.app.signInOnline(modelData)
+          }
+        }
+
+        Button {
+          bordered: true
+          focusable: true
+          visible: !root.app.knownOnline
+          text: "Sign in with Google"
+          onClicked: root.app.openOnline()
+        }
+
+        Button {
+          visible: !!root.app.knownOnline
+          text: "Cancel"
+          onClicked: root.app.stopSignIn()
         }
       }
 

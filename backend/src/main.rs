@@ -14,6 +14,7 @@ mod secret;
 mod send;
 mod server;
 mod settings;
+mod signin;
 #[cfg(test)]
 mod test_support;
 mod tls;

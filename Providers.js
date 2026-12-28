@@ -3,10 +3,13 @@
 // The mail services one can sign in to, in the order of the sign-in screen.
 // domains, ends: the addresses that belong to the service (ends: a pattern
 // for those with a country at the end). port: of outgoing mail. secret: what the password field asks
-// for. link: the page that makes app passwords.
+// for. link: the page that makes app passwords. browser: one signs in on the
+// service's own page, without a password here.
 //
 // "other" is any IMAP server; its fields are filled from OTHERS or guessed.
 var COUNTRY = "(com|[a-z]{2}|com?\\.[a-z]{2})"
+
+var MICROSOFT = "(outlook|hotmail|live|msn)\\." + COUNTRY
 
 var LIST = [
   { id: "gmail", name: "Gmail", domains: ["gmail.com", "googlemail.com"],
@@ -14,6 +17,10 @@ var LIST = [
     address: "you@gmail.com", secret: "16-character app password",
     help: "Sign in with your Gmail address and an app password. Google gives app passwords to accounts with 2-Step Verification.",
     link: "https://myaccount.google.com/apppasswords" },
+  { id: "outlook", name: "Outlook", domains: ["outlook.com", "hotmail.com", "live.com", "msn.com"], ends: MICROSOFT,
+    imap: "outlook.office365.com", smtp: "smtp-mail.outlook.com", port: 587, browser: true,
+    address: "you@outlook.com",
+    help: "Outlook.com, Hotmail and Microsoft 365: sign in on Microsoft's own page in your browser. At Outlook.com, first let devices and apps use IMAP, under Settings > Mail > Forwarding and IMAP." },
   { id: "icloud", name: "iCloud", domains: ["icloud.com", "me.com", "mac.com"],
     imap: "imap.mail.me.com", smtp: "smtp.mail.me.com", port: 587,
     address: "you@icloud.com", secret: "App-specific password",
@@ -65,9 +72,10 @@ var OTHERS = [
   { domains: ["o2.pl", "tlen.pl"], imap: "poczta.o2.pl", smtp: "poczta.o2.pl", name: true }
 ]
 
-// Services that let no mail program in with a password.
+// Services that let no mail program in with a password. instead: the service
+// of the list that does it another way.
 var REFUSED = [
-  { addresses: "(outlook|hotmail|live|msn)\\." + COUNTRY, hosts: "outlook.com|office365.com|hotmail.com|live.com", server: "outlook.office365.com",
+  { addresses: MICROSOFT, hosts: "outlook.com|office365.com|hotmail.com|live.com", instead: "outlook",
     why: "Microsoft no longer lets mail programs sign in with a password, so Outlook.com, Hotmail and Microsoft 365 accounts cannot be added." },
   { addresses: "proton\\.me|protonmail\\.(com|ch)|pm\\.me", hosts: "proton.me|protonmail.com|protonmail.ch|pm.me",
     why: "Proton Mail keeps mail encrypted for its own apps and has no IMAP server, so it cannot be added." },
@@ -121,11 +129,10 @@ function choose(address, picked, pickedFor) {
 function guess(address) {
   var domain = domainOf(address), says = byAddress(address)
   var entry = known(domain) || (says && says !== "other" ? byId(says) : null)
-  var refused = REFUSED.find(function(r) { return matches(r.addresses, domain) })
   var none = !whole(domain)
   return {
-    imap: none ? "" : entry ? entry.imap : refused && refused.server || "imap." + domain, imapPort: "993",
-    smtp: none ? "" : entry ? entry.smtp : refused && refused.server || "smtp." + domain, smtpPort: String(entry && entry.port || 465),
+    imap: none ? "" : entry ? entry.imap : "imap." + domain, imapPort: "993",
+    smtp: none ? "" : entry ? entry.smtp : "smtp." + domain, smtpPort: String(entry && entry.port || 465),
     user: entry && entry.name === true ? String(address).trim().split("@")[0] : ""
   }
 }
@@ -161,6 +168,7 @@ function password(id, text, imap) {
 
 // What still has to be filled in; "" when nothing is.
 function missing(id, address, secret, fields) {
+  if (byId(id).browser) return ""
   if (!domainOf(address)) return "Enter your full email address"
   if (id === "icloud" && asksUser(id, address) && !domainOf(fields.user)) return "Enter your iCloud address too"
   if (id === "other" && !(fields.imap.trim() && port(fields.imapPort))) return "Enter the IMAP server and its port, usually 993"
@@ -169,19 +177,26 @@ function missing(id, address, secret, fields) {
   return ""
 }
 
+// The services to choose from. browser: whether the backend can sign in there.
+function list(browser) {
+  return LIST.filter(function(p) { return browser || !p.browser })
+}
+
 // Why this account cannot be added; "" when it can be tried.
-function refused(address, id, host) {
+function refused(address, id, host, browser) {
   var domain = domainOf(address), typed = String(host || "").trim().toLowerCase()
   var found = REFUSED.find(function(r) {
-    return id !== "other" ? matches(r.addresses, domain)
+    return id !== "other" ? matches(r.addresses, domain) || r.instead === id
       : r.hosts.split("|").some(function(h) { return typed === h || typed.endsWith("." + h) })
   })
-  return found ? found.why : ""
+  if (!found || !(found.instead && browser)) return found ? found.why : ""
+  return found.instead === id ? "" : "Microsoft lets mail programs in only through its own sign-in page: choose Outlook."
 }
 
 // The service a saved account was added as.
 function ofAccount(account) {
   if (!account) return ""
+  if (account.sign_in === "microsoft") return "outlook"
   if (!account.server) return "gmail"
   for (var i = 0; i < LIST.length; i++) if (LIST[i].imap === account.server.imap_host) return LIST[i].id
   return "other"
@@ -191,7 +206,7 @@ function ofAccount(account) {
 // something in it is not as the service has it, so that nothing gets lost.
 function formFor(account) {
   var id = ofAccount(account), saved = account.server
-  if (!saved || id === "other") return id
+  if (!saved || id === "other" || account.sign_in && account.sign_in !== "password") return id
   var usual = server(id, account.email, { user: saved.user || "" })
   return usual.imap_port === saved.imap_port && usual.smtp_host === saved.smtp_host && usual.smtp_port === saved.smtp_port
     && usual.user === (saved.user || "") ? id : "other"

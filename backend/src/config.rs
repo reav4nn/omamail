@@ -145,7 +145,26 @@ pub fn download_dir() -> PathBuf {
         .unwrap_or_else(|| home().join("Downloads"))
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// How an account proves who it is to its servers.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignIn {
+    /// A password in the keyring.
+    #[default]
+    Password,
+    /// Through the browser; the keyring has the refresh token.
+    Microsoft,
+    /// Tokens from the desktop's Online Accounts, by the account's name there.
+    Online(String),
+}
+
+impl SignIn {
+    fn is_password(&self) -> bool {
+        *self == SignIn::Password
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Account {
     pub email: String,
     #[serde(default = "default_imap_host")]
@@ -166,6 +185,8 @@ pub struct Account {
     /// The name to sign in with, where that is not the address.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user: String,
+    #[serde(default, skip_serializing_if = "SignIn::is_password")]
+    pub sign_in: SignIn,
 }
 
 fn default_imap_host() -> String {
@@ -192,12 +213,17 @@ impl Account {
             smtp_starttls: false,
             tls12: false,
             user: String::new(),
+            sign_in: SignIn::Password,
         }
     }
 
     /// Who is signed in to, for messages.
     pub fn service(&self) -> &str {
-        if self.imap_host == default_imap_host() { "Gmail" } else { &self.imap_host }
+        match self.sign_in {
+            SignIn::Microsoft => "Outlook",
+            _ if self.imap_host == default_imap_host() => "Gmail",
+            _ => &self.imap_host,
+        }
     }
 
     pub fn login(&self) -> &str {
@@ -263,6 +289,19 @@ mod tests {
         assert_eq!((account.imap_login(), account.login()), ("apple", "apple@icloud.com"));
         account.imap_host = "imap.example.org".into();
         assert_eq!(account.imap_login(), "apple@icloud.com");
+    }
+
+    #[test]
+    fn how_an_account_signs_in_is_kept_only_when_it_is_no_password() {
+        let mut account = Account::gmail("me@gmail.com");
+        assert!(!serde_json::to_string(&account).unwrap().contains("sign_in"));
+        for (sign_in, written) in [(SignIn::Microsoft, r#""microsoft""#), (SignIn::Online("account_1".into()), r#"{"online":"account_1"}"#)] {
+            account.sign_in = sign_in;
+            let text = serde_json::to_string(&account).unwrap();
+            assert!(text.contains(&format!(r#""sign_in":{written}"#)), "{text}");
+            assert_eq!(serde_json::from_str::<Account>(&text).unwrap(), account);
+        }
+        assert_eq!(serde_json::from_str::<Account>(r#"{"email":"me@gmail.com"}"#).unwrap(), Account::gmail("me@gmail.com"));
     }
 
     #[test]

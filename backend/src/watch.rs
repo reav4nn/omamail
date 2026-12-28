@@ -17,7 +17,7 @@ use crate::liveness;
 use crate::mailbox::{MailError, Mailbox, Summary};
 use crate::message;
 use crate::otp;
-use crate::secret;
+use crate::signin;
 use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -769,9 +769,9 @@ fn check(mailbox: &mut Mailbox, state: &mut State, email: &str) -> Result<(), Ma
 }
 
 /// The keyring may still be locked right after login: give it a while.
-fn keyring_password(email: &str) -> Option<String> {
+fn keyring_password(account: &config::Account) -> Option<String> {
     for attempt in 1..=KEYRING_TRIES {
-        if let Ok(Some(password)) = secret::lookup(email) {
+        if let Ok(Some(password)) = signin::credential(account) {
             return Some(password);
         }
         if attempt < KEYRING_TRIES {
@@ -795,8 +795,8 @@ pub fn run() -> i32 {
 fn watch_account(entry: Entry) -> i32 {
     let mut state = load_state(&entry);
     let account = entry.account;
-    let Some(password) = keyring_password(&account.email) else {
-        eprintln!("omamail watch: no password in the keyring for {}", account.email);
+    let Some(password) = keyring_password(&account) else {
+        eprintln!("omamail watch: nothing in the keyring for {}", account.email);
         return 2;
     };
     let email = account.email.clone();
@@ -819,7 +819,7 @@ fn watch_account(entry: Entry) -> i32 {
                 }
             }
             Err(MailError::Auth(_)) if !logged_in || auth_failures >= AUTH_RETRIES => {
-                eprintln!("omamail watch: {} rejected the stored password", account.service());
+                eprintln!("omamail watch: {} rejected the stored sign-in", account.service());
                 return 3;
             }
             // It worked before: more likely a passing refusal (throttling, a
@@ -831,7 +831,7 @@ fn watch_account(entry: Entry) -> i32 {
                 eprintln!("omamail watch: {} refused the login; retrying in {} min", account.service(), wait.as_secs() / 60);
                 // Not cut short by network changes: refused logins must stay rare.
                 std::thread::sleep(wait);
-                if let Ok(Some(password)) = secret::lookup(&email) {
+                if let Ok(Some(password)) = signin::credential(&account) {
                     mailbox = Mailbox::new(account.clone(), password);
                 }
             }

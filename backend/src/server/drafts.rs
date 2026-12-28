@@ -9,7 +9,7 @@
 use super::*;
 use crate::mailbox::MailResult;
 use crate::send::{BuiltDraft, DraftRef};
-use crate::secret;
+use crate::signin;
 
 /// Chores, the backend's own requests to the worker.
 const DISCARD_DRAFT: &str = "discard_draft";
@@ -291,9 +291,9 @@ impl Server {
         if *owner == self.active_id() && self.session.is_some() {
             return act(&mut self.session()?.mailbox, &account).map(Some);
         }
-        let password = secret::lookup(&account.email)
+        let password = signin::credential(&account)
             .map_err(fail)?
-            .ok_or_else(|| fail("No app password"))?;
+            .ok_or_else(|| fail("Nothing to sign in with in the keyring"))?;
         let mut mailbox = Mailbox::new(account.clone(), password);
         let done = act(&mut mailbox, &account);
         mailbox.close();

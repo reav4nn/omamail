@@ -11,11 +11,13 @@ function screen(app = {}) {
   const sent = [];
   const s = controller('components/SignIn.qml', {Providers, picked: '', pickedFor: '', focus: null,
     byHand: false, handFor: '', serversFor: null, userFor: null, loaded: '',
-    app: {busy: false, loginAddress: '', accounts: [], signInError: '', signIn: (...args) => sent.push(plain(args)), ...app},
+    app: {busy: false, loginAddress: '', accounts: [], signInError: '', microsoft: false, signIn: (...args) => sent.push(plain(args)),
+      browseSignIn: address => sent.push(address), ...app},
     emailField: field(), passwordField: field(), userField: field(), imapRow: {host: '', port: ''}, smtpRow: {host: '', port: ''}});
   s.root = s;
   Object.defineProperty(s, 'provider', {get: () => Providers.choose(s.emailField.text, s.picked, s.pickedFor)});
-  Object.defineProperty(s, 'refused', {get: () => Providers.refused(s.emailField.text, s.provider, s.imapRow.host)});
+  Object.defineProperty(s, 'refused', {get: () => Providers.refused(s.emailField.text, s.provider, s.imapRow.host, s.app.microsoft)});
+  Object.defineProperty(s, 'browser', {get: () => Providers.byId(s.provider).browser === true});
   s.begin();
   return {s, sent,
     // As typed, one key after the other, and left with Enter.
@@ -155,4 +157,80 @@ test('the panel hands the servers to the backend', () => {
   p.signIn('me@example.org', 'secret', server);
   assert.deepEqual(answer('login', false, 'imap.example.org rejected the login'), {email: 'me@example.org', password: 'secret', server});
   assert.equal(p.signInError, 'imap.example.org rejected the login'); assert.equal(p.busy, false);
+});
+
+test('Outlook is signed in to in the browser, whatever is typed', () => {
+  let {s, sent, address} = screen({microsoft: true});
+  address('me@hotmail.com'); assert.equal(s.provider, 'outlook');
+  s.submit(); assert.deepEqual(sent, ['me@hotmail.com']);
+  // A company's address there, or none at all.
+  ({s, sent, address} = screen({microsoft: true}));
+  s.pick('outlook'); s.submit(); assert.deepEqual(sent, ['']);
+  address('me@company.org'); assert.equal(s.provider, 'outlook'); s.submit(); assert.deepEqual(sent, ['', 'me@company.org']);
+  const saved = {id: 'A', email: 'me@company.org', sign_in: 'microsoft', server: {...OWN, imap_host: 'outlook.office365.com'}};
+  ({s, sent} = screen({microsoft: true, loginAddress: 'me@company.org', accounts: [saved]}));
+  assert.equal(s.provider, 'outlook'); s.submit(); assert.deepEqual(sent, ['me@company.org']);
+});
+
+const PAGE = 'https://login.example.test/authorize';
+const signin = () => panel({configured: false, phase: 'signin', accounts: []});
+const signedIn = email => ({configured: true, accounts: [{id: 'N', email}], email, account: 'N', session: 'two', version: '1', held: null, microsoft: true});
+
+test('the browser comes back and the account opens by itself', () => {
+  const {p, answer, hidden, cmds} = signin();
+  p.browseSignIn('me@hotmail.com');
+  assert.deepEqual(answer('browse', true, {url: PAGE}), {hint: 'me@hotmail.com'});
+  assert.deepEqual([hidden, p.signInPage], [[PAGE], PAGE]);
+  p.onGranted('me@hotmail.com', '');
+  assert.equal(p.busy, true); assert.equal(p.signInPage, '');
+  assert.deepEqual(answer('login', true, signedIn('me@hotmail.com')), {microsoft: true});
+  assert.deepEqual([p.phase, p.email, p.grantedFor], ['mail', 'me@hotmail.com', '']);
+  assert.ok(!cmds().includes('stop_browsing'));
+});
+
+test('what the browser brought can be tried again, or dropped', () => {
+  const {p, answer, cmds} = signin();
+  p.browseSignIn(''); answer('browse', true, {url: PAGE}); p.onGranted('me@hotmail.com', '');
+  answer('login', false, 'turn on IMAP');
+  assert.deepEqual([p.signInError, p.grantedFor, p.phase], ['turn on IMAP', 'me@hotmail.com', 'signin']);
+  p.finishSignIn(); assert.deepEqual(answer('login', false, 'no'), {microsoft: true});
+  p.stopSignIn(); assert.equal(p.grantedFor, ''); answer('stop_browsing', true);
+  p.stopSignIn(); assert.deepEqual(cmds(), [], 'once is enough');
+  // Too late: nobody waits for it any more.
+  p.onGranted('me@hotmail.com', ''); assert.deepEqual(cmds(), []);
+});
+
+test('a sign-in that fails in the browser says why', () => {
+  const {p, answer, cmds} = signin();
+  p.browseSignIn(''); answer('browse', false, 'no port'); assert.equal(p.signInError, 'no port'); assert.equal(p.signInPage, '');
+  p.browseSignIn(''); answer('browse', true, {url: PAGE}); p.onGranted('', 'cancelled');
+  assert.deepEqual([p.signInError, p.signInPage, p.grantedFor], ['cancelled', '', '']); assert.deepEqual(cmds(), []);
+  // The screen was left before the page was there.
+  p.browseSignIn(''); p.phase = 'accounts'; answer('browse', true, {url: PAGE}); assert.equal(p.signInPage, '');
+});
+
+test('a Google account added on the desktop is used at once, those there before are offered', () => {
+  const {p, answer, cmds} = signin();
+  const old = {id: 'one', email: 'old@gmail.com', attention: false}, stale = {id: 'two', email: 'stale@gmail.com', attention: true};
+  p.lookOnline(); p.lookOnline(); answer('online_accounts', true, [old, stale]);
+  assert.deepEqual(cmds(), [], 'one question at a time, and nothing is signed in unasked');
+  p.openOnline(); answer('open_online_accounts', false, 'Install it first'); assert.equal(p.signInError, 'Install it first'); assert.equal(p.knownOnline, null);
+  p.openOnline(); answer('open_online_accounts', true); assert.equal(p.signInError, '');
+  p.lookOnline(); answer('online_accounts', true, [old, stale]); assert.deepEqual(cmds(), []);
+  p.lookOnline(); answer('online_accounts', true, [old, stale, {id: 'new', email: 'new@gmail.com', attention: false}]);
+  assert.deepEqual(answer('login', true, signedIn('new@gmail.com')), {online: 'new'});
+  assert.deepEqual([p.phase, p.email, p.knownOnline], ['mail', 'new@gmail.com', null]);
+});
+
+test('an account that needed attention goes on once it is fine again', () => {
+  const {p, answer, cmds} = signin();
+  const stale = {id: 'two', email: 'stale@gmail.com', attention: true};
+  p.lookOnline(); answer('online_accounts', true, [stale]);
+  p.openOnline(); answer('open_online_accounts', true);
+  p.lookOnline(); answer('online_accounts', false, 'busy'); assert.deepEqual([plain(p.onlineAccounts), cmds()], [[], []]);
+  p.lookOnline(); answer('online_accounts', true, [{...stale, attention: false}]);
+  assert.deepEqual(answer('login', false, 'offline'), {online: 'two'});
+  // Given up: found later, it is only offered.
+  p.openOnline(); answer('open_online_accounts', true); p.stopSignIn();
+  p.lookOnline(); answer('online_accounts', true, [{id: 'x', email: 'x@gmail.com', attention: false}]); assert.deepEqual(cmds(), []);
 });
