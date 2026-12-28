@@ -145,7 +145,26 @@ pub fn download_dir() -> PathBuf {
         .unwrap_or_else(|| home().join("Downloads"))
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// How an account proves who it is to its servers.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignIn {
+    /// A password in the keyring.
+    #[default]
+    Password,
+    /// Through the browser; the keyring has the refresh token.
+    Microsoft,
+    /// Tokens from the desktop's Online Accounts, by the account's name there.
+    Online(String),
+}
+
+impl SignIn {
+    fn is_password(&self) -> bool {
+        *self == SignIn::Password
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Account {
     pub email: String,
     #[serde(default = "default_imap_host")]
@@ -156,6 +175,18 @@ pub struct Account {
     pub smtp_host: String,
     #[serde(default = "default_smtp_port")]
     pub smtp_port: u16,
+    /// The SMTP port starts in plain text and switches to TLS (587) before
+    /// anything else is said; without it, TLS comes first (465).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub smtp_starttls: bool,
+    /// Its servers do not know TLS 1.3, found at sign-in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tls12: bool,
+    /// The name to sign in with, where that is not the address.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user: String,
+    #[serde(default, skip_serializing_if = "SignIn::is_password")]
+    pub sign_in: SignIn,
 }
 
 fn default_imap_host() -> String {
@@ -179,6 +210,32 @@ impl Account {
             imap_port: default_imap_port(),
             smtp_host: default_smtp_host(),
             smtp_port: default_smtp_port(),
+            smtp_starttls: false,
+            tls12: false,
+            user: String::new(),
+            sign_in: SignIn::Password,
+        }
+    }
+
+    /// Who is signed in to, for messages.
+    pub fn service(&self) -> &str {
+        match self.sign_in {
+            SignIn::Microsoft => "Outlook",
+            _ if self.imap_host == default_imap_host() => "Gmail",
+            _ => &self.imap_host,
+        }
+    }
+
+    pub fn login(&self) -> &str {
+        if self.user.is_empty() { &self.email } else { &self.user }
+    }
+
+    /// Apple's IMAP server takes the name before the @, its SMTP server the
+    /// whole address (support.apple.com/102525).
+    pub fn imap_login(&self) -> &str {
+        match self.login().split_once('@') {
+            Some((name, _)) if self.imap_host == "imap.mail.me.com" => name,
+            _ => self.login(),
         }
     }
 }
@@ -220,6 +277,32 @@ mod tests {
     use super::*;
     use crate::test_support::TempDir;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn an_account_signs_in_as_its_server_wants() {
+        let mut account = Account::gmail("me@icloud.com");
+        assert_eq!((account.imap_login(), account.login()), ("me@icloud.com", "me@icloud.com"));
+        account.imap_host = "imap.mail.me.com".into();
+        assert_eq!((account.imap_login(), account.login()), ("me", "me@icloud.com"));
+        account.email = "me@example.org".into();
+        account.user = "apple@icloud.com".into();
+        assert_eq!((account.imap_login(), account.login()), ("apple", "apple@icloud.com"));
+        account.imap_host = "imap.example.org".into();
+        assert_eq!(account.imap_login(), "apple@icloud.com");
+    }
+
+    #[test]
+    fn how_an_account_signs_in_is_kept_only_when_it_is_no_password() {
+        let mut account = Account::gmail("me@gmail.com");
+        assert!(!serde_json::to_string(&account).unwrap().contains("sign_in"));
+        for (sign_in, written) in [(SignIn::Microsoft, r#""microsoft""#), (SignIn::Online("account_1".into()), r#"{"online":"account_1"}"#)] {
+            account.sign_in = sign_in;
+            let text = serde_json::to_string(&account).unwrap();
+            assert!(text.contains(&format!(r#""sign_in":{written}"#)), "{text}");
+            assert_eq!(serde_json::from_str::<Account>(&text).unwrap(), account);
+        }
+        assert_eq!(serde_json::from_str::<Account>(r#"{"email":"me@gmail.com"}"#).unwrap(), Account::gmail("me@gmail.com"));
+    }
 
     #[test]
     fn a_failed_private_write_preserves_the_target_and_leaves_no_temp_file() {

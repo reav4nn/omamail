@@ -9,9 +9,10 @@ import qs.Commons as Commons
 import qs.Ui
 import "Format.js" as Fmt
 import "Keys.js" as KeyTable
+import "Providers.js" as Providers
 import "components"
 
-// Omamail: a three-pane Gmail window hosted by omarchy-shell as a panel
+// Omamail: a three-pane mail window hosted by omarchy-shell as a panel
 // plugin. The shell loads this file on summon and unloads it on hide, so
 // nothing (window, backend process, IMAP connections) lingers while closed.
 Item {
@@ -27,20 +28,29 @@ Item {
   function open(payloadJson) {
     closingFromHost = false
     opened = true
+    // A close still waiting for the backend is off.
+    ++closing
     window.visible = true
-    var target = null
+    var target = null, link = ""
     try {
       var p = payloadJson ? JSON.parse(String(payloadJson)) : null
       if (p && p.account && p.folder === "INBOX" && p.uidvalidity > 0) target = p
+      if (p && typeof p.mailto === "string" && Fmt.linkKind(p.mailto) === "mail") link = p.mailto
     } catch (e) {}
     if (target) {
       if (backend.session) routeTarget(target)
       else pendingTarget = target
+    } else if (link) {
+      if (backend.session) openMailLink(link)
+      else pendingLink = link
     }
     Qt.callLater(focusList)
   }
 
+  // The host unloads the window right after this. The mail being written is
+  // with the backend already, up to the last moment's typing.
   function close() {
+    if (draft) holdDraft()
     closingFromHost = true
     opened = false
     window.visible = false
@@ -52,10 +62,19 @@ Item {
   // the window comes back once that handler has returned.
   function requestClose() {
     if (sending || busy || confirming) { Qt.callLater(showWindow); return }
-    if (draft) {
+    if (!draftDirty()) {
+      if (draft) closeDraft()
+      return hideWindow()
+    }
+    // The backend hands it to the next window, and saves it to Drafts when
+    // that takes a while.
+    var mine = ++closing
+    holdDraft(function(ok) {
+      if (mine !== closing) return
+      if (ok) return hideWindow()
       Qt.callLater(showWindow)
-      askConfirm("Discard this draft and close Omamail?", "Discard", function() { draft = null; hideWindow() })
-    } else hideWindow()
+      askConfirm("This message cannot be kept. Discard it and close Omamail?", "Discard", function() { closeDraft(); hideWindow() })
+    })
   }
 
   function showWindow() {
@@ -91,11 +110,19 @@ Item {
     binary: mailApp.backendReady ? mailApp.backendPath : ""
     onChanged: function(folder) { mailApp.onServerChange(folder) }
     onStage: function(name) { if (mailApp.loadingList || mailApp.loadingView) mailApp.syncStage = name }
+    onUnsent: mailApp.onUnsent()
+    onUnfiled: function(message) { mailApp.flash("Sent, but no copy could be kept in Sent: " + message) }
+    onGranted: function(address, error) { mailApp.onGranted(address, error) }
     onReady: mailApp.start()
     onFailed: function(message) {
       mailApp.busy = false
+      mailApp.signInPage = ""; mailApp.grantedFor = ""; mailApp.askingOnline = false
       if (mailApp.sending) mailApp.sendError = "Delivery unknown: the backend stopped. Check Sent before retrying."
+      else if (mailApp.saving) mailApp.sendError = "The backend stopped while saving. Check Drafts before saving again."
       mailApp.sending = false
+      mailApp.saving = false
+      ++mailApp.closing
+      mailApp.showWindow()
       mailApp.phase = "loading"
       mailApp.resetMailbox()
       mailApp.flash(message)
@@ -106,19 +133,38 @@ Item {
   property string email: ""
   property var accounts: []
   property string accountId: ""
+  readonly property string serviceName: Providers.serviceName(accounts.find(function(a) { return a.id === accountId }))
   property bool configured: false
   property string loginAddress: ""
   property string signInError: ""
   property bool busy: false
+  // Signing in with Microsoft: whether the backend can, the page that is open
+  // in the browser meanwhile, and whom it let in.
+  property bool microsoft: false
+  property string signInPage: ""
+  property string signInHint: ""
+  property int signInSeq: 0
+  property string grantedFor: ""
+  // The Google accounts in the desktop's Online Accounts. knownOnline: the ones
+  // there when its window was opened to add one; null when nobody waits for it.
+  property var onlineAccounts: []
+  property var knownOnline: null
+  property bool askingOnline: false
   property var pendingTarget: null
+  // A mail link from another program, until the account is known.
+  property string pendingLink: ""
 
   property var folders: []
   property string folder: "INBOX"
   readonly property var currentFolder: folderByPath(folder)
   readonly property string folderRole: roleOf(folder)
   readonly property string folderName: currentFolder ? currentFolder.name : folder
-  readonly property bool canArchive: folderRole === "inbox" || folderRole === ""
-  readonly property bool canRestore: folderRole === "trash" || folderRole === "junk"
+  // Of the message the reader's buttons act on: one opened from its
+  // conversation is not in the folder listed.
+  readonly property string viewRole: view ? roleOf(viewFolder) : folderRole
+  readonly property bool canArchive: viewRole === "inbox" || viewRole === ""
+  readonly property bool canRestore: viewRole === "trash" || viewRole === "junk"
+  readonly property bool canReport: ["trash", "junk", "sent", "drafts"].indexOf(viewRole) < 0
 
   property ListModel messages: ListModel {}
   property int total: 0
@@ -159,8 +205,19 @@ Item {
   // last: these open without the selection delay.
   property var warm: []
 
+  // The conversation the open message belongs to, in All Mail: {folder,
+  // uidvalidity, self, messages, home}. `home` is the message in the folder
+  // listed, whose number in All Mail is `self`. Null when it is alone.
+  property var conversation: null
+  // The message being fetched: {folder, uid, uidvalidity, inThread}, the
+  // last for one that was opened from its conversation.
+  property var opening: null
+
   property var draft: null
   property bool sending: false
+  property bool saving: false
+  // Counts closes and reopens, so a late answer closes nothing.
+  property int closing: 0
   property string sendError: ""
   property bool confirming: false
   property var confirmAction: null
@@ -175,6 +232,10 @@ Item {
   property string pendingSelectFolder: ""
   property int pendingSelectValidity: 0
   property bool aboutOpen: false
+  // "move" or "go" while a folder is being chosen (FolderPicker.qml).
+  property string pickerMode: ""
+  // The message it was opened for; null for the marked ones.
+  property var pickerTarget: null
   // UIDs of the rows marked for a bulk action, in the folder shown. Always
   // reassigned, never edited in place, so the rows repaint.
   property var marked: []
@@ -218,16 +279,44 @@ Item {
     backend.request("status", {}, function(ok, data) {
       if (!ok) { phase = "signin"; signInError = data; return }
       applyAccount(data)
-      var target = pendingTarget
+      var target = pendingTarget, link = pendingLink
       pendingTarget = null
+      var held = configured && !draft ? data.held : null
+      if (held && (target || link)) {
+        // The mail kept from the last window makes way for what this one
+        // was opened for, once it is safe in Drafts.
+        pendingLink = ""
+        loadMailbox()
+        function kept(ok, error) {
+          if (!ok) {
+            if (!draft) { restoreDraft(held); sendError = "Not saved: " + error }
+            return
+          }
+          backend.request("hold", { draft: null, composer: held.composer })
+          flash("Your draft is in Drafts")
+          if (target) routeTarget(target)
+          else openMailLink(link)
+        }
+        return data.held_saved ? kept(true) : backend.request("save_draft", held, kept)
+      }
+      if (held) restoreDraft(held, data.held_saved)
       if (target && !draft && routeTarget(target, true)) return
       loadMailbox()
       if (target && draft) routeTarget(target)
+      else openPendingLink()
     })
   }
 
+  // From another program, once there is an account to write from.
+  function openPendingLink() {
+    var link = pendingLink
+    if (!link || !configured) return
+    pendingLink = ""
+    openMailLink(link)
+  }
+
   function resetMailbox() {
-    openTimer.stop(); statusTimer.stop(); markTimer.stop()
+    openTimer.stop(); statusTimer.stop(); markTimer.stop(); threadTimer.stop()
     ++listToken; dropView(); viewFolder = ""; viewValidity = 0; currentFlagged = false
     messages.clear(); marked = []; folders = []; folder = "INBOX"; setQuery("")
     loadingList = false; loadingMore = false; listError = ""; listValidity = 0; listLive = false
@@ -235,13 +324,16 @@ Item {
     total = 0; selectedUid = -1; cursor = -1; refreshPending = false
     undoId = 0; pendingSelectUid = -1; pendingSelectFolder = ""; pendingSelectValidity = 0; markPending = null
     pendingSettings = ({})
-    status = ""; hoveredLink = ""; aboutOpen = false; confirming = false; confirmAction = null
+    status = ""; hoveredLink = ""; aboutOpen = false; pickerMode = ""; confirming = false; confirmAction = null
   }
 
   function applyAccount(data) {
     if (backend.session !== data.session) resetMailbox()
     backend.session = data.session
     accountId = data.account || ""; accounts = data.accounts; email = data.email || ""
+    microsoft = data.microsoft === true; signInPage = ""; grantedFor = ""; knownOnline = null
+    // An answer of the session before never comes.
+    askingOnline = false
     version = data.version; configured = data.configured; signInError = data.error || ""
     loginAddress = email
     phase = configured ? "mail" : "signin"
@@ -308,6 +400,7 @@ Item {
   function openSettings() {
     if (phase !== "mail" || busy || confirming || draft) return
     aboutOpen = false
+    pickerMode = ""
     phase = "settings"
     keySink.forceActiveFocus()
   }
@@ -339,36 +432,111 @@ Item {
   }
 
   // Keep the editor mounted and its text intact until the change succeeds.
+  // discard: the draft open belongs to the account that is left.
   function changeAccount(cmd, args, discard, after, onFailure) {
-    if (busy || sending || confirming) return
+    if (busy || sending || saving || confirming) return
     function run() {
       busy = true; signInError = ""
       backend.request(cmd, args, function(ok, data) {
         busy = false
         if (!ok) { signInError = data; flash(data); if (onFailure) onFailure(); return }
-        if (discard) { draft = null; sendError = "" }
+        if (discard && draft) closeDraft()
         applyAccount(data)
         if (after) after()
         else loadMailbox()
+        openPendingLink()
       })
     }
     if (cmd === "remove") {
       var row = accounts.find(function(a) { return a.id === args.account })
       if (!row) return
-      askConfirm("Remove " + row.email + " from Omamail? Its saved password and local mail data will be removed."
+      askConfirm("Remove " + row.email + " from Omamail? Its saved sign-in and local mail data will be removed."
           + (discard && draft ? " The current draft will be discarded." : ""), "Remove", run)
-    } else if (discard && draft) askConfirm("Discard this draft and change account?", "Discard", run)
+    } else if (discard) afterDraft("Save this draft and change account?", run, true)
     else run()
   }
 
-  function signIn(address, password) {
-    changeAccount("login", {email: address, password: password}, !!draft && draft.owner !== (accounts.find(function(a) {
+  function signIn(address, password, server) {
+    login(address, {email: address, password: password, server: server})
+  }
+
+  function login(address, args) {
+    changeAccount("login", args, !!draft && draft.owner !== (accounts.find(function(a) {
       return a.email.toLowerCase() === address.trim().toLowerCase()
     }) || {}).id)
   }
 
+  // Microsoft's page asks for the password, in the browser.
+  function browseSignIn(address) {
+    if (busy) return
+    stopSignIn()
+    signInError = ""; signInHint = address
+    var seq = signInSeq
+    backend.request("browse", {hint: address}, function(ok, data) {
+      if (phase !== "signin" || seq !== signInSeq) return
+      if (!ok) { signInError = data; return }
+      signInPage = data.url
+      Qt.openUrlExternally(data.url)
+    })
+  }
+
+  function onGranted(address, error) {
+    if (!signInPage) return
+    signInPage = ""; signInError = error
+    if (error) return
+    grantedFor = address
+    // Someone else than asked for, or an account that signs in another way
+    // so far: not without a click.
+    var same = function(a) { return a.toLowerCase() === address.toLowerCase() }
+    var saved = accounts.find(function(a) { return same(a.email) })
+    if (signInHint && !same(signInHint) || saved && saved.sign_in !== "microsoft") return
+    finishSignIn()
+  }
+
+  // Again after a refusal too: what the browser brought stays good.
+  function finishSignIn() {
+    login(grantedFor, {microsoft: true})
+  }
+
+  function stopSignIn() {
+    ++signInSeq
+    knownOnline = null
+    if (!signInPage && !grantedFor) return
+    signInPage = ""; grantedFor = ""
+    backend.request("stop_browsing", {})
+  }
+
+  function lookOnline() {
+    if (askingOnline) return
+    askingOnline = true
+    backend.request("online_accounts", {}, function(ok, found) {
+      askingOnline = false
+      onlineAccounts = ok ? found : []
+      var fresh = knownOnline && phase === "signin" && !busy && onlineAccounts.find(function(a) {
+        return !a.attention && knownOnline.indexOf(a.id) < 0
+      })
+      if (fresh) signInOnline(fresh)
+    })
+  }
+
+  function signInOnline(account) {
+    knownOnline = null
+    login(account.email, {online: account.id})
+  }
+
+  // The desktop's own window signs in to Google; lookOnline() sees it happen.
+  function openOnline() {
+    signInError = ""
+    var seq = signInSeq
+    backend.request("open_online_accounts", {}, function(ok, data) {
+      if (phase !== "signin" || seq !== signInSeq) return
+      if (!ok) { signInError = data; return }
+      knownOnline = onlineAccounts.filter(function(a) { return !a.attention }).map(function(a) { return a.id })
+    })
+  }
+
   function routeTarget(target, starting) {
-    if (busy || sending || confirming || !accounts.some(function(a) { return a.id === target.account })) return false
+    if (busy || sending || saving || confirming || !accounts.some(function(a) { return a.id === target.account })) return false
     var switching = target.account !== accountId || !configured
     function show() {
       if (target.account !== accountId || !configured) {
@@ -380,8 +548,7 @@ Item {
       if (starting || switching) loadFolders()
     }
     if (switching) changeAccount("select", {account:target.account}, true, show, starting ? loadMailbox : null)
-    else if (draft) askConfirm("Discard this draft and open the notification?", "Discard", function() { draft = null; show() })
-    else show()
+    else afterDraft("Save this draft and open the notification?", show)
     return true
   }
 
@@ -438,11 +605,14 @@ Item {
   }
 
   // ---- message list --------------------------------------------------------
+  // In Sent and Drafts every mail is from the user, so those rows show who
+  // it is to.
   function flatten(m) {
+    var own = ["sent", "drafts"].indexOf(roleOf(folder)) >= 0
     return {
       uid: m.uid,
-      fromName: Fmt.person(m.from[0]),
-      fromEmail: m.from.length > 0 ? m.from[0].email : "",
+      fromName: !own ? Fmt.person(m.from[0]) : m.to && m.to.length > 0 ? "To: " + Fmt.people(m.to) : "(no recipient)",
+      fromEmail: !own && m.from.length > 0 ? m.from[0].email : "",
       subject: m.subject,
       timestamp: m.timestamp,
       seen: m.seen,
@@ -629,7 +799,9 @@ Item {
   // Closes the reader, and an open still on its way must not reopen it.
   function dropView() {
     ++viewToken
+    endConversation()
     loadingView = false
+    opening = null
     view = null
     viewError = ""
   }
@@ -673,6 +845,7 @@ Item {
     if (index < 0 || index >= messages.count) return
     cursor = index
     selectedUid = messages.get(index).uid
+    opening = null
     // Moving alone opens nothing, and the reader closes rather than show a
     // message other than the row the action keys now act on.
     if (!explicit && !settings.openOnMove) {
@@ -725,6 +898,7 @@ Item {
   // Zero means "not confirmed", and the backend then skips the check.
   function generationFor(path, uid) {
     if (view && view.uid === uid && viewFolder === path && viewValidity) return viewValidity
+    if (opening && opening.uid === uid && opening.folder === path && opening.uidvalidity) return opening.uidvalidity
     return path === folder ? listValidity : 0
   }
 
@@ -746,13 +920,17 @@ Item {
     viewError = ""
     var validity = expected || generationFor(path, uid)
     var before = rowFor(path, uid)
+    var inThread = threadIndexOf(path, uid)
+    opening = { folder: path, uid: uid, uidvalidity: validity, inThread: inThread >= 0 }
+    if (inThread < 0) endConversation()
     if (!images) {
       view = null
       viewValidity = 0
       markPending = null
       markTimer.stop()
       preview = before >= 0 ? { subject: messages.get(before).subject, fromName: messages.get(before).fromName,
-        fromEmail: messages.get(before).fromEmail, timestamp: messages.get(before).timestamp } : null
+        fromEmail: messages.get(before).fromEmail, timestamp: messages.get(before).timestamp }
+        : inThread >= 0 ? threadPreview(inThread) : null
     }
     // A saved row may say "seen" for mail marked unread since.
     var unread = before < 0 || !listLive || !messages.get(before).seen
@@ -763,6 +941,7 @@ Item {
     backend.request("open", { folder: path, uid: uid, images: withImages, mark: mark, uidvalidity: validity }, function(ok, data, code) {
       if (token !== viewToken) return
       loadingView = false
+      opening = null
       syncStage = loadingList ? (syncStage === "connecting" ? "checking" : syncStage) : ""
       if (!ok) {
         preview = null
@@ -778,7 +957,11 @@ Item {
         prefetchAround(path, uid, viewValidity)
       }
       var index = rowFor(path, uid)
-      currentFlagged = index >= 0 ? messages.get(index).flagged : false
+      // Asked again: a message may have left the conversation meanwhile.
+      var at = threadIndexOf(path, uid)
+      currentFlagged = index >= 0 ? messages.get(index).flagged : at >= 0 ? conversation.messages[at].flagged : false
+      if (markSent) setInThread(path, uid, "seen", true)
+      if (!conversation && ["trash", "junk", "drafts"].indexOf(roleOf(path)) < 0) threadTimer.restart()
       if (!images && markSent && index >= 0 && !messages.get(index).seen) {
         messages.setProperty(index, "seen", true)
         adjustUnread(path, -1)
@@ -810,6 +993,7 @@ Item {
     if (index >= 0 && listLive && messages.get(index).seen) return
     backend.request("flag", { folder: p.folder, uids: [p.uid], flag: "seen", on: true, uidvalidity: generationFor(p.folder, p.uid) }, function(ok, data, code) {
       if (!ok) return handleError(data, code)
+      setInThread(p.folder, p.uid, "seen", true)
       var at = rowFor(p.folder, p.uid)
       if (at >= 0 && !messages.get(at).seen) {
         messages.setProperty(at, "seen", true)
@@ -824,6 +1008,90 @@ Item {
       markPending = null
       markTimer.stop()
     }
+  }
+
+  // ---- conversation --------------------------------------------------------
+  function endConversation() {
+    threadTimer.stop()
+    conversation = null
+  }
+
+  // Asked for once a message has stayed open for a moment, so passing by
+  // with j and k asks for nothing.
+  function loadThread() {
+    if (!view || conversation || loadingView) return
+    var home = { folder: viewFolder, uid: view.uid, uidvalidity: viewValidity }
+    var token = viewToken
+    backend.request("thread", home, function(ok, data) {
+      if (!ok || token !== viewToken || !data || !data.messages || data.messages.length < 2) return
+      conversation = { folder: data.folder, uidvalidity: data.uidvalidity, self: data.self, messages: data.messages, home: home }
+    })
+  }
+
+  function threadIndexOf(path, uid) {
+    if (!conversation) return -1
+    var home = conversation.home
+    if (path === home.folder && uid === home.uid) uid = conversation.self
+    else if (path !== conversation.folder) return -1
+    for (var i = 0; i < conversation.messages.length; i++) if (conversation.messages[i].uid === uid) return i
+    return -1
+  }
+
+  // The place of the open message in it, or -1.
+  function threadIndex() {
+    return view ? threadIndexOf(viewFolder, view.uid) : -1
+  }
+
+  function threadPreview(index) {
+    var m = conversation.messages[index]
+    return { subject: m.subject, fromName: Fmt.person(m.from[0]), fromEmail: m.from.length > 0 ? m.from[0].email : "", timestamp: m.timestamp }
+  }
+
+  function setThread(list) {
+    var c = conversation
+    conversation = { folder: c.folder, uidvalidity: c.uidvalidity, self: c.self, messages: list, home: c.home }
+  }
+
+  // `key`, seen or flagged, of a message has become `on`.
+  function setInThread(path, uid, key, on) {
+    var index = threadIndexOf(path, uid)
+    if (index < 0 || conversation.messages[index][key] === on) return
+    var list = conversation.messages.slice()
+    var m = {}
+    for (var k in list[index]) m[k] = list[index][k]
+    m[key] = on
+    list[index] = m
+    setThread(list)
+  }
+
+  // The message that is in the folder listed is opened there, so that the
+  // actions work on it as they do on its row.
+  function openInThread(index) {
+    if (!conversation || index < 0 || index >= conversation.messages.length) return
+    openTimer.stop()
+    var m = conversation.messages[index], home = conversation.home
+    if (m.uid === conversation.self) fetchMessage(home.folder, home.uid, false, home.uidvalidity)
+    else fetchMessage(conversation.folder, m.uid, false, conversation.uidvalidity)
+  }
+
+  function moveInThread(step) {
+    var at = threadIndex()
+    if (at >= 0) openInThread(at + step)
+  }
+
+  // A message of it has moved away. shown: it was open, and the reader goes
+  // back to the folder's own, or closes if it was that one.
+  function leaveThreadMessage(index, shown) {
+    if (conversation.messages[index].uid === conversation.self) {
+      if (shown) dropView()
+      else endConversation()
+      return
+    }
+    var list = conversation.messages.slice()
+    list.splice(index, 1)
+    setThread(list)
+    for (var i = 0; shown && i < list.length; i++) if (list[i].uid === conversation.self) openInThread(i)
+    if (list.length < 2) endConversation()
   }
 
   function warmKey(path, validity, uid) {
@@ -874,6 +1142,8 @@ Item {
   // selected row. Never just "whatever row the cursor is on".
   function target() {
     if (view) return { folder: viewFolder, uid: view.uid }
+    // Its subject and sender are already shown, and it has no row.
+    if (loadingView && opening && opening.inThread) return { folder: opening.folder, uid: opening.uid }
     if (cursor >= 0 && cursor < messages.count) return { folder: folder, uid: messages.get(cursor).uid }
     return null
   }
@@ -941,6 +1211,7 @@ Item {
       var changed = 0
       for (var i = 0; i < rows.length; i++) {
         var index = rowFor(path, rows[i].uid)
+        setInThread(path, rows[i].uid, "seen", on)
         if (index >= 0 && messages.get(index).seen !== on) {
           messages.setProperty(index, "seen", on)
           changed++
@@ -959,16 +1230,42 @@ Item {
       for (var i = 0; i < rows.length; i++) {
         var index = rowFor(path, rows[i].uid)
         if (index >= 0) messages.setProperty(index, "flagged", on)
+        setInThread(path, rows[i].uid, "flagged", on)
         if (view && view.uid === rows[i].uid && viewFolder === path) currentFlagged = on
       }
     })
   }
 
-  function bulkMove(role, rows) {
+  // What a move is asked for with: a system folder by its role, or one of
+  // the user's folders.
+  function moveArgs(path, uids, role, label) {
+    var args = { folder: path, uids: uids, uidvalidity: generationFor(path, uids[0]) }
+    if (label) args.path = label.path
+    else args.to = role
+    return args
+  }
+
+  // What a move says when it is done. n: the messages of a batch, else 0.
+  function moveDone(role, label, n, data) {
+    var what = n > 0 ? " " + messageCount(n) : ""
+    var done = label ? (data && data.copied ? "Added" : "Moved") + what + " to " + label.name
+      : role === "trash" ? "Moved" + what + " to Trash" : role === "all" ? "Archived" + what
+      : role === "junk" ? "Reported" + what + " as spam" : "Moved" + what + " to Inbox"
+    // The first one archived may need a folder for it.
+    if (data && data.made) loadFolders()
+    var undo = data && data.undo ? data.undo : 0
+    flash(undo ? done + " · z to undo" : done, undo)
+  }
+
+  function bulkMove(role, rows, label) {
     var path = folder
     var uids = uidsOf(rows)
-    backend.request("move", { folder: path, uids: uids, to: role, uidvalidity: generationFor(path, uids[0]) }, function(ok, data, code) {
+    backend.request("move", moveArgs(path, uids, role, label), function(ok, data, code) {
       if (!ok) return handleError(data, code)
+      if (data && data.copied) {
+        marked = marked.filter(function(u) { return uids.indexOf(u) < 0 })
+        return moveDone(role, label, rows.length, data)
+      }
       var unseen = 0, gone = 0
       var selIndex = selectedUid >= 0 ? indexOfUid(selectedUid) : -1
       var above = 0, lostSelected = false
@@ -979,7 +1276,7 @@ Item {
         else if (at === selIndex) lostSelected = true
       }
       for (var i = 0; i < rows.length; i++) {
-        if (view && view.uid === rows[i].uid && viewFolder === path) view = null
+        if (view && view.uid === rows[i].uid && viewFolder === path) dropView()
         var index = rowFor(path, rows[i].uid)
         if (index < 0) continue
         messages.remove(index)
@@ -992,10 +1289,7 @@ Item {
       marked = marked.filter(function(u) { return uids.indexOf(u) < 0 })
       if (lostSelected) select(Math.min(selIndex - above, messages.count - 1))
       else syncCursor()
-      var n = messageCount(rows.length)
-      var done = role === "trash" ? "Moved " + n + " to Trash" : role === "all" ? "Archived " + n : "Moved " + n + " to Inbox"
-      var undo = data && data.undo ? data.undo : 0
-      flash(undo ? done + " · z to undo" : done, undo)
+      moveDone(role, label, rows.length, data)
     })
   }
 
@@ -1013,10 +1307,12 @@ Item {
     if (refuseStaleRow(true)) return
     cancelPendingMark(t.folder, [t.uid])
     var i = rowFor(t.folder, t.uid)
-    var on = i >= 0 ? !messages.get(i).seen : false
+    var inThread = i >= 0 ? -1 : threadIndexOf(t.folder, t.uid)
+    var on = i >= 0 ? !messages.get(i).seen : inThread >= 0 ? !conversation.messages[inThread].seen : false
     backend.request("flag", { folder: t.folder, uids: [t.uid], flag: "seen", on: on, uidvalidity: generationFor(t.folder, t.uid) }, function(ok, data, code) {
       if (!ok) return handleError(data, code)
       var index = rowFor(t.folder, t.uid)
+      setInThread(t.folder, t.uid, "seen", on)
       if (index >= 0 && messages.get(index).seen !== on) {
         messages.setProperty(index, "seen", on)
         adjustUnread(t.folder, on ? -1 : 1)
@@ -1035,16 +1331,19 @@ Item {
     var t = target()
     if (!t || refuseStaleRow(true)) return
     var i = rowFor(t.folder, t.uid)
-    var on = i >= 0 ? !messages.get(i).flagged : !currentFlagged
+    var inThread = i >= 0 ? -1 : threadIndexOf(t.folder, t.uid)
+    var on = i >= 0 ? !messages.get(i).flagged : inThread >= 0 ? !conversation.messages[inThread].flagged : !currentFlagged
     backend.request("flag", { folder: t.folder, uids: [t.uid], flag: "flagged", on: on, uidvalidity: generationFor(t.folder, t.uid) }, function(ok, data, code) {
       if (!ok) return handleError(data, code)
       var index = rowFor(t.folder, t.uid)
       if (index >= 0) messages.setProperty(index, "flagged", on)
+      setInThread(t.folder, t.uid, "flagged", on)
       if (view && view.uid === t.uid) currentFlagged = on
     })
   }
 
-  function moveCurrent(role) {
+  // label: one of the user's folders, instead of a role.
+  function moveCurrent(role, label) {
     var rows = marked.length > 0 ? markedRows() : []
     if (marked.length > 0 && rows.length === 0) { marked = []; return }
     var t = rows.length > 0 ? { folder: folder, uid: rows[0].uid } : target()
@@ -1053,15 +1352,21 @@ Item {
     if (role === "all" && fromRole !== "inbox" && fromRole !== "") return
     if (role === "trash" && fromRole === "trash") return
     if (role === "inbox" && fromRole !== "trash" && fromRole !== "junk") return
+    if (role === "junk" && ["junk", "trash", "sent", "drafts"].indexOf(fromRole) >= 0) return
     // A marked batch waits for the live list even with a message open.
     if (refuseStaleRow(rows.length > 0)) return
-    if (rows.length > 0) return bulkMove(role, rows)
+    if (rows.length > 0) return bulkMove(role, rows, label)
     var i = rowFor(t.folder, t.uid)
     var wasUnseen = i >= 0 && !messages.get(i).seen
-    backend.request("move", { folder: t.folder, uids: [t.uid], to: role, uidvalidity: generationFor(t.folder, t.uid) }, function(ok, data, code) {
+    backend.request("move", moveArgs(t.folder, [t.uid], role, label), function(ok, data, code) {
       if (!ok) return handleError(data, code)
-      if (view && view.uid === t.uid && viewFolder === t.folder) view = null
+      if (data && data.copied) return moveDone(role, label, 0, data)
       var index = rowFor(t.folder, t.uid)
+      var open = view ? { folder: viewFolder, uid: view.uid } : loadingView && opening ? opening : null
+      var shown = !!open && open.uid === t.uid && open.folder === t.folder
+      var inThread = index < 0 ? threadIndexOf(t.folder, t.uid) : -1
+      if (inThread >= 0) leaveThreadMessage(inThread, shown)
+      else if (shown) dropView()
       if (index >= 0) {
         messages.remove(index)
         total = Math.max(0, total - 1)
@@ -1073,10 +1378,49 @@ Item {
           syncCursor()
         }
       }
-      var done = role === "trash" ? "Moved to Trash" : role === "all" ? "Archived" : "Moved to Inbox"
-      var undo = data && data.undo ? data.undo : 0
-      flash(undo ? done + " · z to undo" : done, undo)
+      moveDone(role, label, 0, data)
     })
+  }
+
+  // In Spam it is the way back.
+  function reportSpam() {
+    var t = marked.length > 0 ? { folder: folder } : target()
+    if (t) moveCurrent(roleOf(t.folder) === "junk" ? "inbox" : "junk")
+  }
+
+  // ---- choosing a folder ---------------------------------------------------
+  function openPicker(mode) {
+    if (phase !== "mail" || draft || busy || confirming || folders.length === 0) return
+    if (mode === "move") {
+      var t = marked.length > 0 ? { folder: folder } : target()
+      if (!t || roleOf(t.folder) === "drafts" || refuseStaleRow(marked.length > 0)) return
+      pickerTarget = marked.length > 0 ? null : t
+    }
+    aboutOpen = false
+    pickerMode = mode
+  }
+
+  function pickerFolders(query) {
+    var t = marked.length > 0 ? { folder: folder } : target()
+    return Fmt.matchFolders(pickerMode === "move" ? Fmt.labels(folders, t ? t.folder : folder) : folders, query)
+  }
+
+  function closePicker() {
+    pickerMode = ""
+    focusList()
+  }
+
+  function pickFolder(f) {
+    var mode = pickerMode
+    closePicker()
+    if (!f) return
+    if (mode === "move") {
+      var t = marked.length > 0 ? null : target()
+      var same = pickerTarget ? !!t && t.uid === pickerTarget.uid && t.folder === pickerTarget.folder : marked.length > 0
+      if (!same) return flash("What you chose is no longer there")
+      moveCurrent("", f)
+    }
+    else if (mode === "go") selectFolder(f.path)
   }
 
   // The moved message gets a new UID where it lands, so the list is asked
@@ -1124,55 +1468,223 @@ Item {
   function openLink(link) {
     var kind = Fmt.linkKind(link)
     if (kind === "web") Qt.openUrlExternally(link)
-    else if (kind === "mail") compose("new", Fmt.mailtoAddress(link))
+    else if (kind === "mail") openMailLink(link)
+  }
+
+  // A mail link, from a message or from another program. It only fills in
+  // the composer.
+  function openMailLink(link) {
+    if (!configured) { pendingLink = link; return }
+    if (busy || sending || saving || confirming) return flash("Finish this first, then open the link again")
+    afterDraft("Save this draft and write to " + (Fmt.mailto(link).to || "the new address") + "?", function() {
+      phase = "mail"
+      aboutOpen = false
+      pickerMode = ""
+      var start = Fmt.mailto(link)
+      start.linked = true
+      compose("new", start)
+    })
   }
 
   // ---- composing -----------------------------------------------------------
-  function compose(mode, to) {
+  // Everything the composer starts from. `kind` heads it: new, reply,
+  // forward or edit. `replaces` is the saved draft this one goes on with.
+  // `composer` tells it apart from others the backend holds.
+  function openComposer(d) {
+    draft = { composer: d.composer || Date.now() + "-" + Math.floor(Math.random() * 1e9), kind: d.kind || "new", owner: d.owner || accountId, from: d.from || email,
+      to: d.to || "", cc: d.cc || "", bcc: d.bcc || "", subject: d.subject || "", body: d.body || "", files: d.files || [],
+      in_reply_to: d.in_reply_to || "", references: d.references || "", attachments: d.attachments || [],
+      forward_folder: d.forward_folder || "", forward_uid: d.forward_uid || 0, uidvalidity: d.uidvalidity || 0,
+      forward_take: d.forward_take === undefined ? null : d.forward_take, replaces: d.replaces || null, restored: d.restored === true,
+      linked: d.linked === true }
+  }
+
+  // start: what a mail link fills in, for "new". In Drafts, answering a
+  // mail means going on with it.
+  function compose(mode, start) {
     if (draft) return
     sendError = ""
     // The signature is in the body the draft starts from, so a draft with
     // nothing typed is not taken for a changed one.
+    var signature = Fmt.signatureFor(settings.signatures, email)
     if (mode === "new") {
-      draft = { owner: accountId, from: email, to: to || "", cc: "", subject: "",
-                body: Fmt.withSignature("", Fmt.signatureFor(settings.signatures, email)), in_reply_to: "", references: "",
-                attachments: [], forward_folder: "", forward_uid: 0 }
-      return
+      var d = start || {}
+      return openComposer({ linked: d.linked, to: d.to, cc: d.cc, subject: d.subject, body: (d.body || "") + Fmt.withSignature("", signature) })
     }
-    if (!view) return
-    var uid = view.uid
-    var source = viewFolder
-    var validity = generationFor(source, uid)
-    backend.request("draft", { folder: source, uid: uid, mode: mode, uidvalidity: validity }, function(ok, data, code) {
+    var t = view || mode === "edit" || folderRole === "drafts" ? target() : null
+    if (!t) return
+    if (roleOf(t.folder) === "drafts") mode = "edit"
+    else if (mode === "edit") return
+    // Its number and mailbox are what the next save replaces.
+    if (mode === "edit" && refuseStaleRow()) return
+    var validity = generationFor(t.folder, t.uid)
+    backend.request("draft", { folder: t.folder, uid: t.uid, mode: mode, uidvalidity: validity }, function(ok, data, code) {
       if (!ok) return handleError(data, code)
       if (phase !== "mail" || draft || busy) return
-      data.owner = accountId; data.from = email
-      data.forward_folder = mode === "forward" ? source : ""
-      data.forward_uid = mode === "forward" ? uid : 0
-      data.uidvalidity = mode === "forward" ? validity : 0
-      data.body = Fmt.withSignature(data.body, Fmt.signatureFor(settings.signatures, email))
-      draft = data
+      data.kind = mode === "reply_all" ? "reply" : mode
+      if (mode === "edit") data.replaces = { folder: t.folder, uid: t.uid, uidvalidity: validity }
+      else data.body = Fmt.withSignature(data.body, signature)
+      if (mode !== "reply" && mode !== "reply_all" && data.attachments.length > 0) {
+        data.forward_folder = t.folder; data.forward_uid = t.uid; data.uidvalidity = validity
+      }
+      openComposer(data)
+      if (data.formatted) flash("Omamail writes plain text: saving keeps the words, not the formatting")
+    })
+  }
+
+  // The mail kept from a window that closed. saved: Drafts has it like this.
+  function restoreDraft(held, saved) {
+    var d = {}
+    for (var k in held) d[k] = held[k]
+    d.restored = true
+    openComposer(d)
+    sendError = held.error ? "Not sent: " + held.error : ""
+    flash("Draft restored")
+    if (held.replaces) checkRestored(held.replaces, saved)
+  }
+
+  // It may have been finished on another device since.
+  function checkRestored(ref, saved) {
+    var key = draft.composer
+    var before = JSON.stringify(composerLoader.item.fields())
+    backend.request("draft_there", { draft: ref }, function(ok, there) {
+      if (!ok || there || !draft || draft.composer !== key || sending || saving) return
+      if (saved && !confirming && JSON.stringify(composerLoader.item.fields()) === before) {
+        closeDraft()
+        flash("The draft was sent, changed or deleted elsewhere")
+      } else {
+        sendError = "This draft is no longer in Drafts. It may have been sent from another device."
+      }
+    })
+  }
+
+  function onUnsent() {
+    if (draft) return flash("A message could not be sent. It is kept as a draft.")
+    backend.request("status", {}, function(ok, data) {
+      if (ok && data.held && !draft) restoreDraft(data.held, data.held_saved)
+    })
+  }
+
+  // Whether there is something in the composer to keep.
+  function draftDirty() {
+    var composer = composerLoader.item
+    return !!draft && !!composer && composer.dirty
+  }
+
+  // Empties the composer, whatever is in it.
+  function closeDraft() {
+    var key = draft.composer
+    holdTimer.stop()
+    draft = null
+    sendError = ""
+    backend.request("hold", { draft: null, composer: key })
+    Qt.callLater(focusList)
+  }
+
+  function draftEdited() {
+    if (!sending) holdTimer.start()
+  }
+
+  // Leaves a copy of what is being written with the backend, which outlives
+  // the window. done(ok), when given, says whether it has it.
+  function holdDraft(done) {
+    holdTimer.stop()
+    var composer = composerLoader.item
+    if (!draft || !composer || sending) { if (done) done(false); return }
+    var held = composer.dirty ? composer.message() : null
+    // One request to the backend is at most 1 MB.
+    if (held && JSON.stringify(held).length > 300000) { if (done) done(false); return }
+    backend.request("hold", { draft: held, composer: draft.composer }, done)
+  }
+
+  // Saves the draft to the account's Drafts. finish: and closes the composer.
+  // then(), when given, runs after that. Neither happens when more was typed
+  // meanwhile. failed(error) runs when it could not be saved.
+  function saveDraft(finish, then, failed) {
+    var composer = composerLoader.item
+    if (!draft || !composer || saving || sending || busy) return
+    if (draft.owner !== accountId) { sendError = "Switch back to the draft’s account before saving"; return }
+    var key = draft.composer
+    var kept = composer.fields()
+    var replaced = composer.replaces
+    saving = true
+    sendError = ""
+    backend.request("save_draft", composer.message(), function(ok, data) {
+      saving = false
+      if (!draft || draft.composer !== key) return
+      if (!ok) {
+        sendError = "Not saved: " + data
+        if (failed) failed(data)
+        return
+      }
+      composerLoader.item.savedAs(data, kept)
+      if (replaced) dropRow(replaced.folder, replaced.uid)
+      if (roleOf(folder) === "drafts" && query.length === 0) loadList(false, true)
+      var settled = !composerLoader.item.dirty
+      if (finish && settled) closeDraft()
+      else holdDraft()
+      flash("Draft saved")
+      if (then && settled) then()
+    })
+  }
+
+  // Runs `action` with the composer out of the way: at once when nothing
+  // was typed, else after the draft is saved, which the user is asked about.
+  // keep: the action closes the composer itself, once it has worked.
+  function afterDraft(question, action, keep) {
+    function go() {
+      if (draft && !keep) closeDraft()
+      action()
+    }
+    if (!draftDirty()) return go()
+    askConfirm(question, "Save", function() {
+      saveDraft(!keep, action, function(error) {
+        askConfirm("The draft could not be saved (" + error + "). Discard it?", "Discard", go)
+      })
     })
   }
 
   // The result lands here, not in the composer, so it is reported even if
   // the composer is gone by then.
-  function sendDraft(message) {
-    if (sending || busy || phase !== "mail" || !draft) return
+  function sendDraft(message, sure) {
+    if (sending || saving || busy || phase !== "mail" || !draft) return
+    // Any page can offer a mail link. One key must not send its words, or
+    // to more people than the user saw.
+    var to = message.linked ? Fmt.recipients(message.to, message.cc, message.bcc) : []
+    if (!sure && (to.length > 1 || (to.length === 1 && !draftDirty()))) {
+      askConfirm("Send this mail to " + to.slice(0, 5).join(", ") + (to.length > 5 ? " and " + (to.length - 5) + " more" : "") + "?", "Send",
+        function() { sendDraft(message, true) })
+      confirmDialog.selectedIndex = 0
+      return
+    }
     if (draft.owner !== accountId) { sendError = "Switch back to the draft’s account before sending"; return }
     sending = true
     sendError = ""
+    holdTimer.stop()
     backend.request("send", message, function(ok, data) {
       sending = false
       if (!ok) {
         sendError = data
         flash("Not sent: " + data)
+        holdDraft()
         return
       }
       draft = null
+      if (message.replaces) dropRow(message.replaces.folder, message.replaces.uid)
       flash("Sent")
       Qt.callLater(focusList)
     })
+  }
+
+  // A draft that is no longer where the list has it.
+  function dropRow(path, uid) {
+    if (view && view.uid === uid && viewFolder === path) dropView()
+    var index = rowFor(path, uid)
+    if (index < 0) return
+    messages.remove(index)
+    total = Math.max(0, total - 1)
+    if (selectedUid === uid) selectedUid = -1
+    syncCursor()
   }
 
   function lookupContacts(query, callback) {
@@ -1181,21 +1693,29 @@ Item {
     })
   }
 
+  // Esc: a changed draft is saved, an unchanged one is dropped.
+  function leaveCompose() {
+    if (sending) return flash("Still sending…")
+    if (saving) return
+    if (draftDirty()) saveDraft(true)
+    else closeDraft()
+  }
+
   function discardCompose() {
-    if (sending) {
-      flash("Still sending…")
-      return
-    }
-    var composer = composerLoader.item
-    if (composer && composer.dirty) {
-      askConfirm("Discard this message?", "Discard", function() {
-        draft = null
-        Qt.callLater(focusList)
+    if (sending) return flash("Still sending…")
+    if (saving) return
+    var saved = composerLoader.item ? composerLoader.item.replaces : null
+    if (saved) {
+      askConfirm("Discard this draft? It goes to Trash.", "Discard", function() {
+        closeDraft()
+        backend.request("move", { folder: saved.folder, uids: [saved.uid], to: "trash", uidvalidity: saved.uidvalidity }, function(ok, data, code) {
+          if (!ok) return handleError(data, code)
+          dropRow(saved.folder, saved.uid)
+          moveDone("trash", null, 0, data)
+        })
       })
-    } else {
-      draft = null
-      Qt.callLater(focusList)
-    }
+    } else if (draftDirty()) askConfirm("Discard this message?", "Discard", closeDraft)
+    else closeDraft()
   }
 
   // ---- confirm -------------------------------------------------------------
@@ -1231,6 +1751,10 @@ Item {
     if (busy) return true
     if (phase === "settings" && settingsLoader.item && settingsLoader.item.route(event)) return true
     if (event.key === Qt.Key_Escape && (phase === "accounts" || phase === "settings")) { backToMailbox(); return true }
+    if (pickerMode && phase === "mail") {
+      if (event.key === Qt.Key_Escape) closePicker()
+      return true
+    }
     if (aboutOpen && phase === "mail") {
       if (event.key === Qt.Key_Escape || event.key === Qt.Key_Question || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) aboutOpen = false
       return true
@@ -1249,7 +1773,10 @@ Item {
     case Qt.Key_Down: moveCursor(1); return true
     case Qt.Key_Up: moveCursor(-1); return true
     case Qt.Key_Return:
-    case Qt.Key_Enter: openCurrent(false); return true
+    case Qt.Key_Enter:
+      if (folderRole === "drafts") compose("edit")
+      else openCurrent(false)
+      return true
     case Qt.Key_Escape:
       if (marked.length > 0) clearMarks()
       else if (query.length > 0) search("")
@@ -1285,6 +1812,11 @@ Item {
     case "forward": compose("forward"); break
     case "archive": moveCurrent("all"); break
     case "trash": moveCurrent("trash"); break
+    case "spam": reportSpam(); break
+    case "moveTo": openPicker("move"); break
+    case "goTo": openPicker("go"); break
+    case "threadNext": moveInThread(1); break
+    case "threadPrev": moveInThread(-1); break
     case "star": toggleStar(); break
     case "toggleRead": toggleSeen(); break
     case "mark": toggleMark(); break
@@ -1308,6 +1840,19 @@ Item {
     id: markTimer
     interval: 3000
     onTriggered: mailApp.markOpenedMessage()
+  }
+
+  Timer {
+    id: threadTimer
+    interval: 350
+    onTriggered: mailApp.loadThread()
+  }
+
+  // Runs on while typing goes on, so the copy is never older than this.
+  Timer {
+    id: holdTimer
+    interval: 500
+    onTriggered: mailApp.holdDraft()
   }
 
   Timer {
@@ -1421,6 +1966,7 @@ Item {
       Loader {
         anchors.fill: parent
         active: mailApp.phase === "signin"
+        onActiveChanged: if (!active) mailApp.stopSignIn()
         sourceComponent: SignIn { app: mailApp }
       }
 
@@ -1533,7 +2079,7 @@ Item {
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
           text: mailApp.phase === "settings" ? (settingsLoader.item ? settingsLoader.item.hint : "")
-            : mailApp.draft ? "Ctrl+Enter send · Tab next field · Esc discard"
+            : mailApp.draft ? "Ctrl+Enter send · Ctrl+S save draft · Tab next field · Esc save and close"
             : KeyTable.hint(mailApp.settings.keys)
         }
 
@@ -1570,6 +2116,12 @@ Item {
           mailApp.aboutOpen = false
           mailApp.focusList()
         }
+      }
+
+      FolderPicker {
+        anchors.fill: parent
+        app: mailApp
+        opened: mailApp.pickerMode.length > 0 && mailApp.phase === "mail" && !mailApp.draft
       }
 
       ConfirmDialog {

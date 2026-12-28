@@ -35,7 +35,7 @@ function wire(uids = [10, 11, 12], extra = {}) {
   const rows = uids.map(u => row(u));
   const p = controller('Panel.qml', {busy:false, confirming:false, sending:false, configured:true, phase:'mail',
     accounts:[{id:'A',email:'a@example.test'},{id:'B',email:'b@example.test'}],
-    accountId:'A', email:'a@example.test', draft:null,
+    accountId:'A', email:'a@example.test', draft:null, saving:false, pickerMode:'', pendingLink:'', conversation:null, opening:null, threadTimer:{restart(){},stop(){}},
     backend:{session:'one',request:(cmd,args,cb)=>requests.push({cmd,args,cb})},
     pollTimer:{restart(){}}, noteTimer:{restart(){},stop(){}}, aboutOpen:false, openTimer:{stop(){},restart(){}}, statusTimer:{stop(){},restart(){}},
     messages:model(rows), folders:[{path:'INBOX',name:'Inbox',role:'inbox',unread:5},{path:'Sent',name:'Sent',role:'sent',unread:0}],

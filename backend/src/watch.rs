@@ -12,12 +12,12 @@
 //! codes never appear in `/proc/<pid>/cmdline`.
 
 use crate::accounts::{self, Accounts, Entry};
-use crate::config;
+use crate::config::{self, SignIn};
 use crate::liveness;
 use crate::mailbox::{MailError, Mailbox, Summary};
 use crate::message;
 use crate::otp;
-use crate::secret;
+use crate::signin;
 use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -135,8 +135,8 @@ fn action_argv(cmd: &str, state: &State, uid: u32) -> String {
 fn mask_code(text: &str, code: &str) -> String {
     let code: Vec<char> = code.chars().collect();
     let chars: Vec<char> = text.chars().collect();
-    let gap = |c: char| matches!(c, ' ' | '-' | '\u{a0}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{ad}');
-    let same = |a: char, b: char| a.eq_ignore_ascii_case(&b);
+    let gap = |c: char| c.is_whitespace() || otp::plain_char(c) == '-' || otp::is_invisible(c);
+    let same = |a: char, b: char| otp::plain_char(a).eq_ignore_ascii_case(&b);
     // Where the code starting at `i` ends, if it does start there.
     let ends_at = |i: usize| -> Option<usize> {
         let (mut j, mut k) = (i, 0);
@@ -174,7 +174,7 @@ fn plain_note(delivery: &Delivery, mail: &[&Summary]) -> Option<(String, String,
     if !delivery.post {
         return None;
     }
-    let hide = |s: &Summary, text: String| match otp::find_code(&s.subject, "") {
+    let hide = |s: &Summary, text: String| match otp::find_code(&s.subject, &[]) {
         Some(code) if !delivery.show_code => mask_code(&text, &code),
         _ => text,
     };
@@ -197,6 +197,14 @@ fn notify(state: &State, summary: String, body: String, open_uid: Option<u32>) {
     let body = format!("{}\n{}", markup_escape(&state.email), body);
     let hints = vec![("omarchy-glyph".to_string(), GLYPH.to_string()), ("omarchy-exec-argv".to_string(), argv)];
     post(summary, body, hints);
+}
+
+/// Says that a mail went out but is not in Sent, when no window is there to
+/// say it.
+pub(crate) fn notify_unfiled(email: &str, error: &str) {
+    let body = format!("{}\n{}", markup_escape(email), markup_escape(error));
+    let hints = [("omarchy-glyph".to_string(), GLYPH.to_string())];
+    let _ = send_notification("Omamail", "Sent, but not kept in Sent", &body, &hints, -1);
 }
 
 /// Waits between attempts to post a notification while nobody shows them
@@ -304,13 +312,33 @@ pub fn click(cmd: &str, args: &[String]) -> i32 {
         // The panel revalidates membership. Don't hold its settings lock
         // while synchronously waiting for the shell to open it.
         drop(lock);
-        return if Command::new("omarchy-shell").args(["shell","summon",PLUGIN_ID,&payload]).status().is_ok_and(|s|s.success()) {0} else {1};
+        return summon(&payload);
     }
     let Some(code) = state.code_for(uid, now_secs()) else { return 1 };
     if !pipe_to_wl_copy(&code) { return 1; }
     drop(lock);
     let _ = send_notification("omarchy-action", "Code copied", "", &[], 2000);
     0
+}
+
+fn summon(payload: &str) -> i32 {
+    let shown = Command::new("omarchy-shell").args(["shell", "summon", PLUGIN_ID, payload]).status();
+    if shown.is_ok_and(|s| s.success()) { 0 } else { 1 }
+}
+
+/// `omamail compose mailto:...`, run for mail links clicked elsewhere. The
+/// link only fills in the composer; nothing is sent from here.
+pub fn compose(args: &[String]) -> i32 {
+    const MAX_LINK: usize = 64 * 1024;
+    match args {
+        [link] if link.len() <= MAX_LINK && link.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("mailto:")) => {
+            summon(&serde_json::json!({"mailto": link}).to_string())
+        }
+        _ => {
+            eprintln!("usage: omamail compose mailto:address");
+            2
+        }
+    }
 }
 
 fn pipe_to_wl_copy(code: &str) -> bool {
@@ -577,6 +605,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(9 * 60);
 /// turn into dozens of fetches.
 const MAX_PREVIEWS: usize = 3;
 const MAX_CODE_NOTIFICATIONS: usize = 3;
+/// How old mail that is already read may be for its code to be announced.
+const SEEN_CODE_SECS: u64 = 5 * 60;
 /// Retries of a keyring that is not unlocked yet at login.
 const KEYRING_TRIES: u32 = 24;
 const KEYRING_RETRY: Duration = Duration::from_secs(5);
@@ -585,6 +615,9 @@ const KEYRING_RETRY: Duration = Duration::from_secs(5);
 const AUTH_RETRY_FIRST: Duration = Duration::from_secs(10 * 60);
 const AUTH_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 const AUTH_RETRIES: u32 = 30;
+/// Online Accounts is asked again sooner: it costs no refused login.
+const ONLINE_RETRY_FIRST: Duration = Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 10 });
+const ONLINE_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
 
 fn domain_of(s: &Summary) -> String {
     s.from.first().and_then(|p| p.email.rsplit_once('@')).map(|(_, d)| d.to_string()).unwrap_or_default()
@@ -641,38 +674,67 @@ fn notify_codes(state: &mut State, delivery: &Delivery, found: &[(&Summary, Stri
     }
 }
 
-/// Most mail states its code in the subject. Otherwise the start of the body
-/// is read (without marking it read), but only when the subject reads like a
-/// verification mail. Everything that needs no body is announced first, so
-/// a slow preview never holds back ordinary mail.
+/// New mail by what its notification waits for.
+#[derive(Default)]
+struct Batch<'a> {
+    /// The subject already states the code.
+    with_code: Vec<(&'a Summary, String)>,
+    /// The start of the body has to be read first.
+    to_read: Vec<&'a Summary>,
+    plain: Vec<&'a Summary>,
+}
+
+/// Mail read on the phone or in the window before the server announced it
+/// needs no notification, but its code may still be waited for here.
+fn sort_batch(new: &[Summary], now: u64) -> Batch<'_> {
+    let fresh = |s: &Summary| u64::try_from(s.timestamp).is_ok_and(|at| now.abs_diff(at) < SEEN_CODE_SECS);
+    let mut mail: Vec<&Summary> = new.iter().filter(|s| !s.seen || fresh(s)).collect();
+    let mut batch = Batch::default();
+    // Any subject may hide a code. In a burst only the likely ones are read,
+    // so the other mail keeps to one notification.
+    let few = mail.len() <= MAX_PREVIEWS;
+    // The few places of either kind go to unread mail first, and to the
+    // newest: of several codes the last one is the one that works.
+    mail.sort_by_key(|s| (s.seen, std::cmp::Reverse(s.uid)));
+    for s in mail {
+        match otp::stated_code(&s.subject) {
+            Some(code) if batch.with_code.len() < MAX_CODE_NOTIFICATIONS => batch.with_code.push((s, code)),
+            None if batch.to_read.len() < MAX_PREVIEWS && (few || otp::is_likely(&s.subject)) => batch.to_read.push(s),
+            _ if !s.seen => batch.plain.push(s),
+            _ => {}
+        }
+    }
+    batch.with_code.sort_by_key(|(s, _)| s.uid);
+    batch.to_read.sort_by_key(|s| s.uid);
+    batch.plain.sort_by_key(|s| s.uid);
+    batch
+}
+
+/// Some mail states its code in the subject. Otherwise the start of the body
+/// is read, without marking it read. Everything that needs no body is
+/// announced first.
 fn announce(mailbox: &mut Mailbox, state: &mut State, new: &[Summary]) {
     // Read afresh each time, so a change applies to the next notification.
     let delivery = delivery(&Settings::load(), &state.email, local_minutes());
-    let mut with_code: Vec<(&Summary, String)> = Vec::new();
-    let mut candidates: Vec<&Summary> = Vec::new();
-    let mut plain: Vec<&Summary> = Vec::new();
-    for s in new.iter().filter(|s| !s.seen) {
-        let room = with_code.len() + candidates.len() < MAX_CODE_NOTIFICATIONS;
-        match otp::find_code(&s.subject, "") {
-            Some(code) if room => with_code.push((s, code)),
-            None if room && candidates.len() < MAX_PREVIEWS && otp::has_keyword(&s.subject) => candidates.push(s),
-            _ => plain.push(s),
-        }
-    }
-    notify_codes(state, &delivery, &with_code);
-    notify_plain(state, &delivery, &plain);
-    if candidates.is_empty() {
+    let batch = sort_batch(new, now_secs());
+    notify_codes(state, &delivery, &batch.with_code);
+    notify_plain(state, &delivery, &batch.plain);
+    if batch.to_read.is_empty() {
         return;
     }
-    let uids: Vec<u32> = candidates.iter().map(|s| s.uid).collect();
+    let uids: Vec<u32> = batch.to_read.iter().map(|s| s.uid).collect();
     let previews = mailbox.fetch_previews(INBOX, &uids).unwrap_or_default();
     let mut found = Vec::new();
     let mut without = Vec::new();
-    for s in candidates {
-        let body = previews.iter().find(|(uid, _)| *uid == s.uid).map(|(_, raw)| message::plain_text(raw));
-        match body.and_then(|text| otp::find_code(&s.subject, &text)) {
+    for s in batch.to_read {
+        let code = match previews.iter().find(|(uid, _)| *uid == s.uid) {
+            Some((_, raw)) => message::find_code(&s.subject, raw),
+            None => otp::find_code(&s.subject, &[]),
+        };
+        match code {
             Some(code) => found.push((s, code)),
-            None => without.push(s),
+            None if !s.seen => without.push(s),
+            None => {}
         }
     }
     notify_codes(state, &delivery, &found);
@@ -719,9 +781,9 @@ fn check(mailbox: &mut Mailbox, state: &mut State, email: &str) -> Result<(), Ma
 }
 
 /// The keyring may still be locked right after login: give it a while.
-fn keyring_password(email: &str) -> Option<String> {
+fn keyring_password(account: &config::Account) -> Option<String> {
     for attempt in 1..=KEYRING_TRIES {
-        if let Ok(Some(password)) = secret::lookup(email) {
+        if let Ok(Some(password)) = signin::credential(account) {
             return Some(password);
         }
         if attempt < KEYRING_TRIES {
@@ -745,8 +807,8 @@ pub fn run() -> i32 {
 fn watch_account(entry: Entry) -> i32 {
     let mut state = load_state(&entry);
     let account = entry.account;
-    let Some(password) = keyring_password(&account.email) else {
-        eprintln!("omamail watch: no password in the keyring for {}", account.email);
+    let Some(password) = keyring_password(&account) else {
+        eprintln!("omamail watch: nothing in the keyring for {}", account.email);
         return 2;
     };
     let email = account.email.clone();
@@ -760,7 +822,7 @@ fn watch_account(entry: Entry) -> i32 {
         let result = check(&mut mailbox, &mut state, &email).and_then(|_| {
             logged_in = true;
             auth_failures = 0;
-            mailbox.idle(IDLE_TIMEOUT)
+            mailbox.idle(IDLE_TIMEOUT, |wait| liveness::sleep(wait, kicks))
         });
         match result {
             Ok(_) => {
@@ -768,20 +830,28 @@ fn watch_account(entry: Entry) -> i32 {
                     liveness::sleep(wait, kicks);
                 }
             }
-            Err(MailError::Auth) if !logged_in || auth_failures >= AUTH_RETRIES => {
-                eprintln!("omamail watch: Gmail rejected the stored app password");
+            // It may be too early after login, or be put right in the
+            // desktop's own window, which nobody tells the watcher.
+            Err(MailError::Auth(e)) if matches!(account.sign_in, SignIn::Online(_)) => {
+                let wait = ONLINE_RETRY_FIRST.saturating_mul(1 << auth_failures.min(8)).min(ONLINE_RETRY_MAX);
+                auth_failures += 1;
+                eprintln!("omamail watch: {e}; retrying in {}s", wait.as_secs());
+                std::thread::sleep(wait);
+            }
+            Err(MailError::Auth(_)) if !logged_in || auth_failures >= AUTH_RETRIES => {
+                eprintln!("omamail watch: {} rejected the stored sign-in", account.service());
                 return 3;
             }
             // It worked before: more likely a passing refusal (throttling, a
             // security check) than a revoked password. Retry slowly, with the
             // password as the keyring has it now.
-            Err(MailError::Auth) => {
+            Err(MailError::Auth(_)) => {
                 auth_failures += 1;
                 let wait = AUTH_RETRY_FIRST.saturating_mul(1 << (auth_failures - 1).min(3)).min(AUTH_RETRY_MAX);
-                eprintln!("omamail watch: Gmail refused the login; retrying in {} min", wait.as_secs() / 60);
+                eprintln!("omamail watch: {} refused the login; retrying in {} min", account.service(), wait.as_secs() / 60);
                 // Not cut short by network changes: refused logins must stay rare.
                 std::thread::sleep(wait);
-                if let Ok(Some(password)) = secret::lookup(&email) {
+                if let Ok(Some(password)) = signin::credential(&account) {
                     mailbox = Mailbox::new(account.clone(), password);
                 }
             }
@@ -844,11 +914,85 @@ mod tests {
     }
 
     #[test]
+    fn a_code_is_announced_even_when_its_mail_was_already_read() {
+        let now = 1_800_000_000;
+        let at = |mut m: Summary, ago: i64, seen: bool| {
+            (m.timestamp, m.seen) = (now as i64 - ago, seen);
+            m
+        };
+        let uids = |mail: &[&Summary]| mail.iter().map(|s| s.uid).collect::<Vec<_>>();
+        let new = [
+            at(mail(1, "Bank", "Your code is 482913"), 40, true),
+            at(mail(2, "Bank", "Your single-use code"), 40, true),
+            at(mail(3, "Bank", "Your code is 551902"), 3600, true),
+            at(mail(4, "Bank", "Your single-use code"), 3600, true),
+            at(mail(5, "Friend", "Lunch?"), 3600, true),
+        ];
+        let batch = sort_batch(&new, now);
+        assert_eq!(batch.with_code.iter().map(|(s, code)| (s.uid, code.as_str())).collect::<Vec<_>>(), [(1, "482913")]);
+        assert_eq!(uids(&batch.to_read), [2]);
+        assert!(batch.plain.is_empty(), "mail that was read needs no notification");
+    }
+
+    #[test]
+    fn any_subject_may_hide_a_code_but_a_burst_is_not_read_through() {
+        let uids = |mail: &[&Summary]| mail.iter().map(|s| s.uid).collect::<Vec<_>>();
+        let few = [mail(1, "Shop", "Welcome!"), mail(2, "Friend", "Lunch?")];
+        let batch = sort_batch(&few, 0);
+        assert_eq!((uids(&batch.to_read), uids(&batch.plain)), (vec![1, 2], vec![]));
+        let many = [
+            mail(1, "Shop", "Welcome!"),
+            mail(2, "Friend", "Lunch?"),
+            mail(3, "Bank", "Your sign-in link"),
+            mail(4, "News", "This week"),
+        ];
+        let batch = sort_batch(&many, 0);
+        assert_eq!((uids(&batch.to_read), uids(&batch.plain)), (vec![3], vec![1, 2, 4]));
+    }
+
+    #[test]
+    fn in_a_burst_the_newest_unread_codes_come_first() {
+        let read = |mut m: Summary| {
+            (m.seen, m.timestamp) = (true, 0);
+            m
+        };
+        let new = [
+            mail(1, "Bank", "Your code is 111222"),
+            mail(2, "Bank", "Your code is 222333"),
+            mail(3, "Bank", "Your sign-in code"),
+            mail(4, "Bank", "Your code is 444555"),
+            mail(5, "Bank", "Your code is 555666"),
+            read(mail(6, "Bank", "Your code is 666777")),
+        ];
+        let batch = sort_batch(&new, 0);
+        assert_eq!(batch.with_code.iter().map(|(s, _)| s.uid).collect::<Vec<_>>(), [2, 4, 5]);
+        assert_eq!(batch.to_read.iter().map(|s| s.uid).collect::<Vec<_>>(), [3]);
+        assert_eq!(batch.plain.iter().map(|s| s.uid).collect::<Vec<_>>(), [1]);
+        // Mail that only may have a code takes no place from one that has.
+        let new = [
+            mail(1, "Bank", "Your code is 111222"),
+            mail(2, "Shop", "Verify your address"),
+            mail(3, "News", "Confirm your subscription"),
+            mail(4, "Forum", "Reset your password"),
+        ];
+        let batch = sort_batch(&new, 0);
+        assert_eq!((batch.with_code.len(), batch.to_read.len(), batch.plain.len()), (1, 3, 0));
+    }
+
+    #[test]
+    fn a_number_that_only_says_what_the_code_is_for_does_not_replace_the_text() {
+        let new = [mail(1, "Host", "Your login code for server 5512")];
+        let batch = sort_batch(&new, 0);
+        assert!(batch.with_code.is_empty());
+        assert_eq!(batch.to_read.len(), 1);
+    }
+
+    #[test]
     fn a_hidden_code_shows_nowhere_in_the_notification() {
-        for subject in ["Your code is 482913", "Your code is 482 913", "Your code is 482-913", "Code 48\u{200b}2913"] {
+        for subject in ["Your code is 482913", "Your code is 482 913", "Your code is 482-913", "Code 48\u{200b}2913", "Code ４８２９１３"] {
             let (summary, body) = code_note("me@x.com", "Bank 482913", "bank.com", subject, "482913", false);
             for text in [&summary, &body] {
-                let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+                let digits: String = text.chars().map(crate::otp::plain_char).filter(char::is_ascii_digit).collect();
                 assert!(!digits.contains("482913"), "{subject}: {text}");
                 assert!(!text.contains("482"), "{subject}: {text}");
             }

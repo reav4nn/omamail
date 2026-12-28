@@ -7,12 +7,21 @@ Source: the crates.io `imap-proto` 0.10.2 archive (SHA-256
 Upstream commit: `08f269400ec95b176d30cac7b23730820fe94d7e` in
 <https://github.com/djc/tokio-imap> (now <https://github.com/djc/imap-proto>).
 The MIT and Apache licenses come from that upstream commit.
-`Cargo.toml` is the archive's original `Cargo.toml.orig`.
+`Cargo.toml` is the archive's original `Cargo.toml.orig` without its
+`homepage`, which repeated `repository`: Cargo 1.100 warns about that
+(`cargo::redundant_homepage`) on every build of the workspace.
 
 `imap` 2.4 requires this parser's 0.10 API. The `[patch.crates-io]` entry
 keeps that API and all existing parser behavior, removing the trailing
 semicolon from the four function-forwarding arms in `src/macros.rs`.
 These macros must return their parser result in expression position.
+One addition: `FETCH` replies may carry Gmail's `X-GM-MSGID` and
+`X-GM-THRID` (`GmailMsgId`, `GmailThrId`), which the reader's conversation
+list asks for; the original parser fails on the whole reply.
+A second addition, in `src/parser/mod.rs`: status remarks a server makes on
+its own (`* NO [ALERT] …`, `* OK Searched 34% …`) reach `imap` as an empty
+`FLAGS` reply, because `imap` 2.4 panics on some of them during `SELECT` and
+fails the command on others.
 The crate denies `semicolon_in_expressions_from_macros` to prevent regression.
 
 As a path dependency, this crate no longer receives Cargo's registry lint

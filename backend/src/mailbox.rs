@@ -1,5 +1,7 @@
-use crate::config::Account;
+use crate::config::{Account, SignIn};
 use crate::liveness;
+use crate::send::{BuiltDraft, DraftRef};
+use crate::signin::{self, TokenError};
 use crate::utf7;
 use imap::types::{Fetch, Flag, NameAttribute, UnsolicitedResponse};
 use mail_parser::{Address, MessageParser};
@@ -31,9 +33,52 @@ const PREVIEW_TIMEOUT: Duration = Duration::from_secs(5);
 const PREFETCH_SIZES_BYTES: usize = 64 * 1024;
 const PREFETCH_OVERHEAD: usize = 64 * 1024;
 
+/// How often to look for new mail where the server cannot tell (no IDLE).
+const POLL_EVERY: Duration = Duration::from_secs(60);
+
 /// Sidebar order. Gmail marks its system folders with RFC 6154 special-use
 /// attributes; INBOX is matched by name.
-const ROLE_ORDER: [&str; 7] = ["inbox", "flagged", "sent", "drafts", "all", "junk", "trash"];
+const ROLE_ORDER: [&str; 8] = ["inbox", "flagged", "sent", "drafts", "all", "archive", "junk", "trash"];
+
+/// What these folders are called where the server does not mark them, the
+/// likeliest name first. The first one is also the name they are made with.
+const ROLE_NAMES: [(&str, &[&str]); 5] = [
+    ("sent", &["Sent", "Sent Messages", "Sent Items", "Sent Mail", "Отправленные", "Gesendet", "Gönderilmiş Öğeler", "Göndərilənlər"]),
+    ("drafts", &["Drafts", "Draft", "Черновики", "Entwürfe", "Taslaklar", "Qaralamalar"]),
+    ("archive", &["Archive", "Archives", "Архив", "Archiv", "Arşiv", "Arxiv"]),
+    ("junk", &["Junk", "Spam", "Junk E-mail", "Junk Email", "Bulk", "Bulk Mail", "Спам", "Spamverdacht", "Gereksiz"]),
+    ("trash", &["Trash", "Deleted", "Deleted Messages", "Deleted Items", "Bin", "Корзина", "Papierkorb", "Çöp Kutusu", "Zibil qutusu"]),
+];
+
+/// Shows a token in the place of a password (SASL XOAUTH2). A server that
+/// refuses it first tells why, and waits for an empty answer to that.
+struct Bearer {
+    first: String,
+    said: std::cell::Cell<bool>,
+}
+
+impl Bearer {
+    fn new(user: &str, token: &str) -> Self {
+        Bearer { first: format!("user={user}\x01auth=Bearer {token}\x01\x01"), said: false.into() }
+    }
+}
+
+impl imap::Authenticator for Bearer {
+    type Response = String;
+
+    fn process(&self, _challenge: &[u8]) -> String {
+        if self.said.replace(true) { String::new() } else { self.first.clone() }
+    }
+}
+
+fn token_refused(service: &str, words: &str) -> String {
+    match service {
+        "Outlook" => "Outlook did not let Omamail read this mailbox. In Outlook on the web, open Settings > Mail > Forwarding and IMAP \
+                      and turn on IMAP, then sign in again. At work or school the administrator decides."
+            .into(),
+        _ => format!("{service} did not accept the sign-in from Online Accounts: {}", display_text(without_code(words)).chars().take(200).collect::<String>()),
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ReadBudget {
@@ -254,7 +299,8 @@ impl imap::extensions::idle::SetReadTimeout for Stream {
 
 #[derive(Debug)]
 pub enum MailError {
-    Auth,
+    /// The sign-in was refused, with what to tell the user.
+    Auth(String),
     /// No connection could be made at all (name lookup, TCP connect): the
     /// request never reached the server.
     Offline(String),
@@ -266,9 +312,7 @@ pub enum MailError {
 impl fmt::Display for MailError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MailError::Auth => f.write_str(
-                "Gmail rejected the login. Check the address and that you used a 16-character app password.",
-            ),
+            MailError::Auth(e) => f.write_str(e),
             MailError::Offline(e) | MailError::Network(e) => write!(f, "Network error: {e}"),
             MailError::Server(e) => write!(f, "Server error: {e}"),
             MailError::Gone => f.write_str("The message no longer exists on the server."),
@@ -410,6 +454,20 @@ fn summary(fetch: &Fetch) -> Option<Summary> {
     })
 }
 
+/// The list rows of a HEADER_FETCH reply, newest first. imap 2.4 mixes
+/// unsolicited FETCH responses (a flag change made elsewhere, without
+/// headers) into the result: they are not rows of their own.
+fn listed(fetches: &[Fetch]) -> Vec<Summary> {
+    let mut messages: Vec<Summary> = fetches
+        .iter()
+        .filter(|f| f.header().is_some())
+        .filter_map(summary)
+        .collect();
+    messages.sort_by_key(|m| std::cmp::Reverse(m.uid));
+    messages.dedup_by_key(|m| m.uid);
+    messages
+}
+
 pub fn uid_set(uids: &[u32]) -> MailResult<String> {
     let mut sorted: Vec<u32> = uids.to_vec();
     sorted.sort_unstable();
@@ -458,6 +516,28 @@ fn status_value(raw: &[u8], key: &str) -> Option<u32> {
 pub struct Moved {
     pub uidvalidity: u32,
     pub uids: Vec<u32>,
+}
+
+/// The other messages of one, as Gmail groups them, in All Mail (which has
+/// the sent replies too).
+#[derive(Debug, Serialize)]
+pub struct Conversation {
+    pub folder: String,
+    pub uidvalidity: u32,
+    /// The UID there of the message that was asked about.
+    #[serde(rename = "self")]
+    pub this: u32,
+    /// Oldest first.
+    pub messages: Vec<Summary>,
+}
+
+/// The number after `key` in a FETCH reply without literals.
+fn fetched_number(raw: &[u8], key: &str) -> Option<u64> {
+    let text = String::from_utf8_lossy(raw);
+    let line = text.lines().find(|l| l.starts_with("* ") && l.contains(" FETCH ("))?;
+    let rest = &line[line.find(&format!("{key} "))? + key.len() + 1..];
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
 }
 
 /// Reads `* OK [COPYUID <validity> <from> <to>]` (RFC 4315) from a MOVE
@@ -577,6 +657,8 @@ pub struct Mailbox {
     selected: Option<String>,
     capabilities: HashSet<String>,
     folders: Option<Vec<Folder>>,
+    /// What stands between the names in a folder's path.
+    delimiter: String,
     uidvalidity: u32,
     /// Per-folder sender/subject index for substring search (see `search`).
     indexes: HashMap<String, HeaderIndex>,
@@ -595,6 +677,8 @@ pub struct Mailbox {
     /// configured but goes nowhere, every reconnect would wait for it.
     preferred: Option<SocketAddr>,
     tls: Option<Arc<ClientConfig>>,
+    /// Whether the last connection was over TLS 1.3.
+    pub knows_tls13: bool,
     capabilities_known: bool,
     read_budget: Arc<Mutex<BudgetState>>,
 }
@@ -616,6 +700,7 @@ impl Mailbox {
             selected: None,
             capabilities: HashSet::new(),
             folders: None,
+            delimiter: "/".into(),
             uidvalidity: 0,
             indexes: HashMap::new(),
             exists: 0,
@@ -626,6 +711,7 @@ impl Mailbox {
             cancel: None,
             preferred: None,
             tls: None,
+            knows_tls13: false,
             capabilities_known: false,
             read_budget: Arc::new(Mutex::new(BudgetState::default())),
         }
@@ -644,6 +730,26 @@ impl Mailbox {
     }
 
     pub fn connect(&mut self) -> MailResult<()> {
+        let first = self.proof(None)?;
+        match self.dial(&first) {
+            // A token may be withdrawn before its time is over.
+            Err(MailError::Auth(_)) if self.account.sign_in != SignIn::Password => {
+                let next = self.proof(Some(&first))?;
+                self.dial(&next)
+            }
+            result => result,
+        }
+    }
+
+    /// The password, or the token that stands for it.
+    fn proof(&self, refused: Option<&str>) -> MailResult<String> {
+        signin::bearer(&self.account, &self.password, refused).map_err(|e| match e {
+            TokenError::Refused(e) => MailError::Auth(e),
+            TokenError::Passing(e) => MailError::Offline(e),
+        })
+    }
+
+    fn dial(&mut self, proof: &str) -> MailResult<()> {
         self.close();
         self.check_cancel()?;
         let host = self.account.imap_host.clone();
@@ -685,7 +791,7 @@ impl Mailbox {
             cancel.track(socket).map_err(|e| MailError::Offline(e.to_string()))?;
         }
         self.tracked = tracked;
-        match self.open_session(&host, tcp) {
+        match self.open_session(&host, tcp, proof) {
             Ok(session) => {
                 self.session = Some(session);
                 Ok(())
@@ -700,12 +806,12 @@ impl Mailbox {
     }
 
     /// TLS, greeting, LOGIN and (once) CAPABILITY over a fresh connection.
-    fn open_session(&mut self, host: &str, mut tcp: TcpStream) -> MailResult<Session> {
+    fn open_session(&mut self, host: &str, mut tcp: TcpStream, proof: &str) -> MailResult<Session> {
         let tls = match &self.tls {
             Some(tls) => Arc::clone(tls),
             None => {
                 // Loads the system CA bundle: once per process is enough.
-                let tls = crate::tls::mail_client_config()
+                let tls = crate::tls::mail_client_config(self.account.tls12)
                     .map_err(|e| MailError::Network(e.to_string()))?;
                 self.tls = Some(Arc::clone(&tls));
                 tls
@@ -716,11 +822,18 @@ impl Mailbox {
             .to_owned();
         let mut conn =
             ClientConnection::new(tls, server_name).map_err(|e| MailError::Network(e.to_string()))?;
-        conn.complete_io(&mut tcp)
-            .map_err(|e| MailError::Network(e.to_string()))?;
+        conn.complete_io(&mut tcp).map_err(|e| {
+            MailError::Network(if e.to_string().contains("InvalidContentType") {
+                // A greeting in plain text, as on port 143.
+                format!("{host} does not use TLS on port {}. The port for IMAP over TLS is usually 993.", self.account.imap_port)
+            } else {
+                e.to_string()
+            })
+        })?;
         if conn.is_handshaking() {
             return Err(MailError::Network("TLS handshake timed out".into()));
         }
+        self.knows_tls13 = conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
         let budget = Arc::new(Mutex::new(BudgetState::default()));
         self.read_budget = Arc::clone(&budget);
         let socket = tcp
@@ -737,23 +850,45 @@ impl Mailbox {
             budget,
         });
         client.read_greeting()?;
-        let mut session = client
-            .login(&self.account.email, &self.password)
-            .map_err(|(e, _)| match e {
-                imap::Error::No(msg) | imap::Error::Bad(msg) if is_auth_failure(&msg) => {
-                    MailError::Auth
+        let signed_in = match self.account.sign_in {
+            SignIn::Password => client.login(self.account.imap_login(), proof),
+            _ => client.authenticate("XOAUTH2", &Bearer::new(self.account.login(), proof)),
+        };
+        let mut session = signed_in
+            .map_err(|(e, _)| match (e, self.account.service()) {
+                (imap::Error::No(msg) | imap::Error::Bad(msg), service)
+                    if self.account.sign_in != SignIn::Password && !is_passing(&msg) =>
+                {
+                    MailError::Auth(token_refused(service, &msg))
                 }
-                other => MailError::from(other),
+                (imap::Error::No(msg) | imap::Error::Bad(msg), "Gmail") if is_auth_failure(&msg) => MailError::Auth(
+                    "Gmail rejected the login. Check the address and that you used a 16-character app password.".into(),
+                ),
+                // Others say what is missing: an app password, IMAP access.
+                (imap::Error::No(msg), service) if service != "Gmail" && !is_passing(&msg) => {
+                    let words = display_text(without_code(&msg));
+                    MailError::Auth(format!("{service} rejected the login: {}", words.chars().take(200).collect::<String>()))
+                }
+                (other, _) => MailError::from(other),
             })?;
         // The server's capabilities do not change between connections; asking
         // once saves a round trip on every reconnect.
         if !self.capabilities_known {
             let caps = session.capabilities()?;
-            self.capabilities = ["MOVE", "UIDPLUS", "X-GM-EXT-1", "LITERAL+", "LITERAL-"]
+            self.capabilities = ["MOVE", "UIDPLUS", "X-GM-EXT-1", "LITERAL+", "LITERAL-", "IDLE"]
                 .into_iter()
                 .filter(|c| caps.has_str(c))
                 .map(String::from)
                 .collect();
+            // Outlook with IMAP turned off lets one in, and then says "User is
+            // authenticated but not connected" to everything.
+            if self.account.sign_in == SignIn::Microsoft
+                && let Err(imap::Error::Bad(words) | imap::Error::No(words)) = session.examine("INBOX")
+                && words.contains("not connected")
+            {
+                // It also happens for a while to mailboxes that are fine.
+                return Err(MailError::Server(token_refused("Outlook", &words)));
+            }
             self.capabilities_known = true;
         }
         Ok(session)
@@ -861,6 +996,15 @@ impl Mailbox {
         self.capabilities.contains(name)
     }
 
+    /// Whether folders are Gmail's labels: one message can be in several,
+    /// and is in All Mail as well.
+    pub fn is_gmail(&mut self) -> MailResult<bool> {
+        if !self.capabilities_known {
+            self.run(|_| Ok(()))?;
+        }
+        Ok(self.has_capability("X-GM-EXT-1"))
+    }
+
     /// Runs `op`, reconnecting once if the server dropped the connection.
     fn run<T>(&mut self, mut op: impl FnMut(&mut Self) -> MailResult<T>) -> MailResult<T> {
         if self.session.is_none() {
@@ -891,6 +1035,8 @@ impl Mailbox {
 
     pub fn folders(&mut self, with_counts: bool) -> MailResult<Vec<Folder>> {
         self.run(|mb| {
+            let gmail = mb.has_capability("X-GM-EXT-1");
+            let mut delimiter = "/".to_string();
             let names = mb.session()?.list(Some(""), Some("*"))?;
             let mut found: Vec<Folder> = Vec::new();
             for n in names.iter() {
@@ -918,6 +1064,7 @@ impl Mailbox {
                         "\\sent" => Some("sent"),
                         "\\drafts" => Some("drafts"),
                         "\\all" => Some("all"),
+                        "\\archive" if !gmail => Some("archive"),
                         "\\junk" => Some("junk"),
                         "\\trash" => Some("trash"),
                         "\\important" => Some("important"),
@@ -928,13 +1075,15 @@ impl Mailbox {
                     continue;
                 }
                 let delim = n.delimiter().unwrap_or("/");
+                delimiter = delim.to_string();
                 let mut name = if role == Some("inbox") {
                     "Inbox".to_string()
                 } else {
                     utf7::decode(&path)
                 };
-                let gmail_prefix = format!("[Gmail]{delim}");
-                if let Some(stripped) = name.strip_prefix(&gmail_prefix) {
+                // Some servers keep every folder inside the inbox.
+                let prefix = format!("{}{delim}", if gmail { "[Gmail]" } else { "INBOX" });
+                if let Some(stripped) = name.strip_prefix(&prefix) {
                     name = stripped.to_string();
                 }
                 found.push(Folder {
@@ -943,6 +1092,10 @@ impl Mailbox {
                     role,
                     unread: 0,
                 });
+            }
+            // In Gmail a folder with such a name is a label like any other.
+            if !gmail {
+                name_roles(&mut found);
             }
             found.sort_by_key(|f| {
                 (
@@ -964,6 +1117,7 @@ impl Mailbox {
                 }
             }
             mb.folders = Some(found.clone());
+            mb.delimiter = delimiter;
             Ok(found)
         })
     }
@@ -1015,6 +1169,72 @@ impl Mailbox {
                 .find(|f| f.role == Some(role))
                 .map(|f| f.path.clone())
         }))
+    }
+
+    /// The folder for this role, made first when the account has none. Not
+    /// in Gmail, where a missing one is hidden from mail programs on purpose.
+    pub fn folder_for(&mut self, role: &str) -> MailResult<Option<String>> {
+        if let Some(path) = self.folder_by_role(role)? {
+            return Ok(Some(path));
+        }
+        let Some((_, names)) = ROLE_NAMES.iter().find(|(r, _)| *r == role) else { return Ok(None) };
+        if self.is_gmail()? {
+            return Ok(None);
+        }
+        // Another program may have made it since the folders were read.
+        self.folders(false)?;
+        if let Some(path) = self.folder_by_role(role)? {
+            return Ok(Some(path));
+        }
+        // Where every folder has to be inside the inbox, the first is refused.
+        let mut made = Err(MailError::Gone);
+        for path in [names[0].to_string(), format!("INBOX{}{}", self.delimiter, names[0])] {
+            let name = quote(&path)?;
+            made = self.run(|mb| Ok(mb.session()?.run_command_and_read_response(format!("CREATE {name}"))?));
+            match made {
+                Ok(_) => {
+                    // Other mail programs list only these; it works without.
+                    let _ = self.run(|mb| Ok(mb.session()?.run_command_and_read_response(format!("SUBSCRIBE {name}"))?));
+                    break;
+                }
+                Err(MailError::Server(_)) => {
+                    // Also when it is there: made just now, but the line was
+                    // cut before the server said so.
+                    self.folders(false)?;
+                    if let Some(path) = self.folder_by_role(role)? {
+                        return Ok(Some(path));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        made?;
+        self.folders(false)?;
+        self.folder_by_role(role)
+    }
+
+    fn role_of(&mut self, path: &str) -> MailResult<Option<Option<&'static str>>> {
+        if self.folders.is_none() {
+            self.folders(false)?;
+        }
+        Ok(self.folders.as_ref().and_then(|fs| fs.iter().find(|f| f.path == path).map(|f| f.role)))
+    }
+
+    /// `path`, if it is a folder mail can be filed in: the inbox, the
+    /// archive or one of the user's own labels.
+    pub fn label(&mut self, path: &str) -> MailResult<Option<String>> {
+        if self.role_of(path)?.is_none() {
+            // It may have been made since the folders were read.
+            self.folders(false)?;
+        }
+        Ok(matches!(self.role_of(path)?, Some(None | Some("inbox" | "archive"))).then(|| path.to_string()))
+    }
+
+    /// Views, and Gmail's Sent and Drafts: mail is in them for what it is,
+    /// and is not moved out.
+    pub fn keeps_its_mail(&mut self, path: &str) -> MailResult<bool> {
+        let role = self.role_of(path)?.flatten();
+        Ok(matches!(role, Some("all" | "flagged")) || (matches!(role, Some("sent" | "drafts")) && self.is_gmail()?))
     }
 
     fn select(&mut self, path: &str, force: bool) -> MailResult<()> {
@@ -1074,8 +1294,7 @@ impl Mailbox {
             }
             let lo = hi.saturating_sub(limit - 1).max(1);
             let fetches = mb.session()?.fetch(format!("{lo}:{hi}"), HEADER_FETCH)?;
-            let mut messages: Vec<Summary> = fetches.iter().filter_map(summary).collect();
-            messages.sort_by_key(|m| std::cmp::Reverse(m.uid));
+            let messages = listed(&fetches);
             Ok(Page {
                 messages,
                 total,
@@ -1122,7 +1341,7 @@ impl Mailbox {
             if mb.uidnext > hi + 1 {
                 // `N:*` also answers with the highest UID when it is below N.
                 let fetches = mb.session()?.uid_fetch(format!("{}:*", hi + 1), HEADER_FETCH)?;
-                messages.extend(fetches.iter().filter_map(summary).filter(|m| m.uid > hi));
+                messages.extend(listed(&fetches).into_iter().filter(|m| m.uid > hi));
             }
             messages.sort_by_key(|m| std::cmp::Reverse(m.uid));
             let wanted = (limit as usize).min(mb.exists as usize);
@@ -1134,10 +1353,11 @@ impl Mailbox {
         })
     }
 
-    /// Gmail's search (web syntax, bodies included) plus a local substring
-    /// match on sender and subject. Gmail's IMAP search only matches whole
-    /// words, so "neuro" alone would never find "NeuroBridge" there; the web
-    /// UI does prefix matching that IMAP does not expose.
+    /// Gmail's search (web syntax, bodies included), or the same in IMAP's
+    /// terms, plus a local substring match on sender and subject. Gmail's
+    /// IMAP search only matches whole words, so "neuro" alone would never
+    /// find "NeuroBridge" there; the web UI does prefix matching that IMAP
+    /// does not expose. Other servers index whole words too.
     pub fn search(&mut self, path: &str, query: &str, limit: usize) -> MailResult<Page> {
         let query: String = query
             .replace(['\r', '\n', '\0'], " ")
@@ -1145,23 +1365,22 @@ impl Mailbox {
             .take(500)
             .collect();
         // Gmail answers a blank query with the whole folder.
-        if query.trim().is_empty() {
+        if search_terms(&query).is_empty() {
             return Ok(Page {
                 messages: vec![],
                 total: 0,
                 uidvalidity: 0,
             });
         }
-        // Operators (from:, has:attachment, -word) only make sense to Gmail.
+        // Operators (from:, has:attachment, -word) are for the server.
         let plain = !query.contains(':') && !query.split_whitespace().any(|w| w.starts_with('-'));
         self.run(|mb| {
             mb.select(path, true)?;
-            let key = if mb.has_capability("X-GM-EXT-1") {
-                "X-GM-RAW"
+            let criteria = if mb.has_capability("X-GM-EXT-1") {
+                format!("CHARSET UTF-8 X-GM-RAW {}", mb.astring(&query)?)
             } else {
-                "TEXT"
+                mb.search_criteria(&query)?
             };
-            let criteria = format!("CHARSET UTF-8 {key} {}", mb.astring(&query)?);
             let mut found: HashSet<u32> = mb.session()?.uid_search(criteria)?;
             let words: Vec<String> = fold(&query).split_whitespace().map(String::from).collect();
             if plain && !words.is_empty() {
@@ -1186,6 +1405,25 @@ impl Mailbox {
                 uidvalidity: mb.uidvalidity,
             })
         })
+    }
+
+    fn search_criteria(&self, query: &str) -> MailResult<String> {
+        // Not every server knows the word, and ASCII does without it.
+        let mut out = if query.is_ascii() { String::new() } else { "CHARSET UTF-8".to_string() };
+        for Term { not, key, value } in search_terms(query) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            if not {
+                out.push_str("NOT ");
+            }
+            out.push_str(key);
+            if let Some(value) = value {
+                out.push(' ');
+                out.push_str(&self.astring(&value)?);
+            }
+        }
+        Ok(out)
     }
 
     /// Brings the folder's index up to date: the newest INDEX_LIMIT messages
@@ -1268,9 +1506,7 @@ impl Mailbox {
         }
         let set = uid_set(uids)?;
         let fetches = self.session()?.uid_fetch(set, HEADER_FETCH)?;
-        let mut messages: Vec<Summary> = fetches.iter().filter_map(summary).collect();
-        messages.sort_by_key(|m| std::cmp::Reverse(m.uid));
-        Ok(messages)
+        Ok(listed(&fetches))
     }
 
     /// Selects `path` and fetches the headers of messages with a UID above
@@ -1496,27 +1732,246 @@ impl Mailbox {
     ) -> MailResult<Option<Moved>> {
         let set = uid_set(uids)?;
         let target = quote(dest)?;
+        let mut by_hand = MoveByHand::default();
         self.run(|mb| {
             mb.select(path, false)?;
             mb.reject_reused_uids(expected_validity)?;
             if mb.has_capability("MOVE") {
                 let landing = mb.landing(path, dest, &set, uids, expected_validity)?;
-                // imap 2.4's uid_mv drops the reply; COPYUID can be in it, on
-                // an untagged OK before the EXPUNGEs (RFC 6851).
-                let raw = mb
-                    .session()?
-                    .run_command_and_read_response(format!("UID MOVE {set} {target}"))?;
+                let raw = mb.move_selected(&set, &target, &mut by_hand)?;
                 return Ok(mb.landed(&raw, uids, dest, landing));
             }
-            // uid_copy sends the name as given; "[Gmail]/All Mail" needs quotes.
-            mb.session()?.uid_copy(&set, &target)?;
-            mb.session()?.uid_store(&set, "+FLAGS.SILENT (\\Deleted)")?;
-            if mb.has_capability("UIDPLUS") {
-                mb.session()?.uid_expunge(&set)?;
-            } else {
-                mb.session()?.expunge()?;
-            }
+            mb.move_selected(&set, &target, &mut by_hand)?;
             Ok(None)
+        })
+    }
+
+    /// Moves `set` out of the selected folder. The reply is only there with
+    /// the MOVE capability.
+    fn move_selected(&mut self, set: &str, target: &str, by_hand: &mut MoveByHand) -> MailResult<Vec<u8>> {
+        if self.has_capability("MOVE") {
+            // imap 2.4's uid_mv drops the reply; COPYUID can be in it, on
+            // an untagged OK before the EXPUNGEs (RFC 6851).
+            return Ok(self
+                .session()?
+                .run_command_and_read_response(format!("UID MOVE {set} {target}"))?);
+        }
+        // uid_copy sends the name as given; "[Gmail]/All Mail" needs quotes.
+        if !by_hand.copied {
+            self.session()?.uid_copy(set, target)?;
+            by_hand.copied = true;
+        }
+        if self.has_capability("UIDPLUS") {
+            self.session()?.uid_store(set, "+FLAGS.SILENT (\\Deleted)")?;
+            self.session()?.uid_expunge(set)?;
+            return Ok(vec![]);
+        }
+        // EXPUNGE takes every message with the mark, also those another mail
+        // program left there. They lose it meanwhile.
+        let ours: HashSet<&str> = set.split(',').collect();
+        let marked = self.session()?.uid_search("DELETED")?;
+        by_hand.others.extend(marked.into_iter().filter(|uid| !ours.contains(uid.to_string().as_str())));
+        let others = uid_set(&by_hand.others).ok();
+        if let Some(others) = &others {
+            self.session()?.uid_store(others, "-FLAGS.SILENT (\\Deleted)")?;
+        }
+        let mut done = self.session()?.uid_store(set, "+FLAGS.SILENT (\\Deleted)").map(drop);
+        if done.is_ok() {
+            done = self.session()?.expunge().map(drop);
+        }
+        let done = done.map_err(MailError::from);
+        // After a cut line all of this is tried again. After a refusal the
+        // marks are put back as they were.
+        if !done.as_ref().is_err_and(MailError::is_connection) {
+            if done.is_err() {
+                self.session()?.uid_store(set, "-FLAGS.SILENT (\\Deleted)")?;
+            }
+            if let Some(others) = &others {
+                self.session()?.uid_store(others, "+FLAGS.SILENT (\\Deleted)")?;
+            }
+        }
+        done.map(|()| vec![])
+    }
+
+    // -------------------------------------------------------------- drafts
+
+    /// Stores a draft in the Drafts folder and says where it is; its UID is
+    /// zero when the server does not show it there yet.
+    pub fn save_draft(&mut self, draft: &BuiltDraft) -> MailResult<DraftRef> {
+        let folder = self
+            .folder_for("drafts")?
+            .ok_or_else(|| MailError::Server("This account has no Drafts folder".into()))?;
+        let name = append_name(&folder)?;
+        let (mut before, mut tried, mut refused) = (None, false, false);
+        let result = self.run(|mb| {
+            mb.select(&folder, true)?;
+            let (validity, next) = *before.get_or_insert((mb.uidvalidity, mb.uidnext));
+            let floor = |mb: &Self| if mb.uidvalidity == validity { next } else { 0 };
+            // A second try: the line may have been cut after the draft was in.
+            let mut found = if tried { mb.new_message(&draft.message_id, floor(mb))? } else { None };
+            if found.is_none() {
+                tried = true;
+                let flags = [Flag::Draft, Flag::Seen];
+                if let Err(e) = mb.session()?.append_with_flags(&name, &draft.raw, &flags) {
+                    refused = matches!(e, imap::Error::Append);
+                    return Err(e.into());
+                }
+                // It is in: failing to look it up must not store it again.
+                found = mb
+                    .select(&folder, true)
+                    .and_then(|_| mb.new_message(&draft.message_id, floor(mb)))
+                    .unwrap_or_else(|e| {
+                        if e.is_connection() {
+                            mb.poison();
+                        }
+                        None
+                    });
+            }
+            Ok(DraftRef { folder: folder.clone(), uid: found.unwrap_or(0), uidvalidity: mb.uidvalidity })
+        });
+        match result {
+            // imap 2.4 does not say why; the connection is a new one by now.
+            Err(MailError::Network(_)) if refused => Err(MailError::Server("The draft was not accepted".into())),
+            other => other,
+        }
+    }
+
+    /// Puts a copy of a message that was just sent in the Sent folder, unless
+    /// the server did so by itself: Gmail always does, some others a moment
+    /// after they took the message.
+    pub fn keep_sent(&mut self, sent: &BuiltDraft) -> MailResult<()> {
+        if self.is_gmail()? {
+            return Ok(());
+        }
+        let folder = self
+            .folder_for("sent")?
+            .ok_or_else(|| MailError::Server("This account has no Sent folder".into()))?;
+        let name = append_name(&folder)?;
+        if self.run(|mb| mb.is_among_newest(&folder, &sent.message_id))? {
+            return Ok(());
+        }
+        std::thread::sleep(OWN_COPY_WAIT);
+        self.run(|mb| {
+            // Looked for in each try: the line may be cut after it was in.
+            if !mb.is_among_newest(&folder, &sent.message_id)? {
+                mb.session()?.append_with_flags(&name, &sent.raw, &[Flag::Seen])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether one of the last messages in `path` has this Message-ID.
+    fn is_among_newest(&mut self, path: &str, id: &str) -> MailResult<bool> {
+        self.select(path, true)?;
+        if self.exists == 0 {
+            return Ok(false);
+        }
+        let lo = self.exists.saturating_sub(19).max(1);
+        let fetches = self
+            .session()?
+            .fetch(format!("{lo}:*"), "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]<0.1024>)")?;
+        Ok(fetches.iter().any(|f| f.header().and_then(message_id).as_deref() == Some(id)))
+    }
+
+    /// The UID of the message with this Message-ID among those the selected
+    /// folder got since its UIDNEXT was `floor`. Not a SEARCH: Gmail's index
+    /// may not have a message that has just arrived.
+    fn new_message(&mut self, id: &str, floor: u32) -> MailResult<Option<u32>> {
+        if self.exists == 0 {
+            return Ok(None);
+        }
+        let floor = floor.max(1);
+        let fetches = self.session()?.uid_fetch(
+            format!("{floor}:*"),
+            "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]<0.1024>)",
+        )?;
+        Ok(fetches
+            .iter()
+            .filter(|f| f.header().and_then(message_id).as_deref() == Some(id))
+            .filter_map(|f| f.uid)
+            .filter(|uid| *uid >= floor)
+            .max())
+    }
+
+    /// Whether a saved draft is still where it was saved.
+    pub fn has_draft(&mut self, draft: &DraftRef) -> MailResult<bool> {
+        self.run(|mb| {
+            mb.select(&draft.folder, true)?;
+            // Not a search: Gmail's index may not have a new message yet.
+            Ok(mb.uidvalidity == draft.uidvalidity
+                && mb.session()?.uid_fetch(draft.uid.to_string(), "UID")?.iter().any(|f| f.uid == Some(draft.uid)))
+        })
+    }
+
+    /// Moves a saved draft to Trash. Anything else, in another folder or of
+    /// an earlier numbering of this one, is left alone.
+    pub fn discard_draft(&mut self, draft: &DraftRef) -> MailResult<()> {
+        let drafts = self.folder_by_role("drafts")?;
+        if drafts.as_deref() != Some(&draft.folder) || draft.uid == 0 || draft.uidvalidity == 0 {
+            return Ok(());
+        }
+        let Some(trash) = self.folder_for("trash")? else { return Ok(()) };
+        let target = quote(&trash)?;
+        let mut by_hand = MoveByHand::default();
+        self.run(|mb| {
+            mb.select(&draft.folder, false)?;
+            if mb.uidvalidity == draft.uidvalidity {
+                mb.move_selected(&draft.uid.to_string(), &target, &mut by_hand)?;
+            }
+            Ok(())
+        })
+    }
+
+    // -------------------------------------------------------- conversation
+
+    /// The conversation `uid` belongs to, at most its newest `limit`
+    /// messages, without drafts. None when it is alone in it, gone, or the
+    /// server is not Gmail. Marks nothing read.
+    pub fn conversation(
+        &mut self,
+        path: &str,
+        uid: u32,
+        expected_validity: u32,
+        limit: usize,
+    ) -> MailResult<Option<Conversation>> {
+        let Some(all) = self.folder_by_role("all")? else { return Ok(None) };
+        self.run(|mb| {
+            if !mb.has_capability("X-GM-EXT-1") {
+                return Ok(None);
+            }
+            mb.select(path, false)?;
+            mb.reject_reused_uids(expected_validity)?;
+            let raw = mb
+                .session()?
+                .run_command_and_read_response(format!("UID FETCH {uid} (UID X-GM-THRID X-GM-MSGID)"))?;
+            let (Some(thread), Some(message)) = (fetched_number(&raw, "X-GM-THRID"), fetched_number(&raw, "X-GM-MSGID"))
+            else {
+                return Ok(None);
+            };
+            mb.select(&all, false)?;
+            let mut uids: Vec<u32> = mb.session()?.uid_search(format!("X-GM-THRID {thread}"))?.into_iter().collect();
+            if uids.len() < 2 {
+                return Ok(None);
+            }
+            let found = mb.session()?.uid_search(format!("X-GM-MSGID {message}"))?;
+            let Some(this) = found.into_iter().find(|u| uids.contains(u)) else { return Ok(None) };
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+            uids.truncate(limit);
+            if !uids.contains(&this) {
+                uids.push(this);
+            }
+            let fetches = mb.session()?.uid_fetch(uid_set(&uids)?, HEADER_FETCH)?;
+            let mut messages: Vec<Summary> = fetches
+                .iter()
+                .filter(|f| f.header().is_some() && (f.uid == Some(this) || !f.flags().contains(&Flag::Draft)))
+                .filter_map(summary)
+                .collect();
+            messages.sort_by_key(|m| (m.timestamp, m.uid));
+            messages.dedup_by_key(|m| m.uid);
+            if messages.len() < 2 {
+                return Ok(None);
+            }
+            Ok(Some(Conversation { folder: all.clone(), uidvalidity: mb.uidvalidity, this, messages }))
         })
     }
 
@@ -1696,9 +2151,15 @@ impl Mailbox {
     /// No second SELECT between looking and waiting: anything that arrives
     /// after the SELECT is pushed by the server, either in a reply (`arrived`)
     /// or during IDLE.
-    pub fn idle(&mut self, timeout: Duration) -> MailResult<bool> {
+    ///
+    /// Without IDLE, `nap` waits until it is time to look again.
+    pub fn idle(&mut self, timeout: Duration, nap: impl FnOnce(Duration) -> bool) -> MailResult<bool> {
         if self.session.is_none() || self.selected.is_none() || std::mem::take(&mut self.arrived) {
             return Ok(true);
+        }
+        if !self.has_capability("IDLE") {
+            nap(poll_every());
+            return Ok(false);
         }
         if let Some(t) = &self.tracked {
             t.set_read_timeout(IDLE_START_TIMEOUT);
@@ -1736,6 +2197,90 @@ impl Mailbox {
     }
 }
 
+/// How far a move without the MOVE command got, for when the line is cut in
+/// the middle of it and it is tried again.
+#[derive(Default)]
+struct MoveByHand {
+    copied: bool,
+    /// Messages that had the mark for deletion before.
+    others: Vec<u32>,
+}
+
+/// Gives folders without a mark the role their name stands for, one each.
+fn name_roles(folders: &mut [Folder]) {
+    for (role, names) in ROLE_NAMES {
+        if folders.iter().any(|f| f.role == Some(role)) {
+            continue;
+        }
+        let at = names.iter().find_map(|name| {
+            // "arXiv" is a site, not an archive.
+            let fits = |f: &Folder| if *name == "Arxiv" { f.name == *name } else { fold(&f.name) == fold(name) };
+            folders.iter().position(|f| f.role.is_none() && fits(f))
+        });
+        if let Some(i) = at {
+            folders[i].role = Some(role);
+        }
+    }
+}
+
+/// append_with_flags puts the name in quotes without escaping it.
+fn append_name(folder: &str) -> MailResult<String> {
+    let quoted = quote(folder)?;
+    Ok(quoted[1..quoted.len() - 1].to_string())
+}
+
+/// How long a server may take to put a sent message in Sent by itself.
+const OWN_COPY_WAIT: Duration = Duration::from_secs(3);
+
+/// Shorter in the tests against a local server (debug builds only).
+fn poll_every() -> Duration {
+    let set = std::env::var("OMAMAIL_TEST_POLL_MS").ok().filter(|_| cfg!(debug_assertions));
+    set.and_then(|ms| ms.parse().ok()).map_or(POLL_EVERY, Duration::from_millis)
+}
+
+/// One condition of a search, as IMAP has it.
+#[derive(Debug, PartialEq)]
+struct Term {
+    not: bool,
+    key: &'static str,
+    value: Option<String>,
+}
+
+/// A query in Gmail's syntax in IMAP's terms: every word has to be in the
+/// mail, "quoted words" together, a word with a minus must not be. Operators
+/// IMAP has no key for are looked for as they are.
+fn search_terms(query: &str) -> Vec<Term> {
+    let mut words = vec![String::new()];
+    let mut quoted = false;
+    for c in query.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => words.push(String::new()),
+            c => words.last_mut().expect("never empty").push(c),
+        }
+    }
+    let term = |word: String| {
+        let (not, word) = match word.strip_prefix('-') {
+            Some(rest) => (true, rest.to_string()),
+            None => (false, word),
+        };
+        let (operator, rest) = word.split_once(':').unwrap_or(("", &word));
+        let (key, value) = match (operator.to_ascii_lowercase().as_str(), rest) {
+            ("from", _) => ("FROM", Some(rest)),
+            ("to", _) => ("TO", Some(rest)),
+            ("cc", _) => ("CC", Some(rest)),
+            ("subject", _) => ("SUBJECT", Some(rest)),
+            ("is", "unread") => ("UNSEEN", None),
+            ("is", "read") => ("SEEN", None),
+            ("is", "starred") => ("FLAGGED", None),
+            ("has", "attachment") => ("HEADER Content-Type", Some("multipart/mixed")),
+            _ => ("TEXT", Some(word.as_str())),
+        };
+        (value != Some("")).then(|| Term { not, key, value: value.map(String::from) })
+    };
+    words.into_iter().filter_map(term).collect()
+}
+
 const INDEX_LIMIT: usize = 20_000;
 // At most 2 KB of headers per message: subjects and senders come from
 // strangers and the index holds up to INDEX_LIMIT of them.
@@ -1770,6 +2315,26 @@ fn fold(text: &str) -> String {
     text.to_lowercase().replace('\u{307}', "").replace('ı', "i")
 }
 
+/// A refusal that may be gone at the next try, whatever the password.
+fn is_passing(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    !m.contains("[authenticationfailed]") && [
+        "temporar", "try again", "too many", "unavailable", "timed out", "timeout", "in use",
+        "[limit]", "rate limit", "maximum number", "[inuse]", "[serverbug]", "internal error",
+    ]
+    .iter()
+    .any(|k| m.contains(k))
+}
+
+/// The words after a response code: `[AUTHENTICATIONFAILED] Wrong password`.
+fn without_code(message: &str) -> &str {
+    let m = message.trim();
+    match m.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        Some((_, words)) if !words.trim().is_empty() => words.trim(),
+        _ => m,
+    }
+}
+
 /// Gmail answers NO for transient trouble too ("Too many simultaneous
 /// connections", "Temporary System Problem"); only credential problems
 /// should send the user back to the sign-in screen.
@@ -1790,6 +2355,25 @@ fn is_auth_failure(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_is_said_once() {
+        use imap::Authenticator;
+        let bearer = Bearer::new("me@example.org", "abc");
+        assert_eq!(bearer.process(b""), "user=me@example.org\x01auth=Bearer abc\x01\x01");
+        // The server's reason for a refusal wants an empty answer.
+        assert_eq!(bearer.process(br#"{"status":"400"}"#), "");
+        assert!(token_refused("Outlook", "AUTHENTICATE failed.").contains("Forwarding and IMAP"));
+        assert!(token_refused("Gmail", "[AUTHENTICATIONFAILED] Invalid credentials").ends_with(": Invalid credentials"));
+    }
+
+    #[test]
+    fn a_refusal_is_shown_without_its_code() {
+        assert_eq!(without_code("[AUTHENTICATIONFAILED] Turn on IMAP first"), "Turn on IMAP first");
+        assert_eq!(without_code(" Wrong password "), "Wrong password");
+        assert_eq!(without_code("[AUTHENTICATIONFAILED]"), "[AUTHENTICATIONFAILED]");
+        assert_eq!(without_code("[broken"), "[broken");
+    }
 
     #[test]
     fn reads_status_items() {
@@ -1854,6 +2438,70 @@ mod tests {
         assert!(!is_auth_failure(
             "Temporary System Problem. Try again later"
         ));
+    }
+
+    #[test]
+    fn other_servers_say_why_in_their_own_words() {
+        for refused in ["Authentication failed", "LOGIN invalid credentials or IMAP is disabled", "Application password is REQUIRED"] {
+            assert!(!is_passing(refused), "{refused}");
+        }
+        assert!(!is_passing("[AUTHENTICATIONFAILED] Wrong password. Please try again"));
+        for passing in ["Too many simultaneous connections", "Service temporarily unavailable", "[LIMIT] LOGIN Rate limit hit",
+            "[LIMIT] Maximum number of connections from user+IP exceeded", "[SERVERBUG] Internal error occurred", "[INUSE] Locked"] {
+            assert!(is_passing(passing), "{passing}");
+        }
+    }
+
+    #[test]
+    fn a_folder_for_a_site_is_not_the_archive() {
+        assert_eq!(named(&[("arXiv", None)])[0].1, None);
+        assert_eq!(named(&[("Arxiv", None), ("arXiv", None)])[0].1, Some("archive"));
+        assert_eq!(named(&[("ARCHIVE", None)])[0].1, Some("archive"));
+    }
+
+    fn named(names: &[(&str, Option<&'static str>)]) -> Vec<(String, Option<&'static str>)> {
+        let mut folders: Vec<Folder> = names
+            .iter()
+            .map(|(name, role)| Folder { path: name.to_string(), name: name.to_string(), role: *role, unread: 0 })
+            .collect();
+        name_roles(&mut folders);
+        folders.into_iter().map(|f| (f.name, f.role)).collect()
+    }
+
+    #[test]
+    fn folders_the_server_does_not_mark_are_known_by_name() {
+        let found = named(&[
+            ("Inbox", Some("inbox")),
+            ("Sent Messages", None),
+            ("ЧЕРНОВИКИ", None),
+            ("Deleted Messages", None),
+            ("Work/Sent", None),
+            ("Projects", None),
+        ]);
+        let roles: Vec<_> = found.iter().map(|(_, role)| *role).collect();
+        assert_eq!(roles, [Some("inbox"), Some("sent"), Some("drafts"), Some("trash"), None, None]);
+        // The server's word counts more than a name, and a role is given once.
+        let found = named(&[("Trash", None), ("Papierkorb", Some("trash")), ("Spam", None), ("Junk", None)]);
+        let roles: Vec<_> = found.iter().map(|(_, role)| *role).collect();
+        assert_eq!(roles, [None, Some("trash"), None, Some("junk")]);
+    }
+
+    #[test]
+    fn a_search_is_put_in_imap_terms() {
+        let terms = |query: &str| {
+            search_terms(query)
+                .into_iter()
+                .map(|t| format!("{}{}{}", if t.not { "NOT " } else { "" }, t.key, t.value.map(|v| format!(" {v}")).unwrap_or_default()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(terms("invoice may"), ["TEXT invoice", "TEXT may"]);
+        assert_eq!(terms("From:leyla subject:\"board meeting\" -draft"), ["FROM leyla", "SUBJECT board meeting", "NOT TEXT draft"]);
+        assert_eq!(terms("is:unread has:attachment -is:starred"), ["UNSEEN", "HEADER Content-Type multipart/mixed", "NOT FLAGGED"]);
+        assert_eq!(terms("at 12:30"), ["TEXT at", "TEXT 12:30"]);
+        assert!(terms("  \"\"  - from: ").is_empty());
+        let mb = Mailbox::new(super::Account::gmail("a@b.c"), String::new());
+        assert_eq!(mb.search_criteria("say \"a \\ b\"").unwrap(), "TEXT \"say\" TEXT \"a \\\\ b\"");
+        assert!(mb.search_criteria("ödəniş").unwrap().starts_with("CHARSET UTF-8 TEXT "));
     }
 
     #[test]
@@ -1955,6 +2603,55 @@ mod tests {
         assert_eq!(message_id(b"Message-ID: <a b@y>\r\n"), None);
         assert_eq!(message_id("Message-ID: <ə@y>\r\n".as_bytes()), None);
         assert_eq!(message_id("Mə: <x@y>\r\n".as_bytes()), None);
+    }
+
+    #[test]
+    fn flag_updates_in_a_header_fetch_add_no_rows() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut lines = BufReader::new(stream);
+            out.write_all(b"* OK ready\r\n").unwrap();
+            let mut line = String::new();
+            lines.read_line(&mut line).unwrap();
+            let tag = line.split(' ').next().unwrap().to_string();
+            out.write_all(format!("{tag} OK logged in\r\n").as_bytes()).unwrap();
+            line.clear();
+            lines.read_line(&mut line).unwrap();
+            let tag = line.split(' ').next().unwrap().to_string();
+            let header = "From: Ada <ada@example.test>\r\nSubject: Hello\r\n\r\n";
+            let row = |seq: u32, uid: u32| {
+                format!(
+                    "* {seq} FETCH (UID {uid} FLAGS () INTERNALDATE \"01-Jan-2026 10:00:00 +0000\" \
+                     BODY[HEADER.FIELDS (FROM TO SUBJECT DATE CONTENT-TYPE)] {{{}}}\r\n{header})\r\n",
+                    header.len()
+                )
+            };
+            let reply = format!(
+                "{}* 2 FETCH (UID 12 FLAGS (\\Seen))\r\n{}* 1 FETCH (UID 11 FLAGS (\\Seen))\r\n{}{tag} OK done\r\n",
+                row(1, 11),
+                row(2, 12),
+                row(2, 12),
+            );
+            out.write_all(reply.as_bytes()).unwrap();
+        });
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut client = imap::Client::new(tcp);
+        client.read_greeting().unwrap();
+        let mut session = client.login("me@example.test", "secret").map_err(|(e, _)| e).unwrap();
+        let fetches = session.fetch("1:2", HEADER_FETCH).unwrap();
+        server.join().unwrap();
+
+        let rows = listed(&fetches);
+        let shown: Vec<(u32, &str)> = rows.iter().map(|m| (m.uid, m.subject.as_str())).collect();
+        assert_eq!(shown, [(12, "Hello"), (11, "Hello")]);
+        assert!(rows.iter().all(|m| m.from.len() == 1));
     }
 
     #[test]

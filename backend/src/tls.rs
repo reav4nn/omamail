@@ -1,16 +1,22 @@
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{cipher_suite, default_provider};
-use rustls::{ClientConfig, version::TLS13};
+use rustls::ClientConfig;
+use rustls::version::{TLS12, TLS13};
 use rustls_platform_verifier::Verifier;
 use std::sync::Arc;
 
-/// Post-quantum-first TLS 1.3 provider restricted to 256-bit AEAD suites for
-/// mail connections (IMAP/SMTP).
+/// Post-quantum-first provider restricted to 256-bit AEAD suites for mail
+/// connections (IMAP/SMTP). The TLS 1.2 ones, all with forward secrecy, are
+/// only for the accounts whose servers know nothing newer.
 pub fn mail_provider() -> CryptoProvider {
     let mut provider = default_provider();
     provider.cipher_suites = vec![
         cipher_suite::TLS13_AES_256_GCM_SHA384,
         cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
     ];
     provider
 }
@@ -21,13 +27,25 @@ pub fn install_default_provider() {
     let _ = CryptoProvider::install_default(mail_provider());
 }
 
-/// Builds a TLS 1.3-only `rustls` client configuration using the OS trust store
-/// and [`mail_provider`].
-pub fn mail_client_config() -> Result<Arc<ClientConfig>, rustls::Error> {
-    let provider = Arc::new(mail_provider());
+/// Whether a connection failed because the server does not know TLS 1.3. Most
+/// say so; some just answer with what they know.
+pub fn is_too_old(error: &str) -> bool {
+    ["ProtocolVersion", "HandshakeFailure", "ServerTlsVersionIsDisabledByOurConfig"].iter().any(|e| error.contains(e))
+}
+
+/// Builds a `rustls` client configuration using the OS trust store and
+/// [`mail_provider`]: TLS 1.3 only, or 1.2 as well with `tls12`.
+pub fn mail_client_config(tls12: bool) -> Result<Arc<ClientConfig>, rustls::Error> {
+    const NEWEST: &[&rustls::SupportedProtocolVersion] = &[&TLS13];
+    const BOTH: &[&rustls::SupportedProtocolVersion] = &[&TLS13, &TLS12];
+    let mut provider = mail_provider();
+    if !tls12 {
+        provider.cipher_suites.retain(|suite| suite.tls13().is_some());
+    }
+    let provider = Arc::new(provider);
     let verifier = Arc::new(Verifier::new(Arc::clone(&provider))?);
     let config = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&TLS13])?
+        .with_protocol_versions(if tls12 { BOTH } else { NEWEST })?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
@@ -55,6 +73,10 @@ mod tests {
             vec![
                 CipherSuite::TLS13_AES_256_GCM_SHA384,
                 CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
             ]
         );
     }
@@ -83,6 +105,17 @@ mod tests {
 
     #[test]
     fn mail_client_config_builds() {
-        assert!(mail_client_config().is_ok());
+        let suites = |tls12| mail_client_config(tls12).unwrap().crypto_provider().cipher_suites.len();
+        assert_eq!((suites(false), suites(true)), (2, 6));
+    }
+
+    #[test]
+    fn a_server_without_tls13_is_recognised() {
+        use rustls::{AlertDescription, Error, PeerIncompatible};
+        for error in [Error::AlertReceived(AlertDescription::ProtocolVersion), Error::AlertReceived(AlertDescription::HandshakeFailure),
+            Error::PeerIncompatible(PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig)] {
+            assert!(is_too_old(&error.to_string()), "{error}");
+        }
+        assert!(!is_too_old(&Error::AlertReceived(AlertDescription::UnknownCA).to_string()));
     }
 }

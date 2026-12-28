@@ -2,7 +2,7 @@
 
 Thanks for your interest in contributing to Omamail!
 
-Omamail is a lightweight Gmail client for the Omarchy shell,
+Omamail is a lightweight mail client for the Omarchy shell,
 with a QML interface and a Rust backend.
 
 ## Before You Start

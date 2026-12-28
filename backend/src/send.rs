@@ -1,14 +1,16 @@
-use crate::config::Account;
+use crate::config::{Account, SignIn};
+use crate::signin;
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
-use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{Tls, TlsParameters, TlsVersion};
+use lettre::address::Envelope;
 use lettre::{Message, SmtpTransport, Transport};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
 
-/// Gmail rejects messages over 25 MB; base64 adds about a third.
+/// Gmail rejects messages over 25 MB, iCloud over 27; base64 adds about a third.
 const MAX_ATTACHMENT_BYTES: u64 = 18 * 1024 * 1024;
 
 #[derive(Default, Deserialize)]
@@ -23,9 +25,33 @@ pub struct Outgoing {
     pub in_reply_to: String,
     pub references: String,
     /// Forward the original mail's attachments: (folder, uid) of the source.
+    /// A draft being edited is its own source.
     pub forward_folder: String,
     pub forward_uid: u32,
+    /// Only the first so many of them; None for all. A draft saved from the
+    /// composer holds the originals first, then the files picked there.
+    pub forward_take: Option<usize>,
+    /// The saved draft this mail came from, to be removed once this one is
+    /// sent or saved.
+    pub replaces: Option<DraftRef>,
 }
+
+/// A draft in the Drafts folder.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DraftRef {
+    pub folder: String,
+    pub uid: u32,
+    pub uidvalidity: u32,
+}
+
+/// A message ready to be stored, and the Message-ID to find it by afterwards.
+pub struct BuiltDraft {
+    pub raw: Vec<u8>,
+    pub message_id: String,
+}
+
+type Forwarded = Vec<(String, String, Vec<u8>)>;
 
 /// `<random@sender-domain>`: lettre's default would put this machine's
 /// hostname into every sent mail.
@@ -40,8 +66,9 @@ fn message_id(email: &str) -> String {
     format!("<{id}@{domain}>")
 }
 
-pub fn parse_recipients(field: &str) -> Result<Vec<Mailbox>, String> {
-    // Split on commas outside quotes so `"Doe, John" <j@x.az>` stays whole.
+/// The recipients as written, one text each. Splits on commas outside
+/// quotes so `"Doe, John" <j@x.az>` stays whole.
+fn split_recipients(field: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
     // Inside quotes, `\"` and `\\` are escapes, as the composer writes them.
@@ -71,6 +98,12 @@ pub fn parse_recipients(field: &str) -> Result<Vec<Mailbox>, String> {
         .into_iter()
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
+        .collect()
+}
+
+pub fn parse_recipients(field: &str) -> Result<Vec<Mailbox>, String> {
+    split_recipients(field)
+        .into_iter()
         .map(|p| p.parse::<Mailbox>().map_err(|_| format!("Not a valid address: {p}")))
         .collect()
 }
@@ -82,50 +115,166 @@ fn single_line(value: &str, field: &str) -> Result<String, String> {
     Ok(value.trim().to_string())
 }
 
+/// proof: the password, or the token that stands for it.
+fn transport(account: &Account, proof: String, timeout: Duration) -> Result<SmtpTransport, String> {
+    crate::tls::install_default_provider();
+    let tls = TlsParameters::builder(account.smtp_host.clone())
+        .set_min_tls_version(if account.tls12 { TlsVersion::Tlsv12 } else { TlsVersion::Tlsv13 })
+        .build_rustls()
+        .map_err(|e| e.to_string())?;
+    let builder = SmtpTransport::builder_dangerous(&account.smtp_host)
+        .port(account.smtp_port)
+        // Required: a server that offers no TLS gets neither password nor mail.
+        .tls(if account.smtp_starttls { Tls::Required(tls) } else { Tls::Wrapper(tls) })
+        .credentials(Credentials::new(account.login().to_string(), proof))
+        .timeout(Some(timeout));
+    Ok(match account.sign_in {
+        SignIn::Password => builder,
+        _ => builder.authentication(vec![Mechanism::Xoauth2]),
+    }
+    .build())
+}
+
+/// Signs in and does `act`. A token may be withdrawn before its time is over;
+/// then nothing was sent yet, and a new one is tried.
+fn signed_in<T>(
+    account: &Account,
+    password: &str,
+    timeout: Duration,
+    what: &str,
+    act: impl Fn(&SmtpTransport) -> Result<T, lettre::transport::smtp::Error>,
+) -> Result<T, String> {
+    // The error, and the proof when that was refused.
+    let attempt = |last: Option<&str>| {
+        let proof = signin::bearer(account, password, last).map_err(|e| (e.to_string(), None))?;
+        let transport = transport(account, proof.clone(), timeout).map_err(|e| (e, None))?;
+        act(&transport).map_err(|e| (refused(account, &e, what), is_refusal(&e).then_some(proof)))
+    };
+    match attempt(None) {
+        Err((_, Some(proof))) if account.sign_in != SignIn::Password => attempt(Some(&proof)),
+        result => result,
+    }
+    .map_err(|(e, _)| e)
+}
+
+/// Whether the server turned the sign-in down. For a token some ask back
+/// first, which lettre does not expect.
+fn is_refusal(error: &lettre::transport::smtp::Error) -> bool {
+    error.status().is_some_and(|code| u16::from(code) == 535)
+        || (error.is_client() && error.to_string().contains("does not expect a challenge"))
+}
+
+fn refused(account: &Account, error: &lettre::transport::smtp::Error, what: &str) -> String {
+    if !is_refusal(error) {
+        return format!("{what}: {error}");
+    }
+    let by = if account.service() == "Gmail" { "Gmail" } else { &account.smtp_host };
+    match account.sign_in {
+        SignIn::Password => format!("{by} rejected the password"),
+        // Such as "SmtpClientAuthentication is disabled for the Tenant".
+        _ => format!("{by} did not accept the sign-in: {error}"),
+    }
+}
+
+/// Signs in to the SMTP server and leaves, so that a mistake in its settings
+/// shows at sign-in and not with the first mail.
+pub fn check(account: &Account, password: &str) -> Result<(), String> {
+    let what = format!("Could not connect to {}", account.smtp_host);
+    if signed_in(account, password, Duration::from_secs(20), &what, SmtpTransport::test_connection)? {
+        Ok(())
+    } else {
+        Err(format!("{} does not answer", account.smtp_host))
+    }
+}
+
+/// Sends a mail and returns it as it is to be kept in Sent, for the servers
+/// that do not do that by themselves.
 pub fn send(
     account: &Account,
     password: &str,
     out: &Outgoing,
-    forwarded: Vec<(String, String, Vec<u8>)>,
-) -> Result<(), String> {
-    let message = build_message(account, out, forwarded)?;
-    // Gmail stores a copy in Sent by itself, so nothing is appended over IMAP.
-    crate::tls::install_default_provider();
-    let tls = TlsParameters::builder(account.smtp_host.clone())
-        .set_min_tls_version(TlsVersion::Tlsv13)
-        .build_rustls()
-        .map_err(|e| e.to_string())?;
-    let transport = SmtpTransport::builder_dangerous(&account.smtp_host)
-        .port(account.smtp_port)
-        .tls(Tls::Wrapper(tls))
-        .credentials(Credentials::new(account.email.clone(), password.to_string()))
-        .timeout(Some(Duration::from_secs(60)))
-        .build();
-    transport.send(&message).map_err(|e| {
-        if e.is_permanent() && e.to_string().contains("535") {
-            "Gmail rejected the app password".to_string()
-        } else {
-            format!("Sending failed: {e}")
-        }
-    })?;
-    Ok(())
+    forwarded: Forwarded,
+) -> Result<BuiltDraft, String> {
+    let message_id = message_id(&account.email);
+    let message = assemble(account, out, forwarded, message_id.clone(), false)?;
+    signed_in(account, password, Duration::from_secs(60), "Sending failed", |transport| transport.send(&message))?;
+    let mut raw = message.formatted();
+    // What was sent does not name them; one's own copy does.
+    let hidden: Vec<String> = parse_recipients(&out.bcc)?.into_iter().map(|m| m.email.to_string()).collect();
+    if !hidden.is_empty() {
+        raw.splice(0..0, format!("Bcc: {}\r\n", hidden.join(",\r\n ")).into_bytes());
+    }
+    Ok(BuiltDraft { raw, message_id })
 }
 
-fn build_message(account: &Account, out: &Outgoing, forwarded: Vec<(String, String, Vec<u8>)>) -> Result<Message, String> {
+/// The mail as a draft: it may have no recipient yet, and it keeps its Bcc
+/// header, which is how the draft remembers them.
+pub fn build_draft(account: &Account, out: &Outgoing, forwarded: Forwarded) -> Result<BuiltDraft, String> {
+    let message_id = message_id(&account.email);
+    let message = assemble(account, out, forwarded, message_id.clone(), true)?;
+    Ok(BuiltDraft { raw: message.formatted(), message_id })
+}
+
+/// The same for a draft nobody is there to correct: what cannot be stored as
+/// it is must not cost the rest. Text that is no address yet goes on top of
+/// the body, and files that cannot be read any more, or are too large
+/// together, are left out. The second value says whether all files are in.
+pub fn build_draft_leniently(account: &Account, out: &Outgoing, forwarded: Forwarded) -> Result<(BuiltDraft, bool), String> {
+    let mut aside = String::new();
+    // The note about a Bcc names nobody: everyone who gets the mail could
+    // read it, should it be sent from another program.
+    let mut keep = |label: Option<&str>, field: &str| {
+        let (good, bad): (Vec<_>, Vec<_>) =
+            split_recipients(field).into_iter().partition(|p| p.parse::<Mailbox>().is_ok());
+        if !bad.is_empty() {
+            aside.push_str(&match (label, bad.len()) {
+                (Some(label), _) => format!("{label}: {}\n", bad.join(", ")),
+                (None, 1) => "(One address was not complete and is left out.)\n".into(),
+                (None, n) => format!("({n} addresses were not complete and are left out.)\n"),
+            });
+        }
+        good.join(", ")
+    };
+    let (to, cc, bcc) = (keep(Some("To"), &out.to), keep(Some("Cc"), &out.cc), keep(None, &out.bcc));
+    let plain = |text: &str| text.split(['\r', '\n']).collect::<Vec<_>>().join(" ");
+    let mut draft = Outgoing {
+        to,
+        cc,
+        bcc,
+        subject: plain(&out.subject),
+        body: if aside.is_empty() { out.body.clone() } else { format!("{aside}\n{}", out.body) },
+        files: out.files.iter().filter(|f| Path::new(f).is_file()).cloned().collect(),
+        in_reply_to: plain(&out.in_reply_to),
+        references: plain(&out.references),
+        ..Default::default()
+    };
+    let whole = draft.files.len() == out.files.len();
+    build_draft(account, &draft, forwarded).map(|built| (built, whole)).or_else(|_| {
+        draft.files.clear();
+        Ok((build_draft(account, &draft, vec![])?, false))
+    })
+}
+
+fn assemble(account: &Account, out: &Outgoing, forwarded: Forwarded, message_id: String, draft: bool) -> Result<Message, String> {
     let to = parse_recipients(&out.to)?;
     let cc = parse_recipients(&out.cc)?;
     let bcc = parse_recipients(&out.bcc)?;
-    if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+    if !draft && to.is_empty() && cc.is_empty() && bcc.is_empty() {
         return Err("Add at least one recipient".into());
     }
     let from: Mailbox = account.email.parse().map_err(|_| "Your account address is invalid".to_string())?;
 
     // lettre only generates a Message-ID when asked; replies need one.
     let mut builder = Message::builder()
-        .from(from)
+        .from(from.clone())
         .subject(single_line(&out.subject, "Subject")?)
         .date_now()
-        .message_id(Some(message_id(&account.email)));
+        .message_id(Some(message_id));
+    if draft {
+        // lettre wants an envelope, which a draft never uses.
+        let envelope = Envelope::new(Some(from.email.clone()), vec![from.email]).map_err(|e| e.to_string())?;
+        builder = builder.envelope(envelope).keep_bcc();
+    }
     for m in to {
         builder = builder.to(m);
     }
@@ -159,7 +308,7 @@ fn build_message(account: &Account, out: &Outgoing, forwarded: Vec<(String, Stri
         }
         total += meta.len();
         if total > MAX_ATTACHMENT_BYTES {
-            return Err("Attachments are too large for Gmail (about 18 MB in total)".into());
+            return Err("Attachments are too large (about 18 MB in total)".into());
         }
         let bytes = std::fs::read(path).map_err(|e| format!("{file}: {e}"))?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "attachment".into());
@@ -168,7 +317,7 @@ fn build_message(account: &Account, out: &Outgoing, forwarded: Vec<(String, Stri
         attachments.push(Attachment::new(name).body(bytes, ct));
     }
     if total > MAX_ATTACHMENT_BYTES {
-        return Err("Attachments are too large for Gmail (about 18 MB in total)".into());
+        return Err("Attachments are too large (about 18 MB in total)".into());
     }
 
     let text = SinglePart::plain(out.body.clone());
@@ -189,6 +338,10 @@ fn build_message(account: &Account, out: &Outgoing, forwarded: Vec<(String, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_message(account: &Account, out: &Outgoing, forwarded: Forwarded) -> Result<Message, String> {
+        assemble(account, out, forwarded, message_id(&account.email), false)
+    }
 
     #[test]
     fn new_replies_and_forwards_use_the_originating_envelope_and_from() {
@@ -314,21 +467,71 @@ mod tests {
     }
 
     #[test]
+    fn bcc_recipients_get_the_mail_but_stay_out_of_its_headers() {
+        let out = Outgoing {
+            to: "Ann <ann@example.test>".into(),
+            cc: "carl@example.test".into(),
+            bcc: "\"Hidden, Person\" <hidden@example.test>, second@example.test".into(),
+            subject: "Plans".into(),
+            body: "Hi".into(),
+            ..Default::default()
+        };
+        let message = build_message(&Account::gmail("me@example.test"), &out, vec![]).unwrap();
+        let mut envelope: Vec<String> = message.envelope().to().iter().map(|a| a.to_string()).collect();
+        envelope.sort();
+        assert_eq!(envelope, ["ann@example.test", "carl@example.test", "hidden@example.test", "second@example.test"]);
+        let text = String::from_utf8(message.formatted()).unwrap();
+        let headers = text.split("\r\n\r\n").next().unwrap();
+        assert!(headers.lines().any(|l| l == "To: Ann <ann@example.test>"), "{headers}");
+        assert!(headers.lines().any(|l| l == "Cc: carl@example.test"), "{headers}");
+        for hidden in ["bcc:", "hidden@example.test", "Hidden, Person", "second@example.test"] {
+            assert!(!text.to_ascii_lowercase().contains(&hidden.to_ascii_lowercase()), "{hidden} leaked: {text}");
+        }
+
+        // Bcc alone is enough to send.
+        let only_bcc = Outgoing { bcc: "hidden@example.test".into(), ..Default::default() };
+        let message = build_message(&Account::gmail("me@example.test"), &only_bcc, vec![]).unwrap();
+        assert_eq!(message.envelope().to().iter().map(|a| a.to_string()).collect::<Vec<_>>(), ["hidden@example.test"]);
+        assert!(!String::from_utf8(message.formatted()).unwrap().contains("hidden@example.test"));
+    }
+
+    #[test]
+    fn a_draft_nobody_can_correct_keeps_everything_typed() {
+        let out = Outgoing {
+            to: "Ann <ann@example.test>, ley".into(),
+            bcc: "carl@".into(),
+            subject: "Two\nlines".into(),
+            body: "Salam".into(),
+            files: vec!["/nonexistent/omamail.pdf".into()],
+            ..Default::default()
+        };
+        let account = Account::gmail("me@example.test");
+        assert!(build_draft(&account, &out, vec![]).is_err());
+        let (built, whole) = build_draft_leniently(&account, &out, vec![]).unwrap();
+        assert!(!whole, "the file is missing");
+        let draft = crate::message::draft(&built.raw, "edit", "me@example.test").unwrap();
+        assert_eq!(draft.to, "\"Ann\" <ann@example.test>");
+        assert_eq!(draft.subject, "Two lines");
+        // Not the Bcc: whoever gets the mail could read it.
+        assert_eq!(draft.body, "To: ley\n(One address was not complete and is left out.)\n\nSalam");
+        assert!(draft.attachments.is_empty());
+        assert!(String::from_utf8(built.raw).unwrap().contains(&built.message_id));
+    }
+
+    #[test]
     fn header_fields_reject_line_breaks() {
         assert!(single_line("Hi\r\nBcc: x@y.az", "Subject").is_err());
         assert_eq!(single_line(" ok ", "Subject").unwrap(), "ok");
     }
 
     #[test]
-    fn smtp_tls_parameters_require_tls13_and_mail_provider() {
-        crate::tls::install_default_provider();
+    fn smtp_uses_the_mail_provider_for_every_kind_of_account() {
+        let mut account = Account::gmail("me@example.test");
+        for (tls12, smtp_starttls) in [(false, false), (true, false), (false, true), (true, true)] {
+            (account.tls12, account.smtp_starttls) = (tls12, smtp_starttls);
+            assert!(transport(&account, "secret".into(), Duration::from_secs(1)).is_ok());
+        }
         let provider = rustls::crypto::CryptoProvider::get_default().expect("default provider");
-        assert_eq!(provider.cipher_suites.len(), 2);
-        assert!(
-            TlsParameters::builder("smtp.gmail.com".into())
-                .set_min_tls_version(TlsVersion::Tlsv13)
-                .build_rustls()
-                .is_ok()
-        );
+        assert_eq!(provider.cipher_suites, crate::tls::mail_provider().cipher_suites);
     }
 }

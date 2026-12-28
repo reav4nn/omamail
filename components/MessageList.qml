@@ -20,7 +20,7 @@ Item {
   // two lines trimmed.
   readonly property bool compact: app.settings.reading.density === "compact"
   readonly property int trim: compact ? Style.space(4) : 0
-  readonly property string syncText: app.syncStage === "connecting" ? "Connecting to Gmail…"
+  readonly property string syncText: app.syncStage === "connecting" ? "Connecting to " + app.serviceName + "…"
     : app.syncStage === "checking" ? "Checking for new mail…"
     : app.syncStage === "searching" ? "Searching…"
     : app.syncNote
@@ -86,7 +86,7 @@ Item {
   }
 
   // A short accent segment that runs along under the heading while the
-  // list is talking to Gmail.
+  // list is talking to the server.
   Item {
     id: syncBar
     anchors.top: heading.bottom
@@ -155,6 +155,7 @@ Item {
       marked: root.app.isMarked(uid)
       markedFill: Util.alpha(Commons.Color.accent, 0.14)
       onClicked: root.app.select(index, true)
+      onDoubleClicked: if (root.app.folderRole === "drafts") root.app.compose("edit")
 
       // Mail that came in with the last check lights up, then settles.
       readonly property bool fresh: root.app.freshAbove >= 0 && uid > root.app.freshAbove

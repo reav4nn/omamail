@@ -25,15 +25,24 @@ test('late replies and IDLE are ignored, requests are not queued across a restar
   assert.deepEqual(calls,[false]); assert.equal(writes.length,1); assert.equal(writes[0].session,'boot:1');
 });
 
+test('a copy that could not be kept in Sent is reported', () => {
+  const said = [], b = controller('Backend.qml', {session:'boot:1', callbacks:{}});
+  b.root = b; b.unfiled = why => said.push(why);
+  b.handleLine(JSON.stringify({event:'unfiled', error:'Over quota'}));
+  assert.deepEqual(said, ['Over quota']);
+});
+
 function panel() {
   // Settings reads are kept apart: these tests follow the mailbox requests.
   const requests = [], settingsLoads = [];
-  const p = controller('Panel.qml', {busy:false, confirming:false, sending:false, configured:true, phase:'mail',
+  const p = controller('Panel.qml', {busy:false, confirming:false, sending:false, saving:false, pendingLink:'', pickerMode:'', conversation:null,
+    threadTimer:{stop(){},restart(){}}, holdTimer:{stop(){}}, configured:true, phase:'mail',
     accounts:[{id:'A',email:'a@example.test'},{id:'B',email:'b@example.test'}],
     accountId:'A', email:'a@example.test', draft:{owner:'A',from:'a@example.test'},
     backend:{session:'one',request:(cmd,args,cb)=>(cmd==='settings'?settingsLoads:requests).push({cmd,args,cb})},
     pollTimer:{restart(){}},openTimer:{stop(){}},statusTimer:{stop(){},restart(){}},messages:{count:0,clear(){}},folders:[1],listToken:4,viewToken:3,
-    Qt:{callLater(){}}, listLoader:{item:null},confirmDialog:{},keySink:{forceActiveFocus(){}}, composerLoader:{item:{focusFirst(){}}},
+    Qt:{callLater(){}}, listLoader:{item:null},confirmDialog:{},keySink:{forceActiveFocus(){}}, 
+    composerLoader:{item:{dirty:true, replaces:null, focusFirst(){}, fields:()=>({}), message:()=>({}), savedAs(){ this.dirty=false; }}},
     settings:{markRead:'open',remoteImages:'ask',openOnMove:true,signatures:{}}, settingsLoaded:true, markPending:null,
     markTimer:{stop(){},restart(){}}, Fmt:{markOnOpen:m=>m==='open'}});
   p.mailApp=p; return {p,requests,settingsLoads};
@@ -44,9 +53,10 @@ test('cancel or failed switch preserves draft and session; successful switch cle
   Object.assign(p,{folder:'Sent',query:'old',view:{uid:42},undoId:9,refreshPending:true,pendingSelectUid:42});
   p.changeAccount('select',{account:'B'},true); assert.equal(requests.length,0); p.finishConfirm(false);
   assert.equal(p.draft.owner,'A'); assert.equal(requests.length,0);
-  p.changeAccount('select',{account:'B'},true); p.finishConfirm(true); requests.pop().cb(false,'auth error');
-  assert.equal(p.view.uid,42); assert.equal(p.draft.owner,'A'); assert.equal(p.backend.session,'one');
   p.changeAccount('select',{account:'B'},true); p.finishConfirm(true);
+  assert.equal(requests[0].cmd,'save_draft'); requests.shift().cb(true,null); requests.pop().cb(false,'auth error');
+  assert.equal(p.view.uid,42); assert.equal(p.draft.owner,'A'); assert.equal(p.backend.session,'one');
+  p.changeAccount('select',{account:'B'},true);
   requests.pop().cb(true,{configured:true,accounts:p.accounts,email:p.accounts[1].email,account:'B',session:'two'});
   assert.equal(p.folder,'INBOX'); assert.equal(p.query,''); assert.equal(p.undoId,0); assert.equal(p.view,null);
   assert.equal(p.refreshPending,false); assert.equal(p.pendingSelectUid,-1); assert.equal(p.draft,null);

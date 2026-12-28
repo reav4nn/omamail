@@ -15,8 +15,14 @@ Item {
   signal ready()
 
   signal changed(string folder)
-  // The next reply waits on a fresh sign-in to Gmail.
+  // The next reply waits on a fresh sign-in to the mail server.
   signal stage(string name)
+  // A message on its way when its window closed could not be sent.
+  signal unsent()
+  // A message went out, but no copy of it could be kept in Sent.
+  signal unfiled(string message)
+  // The browser came back from the sign-in page, as this address or not.
+  signal granted(string address, string error)
   signal failed(string message)
 
   function request(cmd, args, callback) {
@@ -51,6 +57,12 @@ Item {
       if (root.session && msg.session === root.session) root.stage(msg.stage || "")
       return
     }
+    if (msg.event === "granted") {
+      if (root.session && msg.session === root.session) root.granted(msg.email || "", msg.error || "")
+      return
+    }
+    if (msg.event === "unsent") return root.unsent()
+    if (msg.event === "unfiled") return root.unfiled(msg.error || "Unknown error")
     var cb = callbacks[msg.id]
     if (!cb) return
     delete callbacks[msg.id]

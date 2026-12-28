@@ -1,6 +1,7 @@
 use crate::images;
 use crate::mailbox::{Person, display_text, is_format_char, people};
-use crate::sanitize::{clean_html_resolved, clean_html_with, text_to_html};
+use crate::otp;
+use crate::sanitize::{clean_html_resolved, clean_html_with, percent_decode, text_to_html};
 use mail_parser::{Encoding, Message, MessageParser, MessagePart, MimeHeaders, PartType};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -33,11 +34,16 @@ pub struct View {
 pub struct Draft {
     pub to: String,
     pub cc: String,
+    /// Only a saved draft that is being edited has one.
+    pub bcc: String,
     pub subject: String,
     pub body: String,
     pub in_reply_to: String,
     pub references: String,
     pub attachments: Vec<String>,
+    /// A saved draft written elsewhere with formatting, of which the
+    /// composer keeps only the text.
+    pub formatted: bool,
 }
 
 const MAX_HTML_BYTES: usize = 256 * 1024;
@@ -134,6 +140,12 @@ fn content_id(part: &MessagePart) -> Option<String> {
     part.content_id().map(|id| id.trim().trim_matches(['<', '>']).to_string())
 }
 
+/// The part a `cid:` link names. RFC 2392: "cid:logo%40x" is <logo@x>, but
+/// some senders write the escaped form in both places.
+fn part_for<'a, 'b>(parts: &'a HashMap<String, InlinePart<'b>>, cid: &str) -> Option<&'a InlinePart<'b>> {
+    parts.get(cid).or_else(|| parts.get(&percent_decode(cid)?))
+}
+
 /// The web addresses in List-Unsubscribe: `<https://…>, <mailto:…>`.
 fn list_unsubscribe(msg: &Message) -> Vec<String> {
     msg.header_raw("List-Unsubscribe")
@@ -183,7 +195,8 @@ fn render_with_cache(
     // KB of crafted nesting would stall the backend for minutes. Gmail clips
     // mail at 102 KB, so anything far above that is shown as text instead.
     let html_part = msg.html_bodies().find(|p| p.is_text_html()).filter(|p| p.len() <= MAX_HTML_BYTES);
-    // Inline parts the reader shows are left out of the attachment list.
+    // Inline parts the reader shows are left out of the attachment list, by
+    // index: another part may carry the same Content-ID.
     let (html, remote_images, images_loaded, shown) = match html_part.and_then(|p| p.text_contents()) {
         Some(source) => {
             let unsubscribe = list_unsubscribe(&msg);
@@ -207,7 +220,7 @@ fn render_with_cache(
                             if let Some(existing) = written.get(cid) {
                                 return Some(existing.clone());
                             }
-                            let part = parts.get(cid)?;
+                            let part = part_for(&parts, cid)?;
                             if count >= MAX_INLINE_IMAGES
                                 || batch_bytes.saturating_add(part.bytes.len()) > MAX_INLINE_BATCH_BYTES
                             {
@@ -239,6 +252,9 @@ fn render_with_cache(
                         None,
                         &unsubscribe,
                     );
+                    let shown_parts = |cids: Vec<String>| -> Vec<usize> {
+                        cids.iter().filter_map(|cid| part_for(&parts, cid).map(|p| p.index)).collect()
+                    };
                     let inline_keep: HashSet<PathBuf> = first
                         .inline_shown
                         .iter()
@@ -247,7 +263,7 @@ fn render_with_cache(
                     if load_images && !first.remote_images.is_empty() && cache_root.is_none() {
                         let fetched = images::fetch_all(id, &first.remote_images, &inline_keep);
                         let second = clean_html_with(source, &written, Some(&fetched), &unsubscribe);
-                        (second.html, first.remote_images.len(), true, second.inline_shown)
+                        (second.html, first.remote_images.len(), true, shown_parts(second.inline_shown))
                     } else {
                         if !inline_keep.is_empty() {
                             let base = cache_base.join("accounts").join(id);
@@ -258,18 +274,18 @@ fn render_with_cache(
                                 crate::config::IMAGE_CACHE_FILES,
                             );
                         }
-                        (first.html, first.remote_images.len(), false, first.inline_shown)
+                        (first.html, first.remote_images.len(), false, shown_parts(first.inline_shown))
                     }
                 }
                 None => {
                     let first = clean_html_with(source, &HashMap::new(), None, &unsubscribe);
-                    (first.html, first.remote_images.len(), false, first.inline_shown)
+                    (first.html, first.remote_images.len(), false, vec![])
                 }
             }
         }
         None => {
-            // body_text converts an HTML-only (or oversized HTML) body to text.
-            let text = msg.body_text(0).map(|t| t.into_owned()).unwrap_or_default();
+            // Converts an HTML-only (or oversized HTML) body to text.
+            let text = body_text(&msg);
             (text_to_html(&text), 0, false, vec![])
         }
     };
@@ -277,7 +293,7 @@ fn render_with_cache(
     let attachments = msg
         .attachments()
         .enumerate()
-        .filter(|(_, part)| !content_id(part).is_some_and(|id| shown.contains(&id)))
+        .filter(|(index, _)| !shown.contains(index))
         .map(|(index, part)| {
             let mime = mime_of(part);
             Attachment {
@@ -304,13 +320,15 @@ fn render_with_cache(
 }
 
 struct InlinePart<'a> {
+    /// Position in `msg.attachments()`, as the attachment list numbers it.
+    index: usize,
     bytes: &'a [u8],
     ext: &'static str,
 }
 
 fn collect_inline_parts<'a>(msg: &'a Message<'a>) -> HashMap<String, InlinePart<'a>> {
     let mut parts = HashMap::new();
-    for part in msg.attachments() {
+    for (index, part) in msg.attachments().enumerate() {
         let Some(id) = content_id(part) else { continue };
         let mime = mime_of(part);
         if !matches!(
@@ -336,14 +354,122 @@ fn collect_inline_parts<'a>(msg: &'a Message<'a>) -> HashMap<String, InlinePart<
         if !crate::sanitize::valid_image_size(size) {
             continue;
         }
-        parts.entry(id).or_insert(InlinePart { bytes, ext });
+        parts.entry(id).or_insert(InlinePart { index, bytes, ext });
     }
     parts
 }
 
-/// Plain text of the body (HTML converted), for reading codes out of it.
-pub fn plain_text(raw: &[u8]) -> String {
-    parse(raw).and_then(|m| m.body_text(0).map(|t| t.into_owned())).unwrap_or_default()
+/// The one-time code in a mail with this subject. The plain text and the
+/// HTML are both looked at: now and then only one of them has the code.
+pub fn find_code(subject: &str, raw: &[u8]) -> Option<String> {
+    let msg = parse(raw)?;
+    let plain = msg.text_bodies().find_map(|p| match &p.body {
+        PartType::Text(text) => Some(text.to_string()),
+        _ => None,
+    });
+    let html = msg.html_bodies().find_map(|p| match &p.body {
+        PartType::Html(html) => Some(html_text(html)),
+        _ => None,
+    });
+    let bodies: Vec<&str> = plain.iter().chain(&html).map(String::as_str).collect();
+    otp::find_code(subject, &bodies)
+}
+
+fn body_text(msg: &Message) -> String {
+    match msg.text_part(0).map(|p| &p.body) {
+        Some(PartType::Html(html)) => html_text(html),
+        _ => msg.body_text(0).map(|t| t.into_owned()).unwrap_or_default(),
+    }
+}
+
+/// Stands for the edge of a block while HTML becomes text.
+const EDGE: char = '\u{e000}';
+
+/// The parser's own conversion ends a line at `<br>` and `</p>` only, which
+/// glues list items, table cells and lines written as `<div>`s together.
+fn html_text(html: &str) -> String {
+    let mut marked = String::with_capacity(html.len() + html.len() / 8);
+    let mut rest = html;
+    // Looked for once only, or a mail of nothing but "<!--" takes forever.
+    let mut unclosed = false;
+    while let Some(open) = rest.find('<') {
+        let tag = &rest[open + 1..];
+        // A comment ends at "-->", whatever tags it names.
+        if !unclosed && tag.starts_with("!--") {
+            if let Some(end) = tag[1..].find("-->") {
+                marked.push_str(&rest[..open]);
+                rest = &tag[1 + end + 3..];
+                continue;
+            }
+            unclosed = true;
+        }
+        let closing = tag.starts_with('/');
+        let name = &tag[usize::from(closing)..];
+        let name = &name[..name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(name.len())];
+        if name.is_empty() {
+            marked.push_str(&rest[..=open]);
+            rest = tag;
+            continue;
+        }
+        // Nothing in these is text, whatever attributes the tag has. (The
+        // parser skips them only when it has none.)
+        if !closing && ["style", "script", "title", "template"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
+            marked.push_str(&rest[..open]);
+            rest = after_element(tag, name);
+            continue;
+        }
+        let Some(end) = tag.find('>') else { break };
+        marked.push_str(&rest[..open + end + 2]);
+        rest = &tag[end + 1..];
+        match name.to_ascii_lowercase().as_str() {
+            "li" if !closing => marked.extend([EDGE, '-', ' ']),
+            "td" | "th" if closing => marked.push(' '),
+            "address" | "article" | "blockquote" | "center" | "dd" | "div" | "dl" | "dt" | "footer" | "h1" | "h2" | "h3"
+            | "h4" | "h5" | "h6" | "header" | "hr" | "li" | "main" | "ol" | "p" | "pre" | "section" | "table" | "tr" | "ul" => {
+                marked.push(EDGE);
+            }
+            _ => {}
+        }
+    }
+    marked.push_str(rest);
+
+    // An edge ends the line it is on, a line break ends any, and at most one
+    // empty line is kept in a row.
+    let mut text = String::with_capacity(marked.len());
+    let (mut line_empty, mut blank, mut space) = (true, false, false);
+    for c in mail_parser::decoders::html::html_to_text(&marked).chars() {
+        match c {
+            EDGE | '\n' => {
+                if !line_empty {
+                    text.push('\n');
+                } else if c == '\n' {
+                    blank = !text.is_empty();
+                }
+                (line_empty, space) = (true, false);
+            }
+            ' ' | '\t' | '\r' | '\u{a0}' => space = !line_empty,
+            _ => {
+                if blank {
+                    text.push('\n');
+                }
+                if space {
+                    text.push(' ');
+                }
+                text.push(c);
+                (line_empty, blank, space) = (false, false, false);
+            }
+        }
+    }
+    text
+}
+
+/// What follows the closing tag of `name`; nothing when it is never closed.
+fn after_element<'a>(html: &'a str, name: &str) -> &'a str {
+    html.match_indices("</")
+        .map(|(at, _)| &html[at + 2..])
+        .find(|tag| tag.get(..name.len()).is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        .and_then(|tag| tag.split_once('>'))
+        .map_or("", |(_, rest)| rest)
 }
 
 /// (file name, bytes) of the attachment at `index` in `render`'s numbering.
@@ -403,7 +529,30 @@ fn thread_id(id: &str) -> Option<String> {
     valid.then(|| format!("<{id}>"))
 }
 
-/// `mode`: "reply", "reply_all" or "forward". `me` is left out of recipients.
+/// A saved draft as it was typed, to go on with it.
+fn edit(raw: &[u8], msg: &Message, text: &str) -> Draft {
+    let field = |list: Option<&mail_parser::Address>| format_people(&deliverable(people(list)));
+    let ids = |header: &mail_parser::HeaderValue| -> String {
+        let one = header.as_text().map(|r| vec![r]);
+        let list = header.as_text_list().map(|l| l.iter().map(|r| r.as_ref()).collect()).or(one).unwrap_or_default();
+        list.into_iter().filter_map(thread_id).collect::<Vec<_>>().join(" ")
+    };
+    let body = text.replace("\r\n", "\n");
+    Draft {
+        to: field(msg.to()),
+        cc: field(msg.cc()),
+        bcc: field(msg.bcc()),
+        subject: display_text(msg.subject().unwrap_or_default()),
+        body: body.strip_suffix('\n').unwrap_or(&body).to_string(),
+        in_reply_to: ids(msg.in_reply_to()),
+        references: ids(msg.references()),
+        attachments: all_attachments(raw).into_iter().map(|(name, _, _)| name).collect(),
+        formatted: msg.parts.iter().any(|p| matches!(p.body, mail_parser::PartType::Html(_))),
+    }
+}
+
+/// `mode`: "reply", "reply_all", "forward", or "edit" for a saved draft.
+/// `me` is left out of recipients.
 pub fn draft(raw: &[u8], mode: &str, me: &str) -> Option<Draft> {
     let msg = parse(raw)?;
     let from = people(msg.from());
@@ -414,7 +563,10 @@ pub fn draft(raw: &[u8], mode: &str, me: &str) -> Option<Draft> {
     // reader drops them, and so must the subject field and forward header.
     let subject = &display_text(msg.subject().unwrap_or_default());
     let date = msg.date().map(|d| d.to_rfc822()).unwrap_or_default();
-    let text = msg.body_text(0).map(|t| t.into_owned()).unwrap_or_default();
+    let text = body_text(&msg);
+    if mode == "edit" {
+        return Some(edit(raw, &msg, &text));
+    }
     let not_me = |p: &&Person| !p.email.eq_ignore_ascii_case(me) && !p.email.is_empty();
 
     let message_id = msg.message_id().and_then(thread_id).unwrap_or_default();
@@ -440,6 +592,8 @@ pub fn draft(raw: &[u8], mode: &str, me: &str) -> Option<Draft> {
         return Some(Draft {
             to: String::new(),
             cc: String::new(),
+            bcc: String::new(),
+            formatted: false,
             subject: prefixed(subject, "Fwd"),
             body: header + &text,
             in_reply_to: String::new(),
@@ -481,6 +635,8 @@ pub fn draft(raw: &[u8], mode: &str, me: &str) -> Option<Draft> {
     Some(Draft {
         to: format_people(&to_list),
         cc: format_people(&cc_list),
+        bcc: String::new(),
+        formatted: false,
         subject: prefixed(subject, "Re"),
         body: format!("\n\nOn {date}, {who} wrote:\n{quoted}"),
         in_reply_to: message_id,
@@ -514,6 +670,59 @@ Content-Transfer-Encoding: base64\r\n\
 \r\n\
 JVBERi0=\r\n\
 --b--\r\n";
+
+    fn plain_text(raw: &[u8]) -> String {
+        body_text(&parse(raw).unwrap())
+    }
+
+    fn html_mail(html: &str) -> Vec<u8> {
+        format!("From: a@example.test\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}").into_bytes()
+    }
+
+    #[test]
+    fn html_blocks_become_lines_of_text() {
+        for (html, text) in [
+            ("<p>Settle:</p><ul><li>One</li><li class=x>Two</li></ul><p>Bye</p>", "Settle:\n- One\n- Two\nBye"),
+            ("<div>Hi,</div><div><br></div><div><div>see <b>you</b></div></div>soon", "Hi,\n\nsee you\nsoon"),
+            ("<h1>Order</h1><table><tr><td>Tea</td><td>2</td></tr><tr><td>Jam</td><td>1</td></tr></table>", "Order\nTea 2\nJam 1"),
+            ("one<br><br><br><br>two", "one\n\ntwo"),
+            ("a &lt; b <i>and</i> c<!-- <div>no</div> --><style>div</style>", "a < b and c"),
+            ("<style type=\"text/css\">p > a { color: red }</style><p>Hi</p><SCRIPT async>if (a<b) {}</SCRIPT >there", "Hi\nthere"),
+            ("<!-- <title> goes here --><p>Dear Sam</p><!-->and<!-- <style> --> all", "Dear Sam\nand all"),
+            ("<p>Hi</p><!-- <b>never</b> closed", "Hi"),
+            ("<title lang=en>Mail</title>Hello<style media=print>never closed", "Hello"),
+        ] {
+            assert_eq!(plain_text(&html_mail(html)).trim(), text, "{html}");
+        }
+        assert_eq!(plain_text(b"From: a@example.test\r\nContent-Type: text/plain\r\n\r\na <div>\n\n\n\nb"), "a <div>\n\n\n\nb");
+    }
+
+    #[test]
+    fn a_code_is_found_however_its_digits_are_laid_out() {
+        let code = |html: &str| find_code("Your verification code", &html_mail(html));
+        let cells: String = "483920".chars().map(|d| format!("<td>{d}</td>")).collect();
+        assert_eq!(code(&format!("<p>Your code is:</p><table><tr>{cells}</tr></table>")).as_deref(), Some("483920"));
+        assert_eq!(code("<div>Your code</div><div>483920</div><div>Thanks</div>").as_deref(), Some("483920"));
+        assert_eq!(code("<p>No code here</p>"), None);
+        assert_eq!(code("<p>Your order is confirmed</p><table><tr><td>2</td><td>500</td></tr></table>"), None);
+        assert_eq!(code("<p>Confirm: 1 2 3</p>"), None);
+        let own_cells = |digits: &str| digits.chars().map(|d| format!("<td>{d}</td>")).collect::<String>();
+        let table = |digits: &str, after: &str| format!("<p>Your code is:</p><table><tr>{}</tr></table>{after}", own_cells(digits));
+        assert_eq!(code(&table("483920", "<p>5 minutes left</p>")).as_deref(), Some("483920"));
+        assert_eq!(code(&table("483-920", "")).as_deref(), Some("483920"));
+        assert_eq!(code("<p>Your code is:</p><div>4</div><div>8</div><div>3</div><div>9</div>").as_deref(), Some("4839"));
+        // A scale to rate something on is no code.
+        assert_eq!(code(&table("12345", "")), None);
+    }
+
+    #[test]
+    fn an_unclosed_tag_does_not_make_text_slow() {
+        let started = std::time::Instant::now();
+        plain_text(&html_mail(&"<div".repeat(500_000)));
+        plain_text(&html_mail(&"< ".repeat(500_000)));
+        plain_text(&html_mail(&"<!--".repeat(500_000)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
 
     #[test]
     fn list_unsubscribe_keeps_web_addresses_only() {
@@ -740,6 +949,59 @@ Content-Transfer-Encoding: base64\r\n\
         assert!(view.html.contains("width=\"4\" height=\"2\""), "{}", view.html);
         let names: Vec<&str> = view.attachments.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, vec!["hidden.png", "unref.png", "corrupt.png", "huge.png"]);
+    }
+
+    #[test]
+    fn a_shown_image_hides_only_its_own_part_when_content_ids_repeat() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let dir = crate::test_support::TempDir::new();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        png.extend_from_slice(&4u32.to_be_bytes());
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let png_b64 = STANDARD.encode(&png);
+        // The logo is shown; a contract and a second image reuse its
+        // Content-ID and must still be listed for saving.
+        let mail = format!(
+            "Subject: contract\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hi</p><img src=\"cid:logo@x\">\r\n\
+--b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Disposition: inline; filename=\"logo.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{png_b64}\r\n\
+--b\r\nContent-Type: application/pdf\r\nContent-ID: <logo@x>\r\nContent-Disposition: attachment; filename=\"contract.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n\
+--b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Disposition: attachment; filename=\"scan.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{png_b64}\r\n\
+--b--\r\n"
+        );
+
+        let view = render_with_cache(mail.as_bytes(), 1, false, Some("acct1"), Some(dir.path()));
+        assert!(view.html.contains("width=\"4\" height=\"2\""), "{}", view.html);
+        let listed: Vec<(usize, &str)> = view.attachments.iter().map(|a| (a.index, a.name.as_str())).collect();
+        assert_eq!(listed, vec![(1, "contract.pdf"), (2, "scan.png")]);
+    }
+
+    #[test]
+    fn percent_encoded_cid_links_show_their_image() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        // RFC 2392: a cid: URL is the Content-ID with URL escapes, so
+        // <logo@x> may be referenced as "cid:logo%40x".
+        let dir = crate::test_support::TempDir::new();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        png.extend_from_slice(&4u32.to_be_bytes());
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let b64 = STANDARD.encode(&png);
+        // Some senders put the escaped form in both places.
+        for (id, link) in [("logo@x", "logo%40x"), ("image%20001@x", "image%20001@x"), ("bad%zz", "bad%zz")] {
+            let mail = format!(
+                "Subject: inline\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hi</p><img src=\"cid:{link}\">\r\n\
+--b\r\nContent-Type: image/png\r\nContent-ID: <{id}>\r\nContent-Disposition: inline; filename=\"logo.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64}\r\n\
+--b--\r\n"
+            );
+            let view = render_with_cache(mail.as_bytes(), 1, false, Some("acct1"), Some(dir.path()));
+            assert!(view.html.contains("width=\"4\" height=\"2\""), "{}", view.html);
+            assert!(view.attachments.is_empty(), "{:?}", view.attachments.iter().map(|a| &a.name).collect::<Vec<_>>());
+        }
     }
 
     #[test]

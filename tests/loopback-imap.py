@@ -8,7 +8,6 @@ from collections import Counter
 import os
 from pathlib import Path
 import shlex
-import shutil
 import socketserver
 import ssl
 import subprocess
@@ -16,6 +15,8 @@ import sys
 import tempfile
 import threading
 import time
+
+from loopback_tls import make_certs, server_context
 
 HOME, WORK = 'Home@example.test', 'Work@example.test'
 A, B = 'a' * 32, 'b' * 32
@@ -65,29 +66,8 @@ class TlsServer(socketserver.ThreadingTCPServer):
 
 
 def run(root, binary):
-    openssl = shutil.which('openssl')
-    subprocess.run([openssl, 'req', '-x509', '-nodes', '-newkey', 'ec',
-                    '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-days', '1',
-                    '-keyout', 'ca.key', '-out', 'ca.crt', '-subj', '/CN=Omamail Test CA',
-                    '-addext', 'basicConstraints=critical,CA:TRUE',
-                    '-addext', 'keyUsage=critical,keyCertSign'],
-                   cwd=root, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    (root / 'leaf.ext').write_text(
-        'basicConstraints=critical,CA:FALSE\n'
-        'keyUsage=critical,digitalSignature\n'
-        'extendedKeyUsage=serverAuth\n'
-        'subjectAltName=IP:127.0.0.1\n'
-    )
-    subprocess.run([openssl, 'req', '-nodes', '-newkey', 'ec',
-                    '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-                    '-keyout', 'key', '-out', 'cert.csr', '-subj', '/CN=127.0.0.1'],
-                   cwd=root, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run([openssl, 'x509', '-req', '-in', 'cert.csr',
-                    '-CA', 'ca.crt', '-CAkey', 'ca.key', '-CAcreateserial',
-                    '-out', 'cert', '-days', '1', '-extfile', 'leaf.ext'],
-                   cwd=root, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.load_cert_chain(root / 'cert', root / 'key')
+    make_certs(root)
+    tls = server_context(root)
     with TlsServer(('127.0.0.1', 0), Imap) as server:
         server.rejected = threading.Event()
         server.idling = Counter()
@@ -123,7 +103,7 @@ else: sys.exit(2)
 ''')
             secret.chmod(0o700)
             systemctl = root / 'systemctl'; systemctl.write_text('#!/bin/sh\nexit 0\n'); systemctl.chmod(0o700)
-            env = dict(os.environ, PATH=str(root), HOME=str(root), XDG_CONFIG_HOME=str(root/'config'),
+            env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/omamail-test', PATH=str(root), HOME=str(root), XDG_CONFIG_HOME=str(root/'config'),
                        XDG_CACHE_HOME=str(root/'cache'), XDG_STATE_HOME=str(root/'state'), SSL_CERT_FILE=str(root/'ca.crt'))
             watch = subprocess.Popen([binary, 'watch'], env=env, stderr=subprocess.DEVNULL)
             try:

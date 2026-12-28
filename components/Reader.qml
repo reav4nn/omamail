@@ -6,12 +6,14 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "../Format.js" as Fmt
+import "../Keys.js" as KeyTable
 
 Item {
   id: root
 
   required property var app
   readonly property var mail: app.view
+  readonly property bool isDraft: app.viewRole === "drafts"
   readonly property color muted: Qt.darker(Commons.Color.foreground, 1.4)
   readonly property color skeleton: Util.alpha(Commons.Color.foreground, 0.09)
 
@@ -49,6 +51,12 @@ Item {
     NumberAnimation { target: header; property: "opacity"; from: 0.35; to: 1; duration: 200; easing.type: Easing.OutCubic }
     NumberAnimation { target: body; property: "opacity"; from: 0; to: 1; duration: 260; easing.type: Easing.OutCubic }
     NumberAnimation { target: bodyShift; property: "y"; from: Style.space(6); to: 0; duration: 260; easing.type: Easing.OutCubic }
+  }
+
+  // "Archive (e)": the key in brackets follows the settings.
+  function tip(label, id) {
+    var key = KeyTable.shortcut(app.settings.keys, id)
+    return key ? label + " (" + key + ")" : label
   }
 
   function scrollBy(dy) {
@@ -266,37 +274,50 @@ Item {
       width: parent.width
       spacing: Style.space(2)
 
-      Button { iconText: Fmt.icons.reply; text: "Reply"; tooltipText: "r"; onClicked: root.app.compose("reply") }
-      Button { iconText: Fmt.icons.replyAll; text: "All"; tooltipText: "Reply all (a)"; onClicked: root.app.compose("reply_all") }
-      Button { iconText: Fmt.icons.forward; text: "Forward"; tooltipText: "f"; onClicked: root.app.compose("forward") }
+      Button { visible: root.isDraft; iconText: Fmt.icons.compose; text: "Edit draft"; tooltipText: "Enter"; onClicked: root.app.compose("edit") }
+      Button { visible: !root.isDraft; iconText: Fmt.icons.reply; text: "Reply"; tooltipText: KeyTable.shortcut(root.app.settings.keys, "reply"); onClicked: root.app.compose("reply") }
+      Button { visible: !root.isDraft; iconText: Fmt.icons.replyAll; text: "All"; tooltipText: root.tip("Reply all", "replyAll"); onClicked: root.app.compose("reply_all") }
+      Button { visible: !root.isDraft; iconText: Fmt.icons.forward; text: "Forward"; tooltipText: KeyTable.shortcut(root.app.settings.keys, "forward"); onClicked: root.app.compose("forward") }
       Item { width: Style.space(10); height: 1 }
       Button {
         visible: root.app.canArchive
         iconText: Fmt.icons.archive
-        tooltipText: "Archive (e)"
+        tooltipText: root.tip("Archive", "archive")
         onClicked: root.app.moveCurrent("all")
       }
       Button {
         visible: root.app.canRestore
         iconText: Fmt.icons.inbox
-        tooltipText: "Move to Inbox"
+        tooltipText: root.app.viewRole === "junk" ? root.tip("Not spam", "spam") : "Move to Inbox"
         onClicked: root.app.moveCurrent("inbox")
       }
       Button {
-        visible: root.app.folderRole !== "trash"
+        visible: root.app.canReport
+        iconText: Fmt.icons.junk
+        tooltipText: root.tip("Report spam", "spam")
+        onClicked: root.app.reportSpam()
+      }
+      Button {
+        visible: !root.isDraft
+        iconText: Fmt.icons.move
+        tooltipText: root.tip("Move to folder", "moveTo")
+        onClicked: root.app.openPicker("move")
+      }
+      Button {
+        visible: root.app.viewRole !== "trash"
         iconText: Fmt.icons.trash
-        tooltipText: "Delete (#)"
+        tooltipText: root.tip("Delete", "trash")
         onClicked: root.app.moveCurrent("trash")
       }
       Button {
         iconText: Fmt.icons.unread
-        tooltipText: "Mark unread (u)"
+        tooltipText: root.tip("Mark unread", "toggleRead")
         onClicked: root.app.toggleSeen()
       }
       Button {
         iconText: root.app.currentFlagged ? Fmt.icons.flagged : Fmt.icons.starOff
         foreground: root.app.currentFlagged ? Commons.Color.accent : Commons.Color.foreground
-        tooltipText: "Star (s)"
+        tooltipText: root.tip("Star", "star")
         onClicked: root.app.toggleStar()
       }
     }
@@ -326,7 +347,7 @@ Item {
         }
         Button {
           text: "Load images"
-          tooltipText: "i"
+          tooltipText: KeyTable.shortcut(root.app.settings.keys, "loadImages")
           foreground: Commons.Color.accent
           fontSize: Style.font.caption
           onClicked: root.app.loadImages()
@@ -344,7 +365,7 @@ Item {
     anchors.topMargin: Style.space(4)
     anchors.left: parent.left
     anchors.right: parent.right
-    anchors.bottom: attachments.top
+    anchors.bottom: conversation.top
     anchors.leftMargin: Style.space(16)
     anchors.rightMargin: Style.space(8)
     clip: true
@@ -377,6 +398,93 @@ Item {
 
       HoverHandler {
         cursorShape: content.hoveredLink.length > 0 ? Qt.PointingHandCursor : Qt.IBeamCursor
+      }
+    }
+  }
+
+  // The other messages of the conversation. Under the mail, so the text
+  // being read stays where it is when the list arrives.
+  Column {
+    id: conversation
+    readonly property var thread: root.app.conversation
+    readonly property int current: thread && root.mail ? root.app.threadIndex() : -1
+    readonly property bool shown: root.mail !== null && thread !== null
+    visible: shown
+    anchors.left: parent.left
+    anchors.right: parent.right
+    anchors.bottom: attachments.top
+    anchors.leftMargin: Style.space(12)
+    anchors.rightMargin: Style.space(12)
+    height: shown ? implicitHeight : 0
+    topPadding: Style.space(4)
+    spacing: Style.space(4)
+    opacity: shown ? 1 : 0
+    Behavior on opacity { NumberAnimation { duration: 180 } }
+
+    PanelSeparator { width: parent.width }
+
+    Text {
+      textFormat: Text.PlainText
+      leftPadding: Style.space(8)
+      text: {
+        var keys = [KeyTable.shortcut(root.app.settings.keys, "threadNext"), KeyTable.shortcut(root.app.settings.keys, "threadPrev")]
+          .filter(function(k) { return k.length > 0 }).join("/")
+        return (conversation.thread ? conversation.thread.messages.length : 0) + " in this conversation" + (keys ? " · " + keys : "")
+      }
+      color: root.muted
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption
+    }
+
+    ListView {
+      id: threadList
+      width: parent.width
+      height: Math.min(4, count) * Style.space(27)
+      clip: true
+      spacing: 1
+      model: conversation.thread ? conversation.thread.messages : []
+      currentIndex: conversation.current
+      highlightFollowsCurrentItem: false
+      boundsBehavior: Flickable.StopAtBounds
+      ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+      onCurrentIndexChanged: if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
+      onCountChanged: if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
+
+      delegate: RowSurface {
+        id: threadRow
+        required property var modelData
+        required property int index
+        width: ListView.view.width
+        height: Style.space(26)
+        selected: index === conversation.current
+        onClicked: root.app.openInThread(index)
+
+        Text {
+          textFormat: Text.PlainText
+          anchors.left: parent.left
+          anchors.leftMargin: Style.space(8)
+          anchors.right: threadDate.left
+          anchors.rightMargin: Style.space(8)
+          anchors.verticalCenter: parent.verticalCenter
+          text: Fmt.sender(threadRow.modelData.from, root.app.email)
+          elide: Text.ElideRight
+          color: Commons.Color.foreground
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          font.bold: !threadRow.modelData.seen
+        }
+
+        Text {
+          id: threadDate
+          textFormat: Text.PlainText
+          anchors.right: parent.right
+          anchors.rightMargin: Style.space(10)
+          anchors.verticalCenter: parent.verticalCenter
+          text: (threadRow.modelData.attachment ? Fmt.icons.attachment + "  " : "") + Fmt.shortDate(threadRow.modelData.timestamp)
+          color: threadRow.modelData.seen ? root.muted : Commons.Color.accent
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
       }
     }
   }

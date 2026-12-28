@@ -124,8 +124,8 @@ AreaPage {
 
   ChoiceRow {
     title: "Stay connected after closing"
-    description: value === "0" ? "Omamail lets go of Gmail as soon as the window closes."
-      : "Opening the window again within " + value + " minutes skips the wait for Gmail."
+    description: value === "0" ? "Omamail signs out of the mail server as soon as the window closes."
+      : "Opening the window again within " + value + " minutes skips the wait for the mail server."
     options: [{ value: "0", label: "Off" }, { value: "10", label: "10 minutes" }, { value: "30", label: "30 minutes" }]
     value: String(root.settings.linger)
     onChosen: function(next) { root.app.saveSetting("linger", parseInt(next, 10)) }

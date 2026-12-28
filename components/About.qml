@@ -92,7 +92,7 @@ Item {
               textFormat: Text.PlainText
               width: parent.width
               wrapMode: Text.WordWrap
-              text: "A light, keyboard-driven Gmail client for the Omarchy shell."
+              text: "A light, keyboard-driven mail client for the Omarchy shell."
               color: Qt.darker(Commons.Color.foreground, 1.4)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
@@ -127,7 +127,7 @@ Item {
                 textFormat: Text.PlainText
                 width: parent.width - Style.space(82)
                 text: row.modelData.value
-                elide: Text.ElideMiddle
+                wrapMode: Text.Wrap
                 color: row.modelData.link ? Commons.Color.accent : Commons.Color.foreground
                 font.family: Style.font.family
                 font.pixelSize: Style.font.bodySmall

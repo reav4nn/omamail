@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "reavann.omamail",
   "name": "Omamail",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "author": "Ravan Hajizada",
   "license": "MIT",
-  "description": "A light Gmail client in the Omarchy shell. Open with: omarchy-shell shell toggle reavann.omamail '{}'",
+  "description": "A light mail client in the Omarchy shell, for Gmail and other IMAP services. Open with: omarchy-shell shell toggle reavann.omamail '{}'",
   "kinds": [
     "panel",
     "bar-widget"
@@ -16,7 +16,7 @@
   },
   "barWidget": {
     "displayName": "Omamail",
-    "description": "Unread Gmail count; click to open Omamail",
+    "description": "Unread mail count; click to open Omamail",
     "category": "Tools",
     "allowMultiple": false,
     "defaultSection": "right"
