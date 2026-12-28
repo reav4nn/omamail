@@ -390,13 +390,18 @@ const EDGE: char = '\u{e000}';
 fn html_text(html: &str) -> String {
     let mut marked = String::with_capacity(html.len() + html.len() / 8);
     let mut rest = html;
+    // Looked for once only, or a mail of nothing but "<!--" takes forever.
+    let mut unclosed = false;
     while let Some(open) = rest.find('<') {
         let tag = &rest[open + 1..];
         // A comment ends at "-->", whatever tags it names.
-        if let Some(end) = tag.strip_prefix("!--").and_then(|_| tag[1..].find("-->")) {
-            marked.push_str(&rest[..open]);
-            rest = &tag[1 + end + 3..];
-            continue;
+        if !unclosed && tag.starts_with("!--") {
+            if let Some(end) = tag[1..].find("-->") {
+                marked.push_str(&rest[..open]);
+                rest = &tag[1 + end + 3..];
+                continue;
+            }
+            unclosed = true;
         }
         let closing = tag.starts_with('/');
         let name = &tag[usize::from(closing)..];
@@ -715,6 +720,7 @@ JVBERi0=\r\n\
         let started = std::time::Instant::now();
         plain_text(&html_mail(&"<div".repeat(500_000)));
         plain_text(&html_mail(&"< ".repeat(500_000)));
+        plain_text(&html_mail(&"<!--".repeat(500_000)));
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 

@@ -693,14 +693,13 @@ fn sort_batch(new: &[Summary], now: u64) -> Batch<'_> {
     // Any subject may hide a code. In a burst only the likely ones are read,
     // so the other mail keeps to one notification.
     let few = mail.len() <= MAX_PREVIEWS;
-    // The few places go to unread mail first, and to the newest: of several
-    // codes the last one is the one that works.
+    // The few places of either kind go to unread mail first, and to the
+    // newest: of several codes the last one is the one that works.
     mail.sort_by_key(|s| (s.seen, std::cmp::Reverse(s.uid)));
     for s in mail {
-        let room = batch.with_code.len() + batch.to_read.len() < MAX_CODE_NOTIFICATIONS;
         match otp::stated_code(&s.subject) {
-            Some(code) if room => batch.with_code.push((s, code)),
-            None if room && batch.to_read.len() < MAX_PREVIEWS && (few || otp::is_likely(&s.subject)) => batch.to_read.push(s),
+            Some(code) if batch.with_code.len() < MAX_CODE_NOTIFICATIONS => batch.with_code.push((s, code)),
+            None if batch.to_read.len() < MAX_PREVIEWS && (few || otp::is_likely(&s.subject)) => batch.to_read.push(s),
             _ if !s.seen => batch.plain.push(s),
             _ => {}
         }
@@ -962,12 +961,22 @@ mod tests {
             mail(2, "Bank", "Your code is 222333"),
             mail(3, "Bank", "Your sign-in code"),
             mail(4, "Bank", "Your code is 444555"),
-            read(mail(5, "Bank", "Your code is 555666")),
+            mail(5, "Bank", "Your code is 555666"),
+            read(mail(6, "Bank", "Your code is 666777")),
         ];
         let batch = sort_batch(&new, 0);
-        assert_eq!(batch.with_code.iter().map(|(s, _)| s.uid).collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(batch.with_code.iter().map(|(s, _)| s.uid).collect::<Vec<_>>(), [2, 4, 5]);
         assert_eq!(batch.to_read.iter().map(|s| s.uid).collect::<Vec<_>>(), [3]);
         assert_eq!(batch.plain.iter().map(|s| s.uid).collect::<Vec<_>>(), [1]);
+        // Mail that only may have a code takes no place from one that has.
+        let new = [
+            mail(1, "Bank", "Your code is 111222"),
+            mail(2, "Shop", "Verify your address"),
+            mail(3, "News", "Confirm your subscription"),
+            mail(4, "Forum", "Reset your password"),
+        ];
+        let batch = sort_batch(&new, 0);
+        assert_eq!((batch.with_code.len(), batch.to_read.len(), batch.plain.len()), (1, 3, 0));
     }
 
     #[test]
