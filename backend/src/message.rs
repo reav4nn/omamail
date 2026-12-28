@@ -392,6 +392,12 @@ fn html_text(html: &str) -> String {
     let mut rest = html;
     while let Some(open) = rest.find('<') {
         let tag = &rest[open + 1..];
+        // A comment ends at "-->", whatever tags it names.
+        if let Some(end) = tag.strip_prefix("!--").and_then(|_| tag[1..].find("-->")) {
+            marked.push_str(&rest[..open]);
+            rest = &tag[1 + end + 3..];
+            continue;
+        }
         let closing = tag.starts_with('/');
         let name = &tag[usize::from(closing)..];
         let name = &name[..name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(name.len())];
@@ -677,6 +683,8 @@ JVBERi0=\r\n\
             ("one<br><br><br><br>two", "one\n\ntwo"),
             ("a &lt; b <i>and</i> c<!-- <div>no</div> --><style>div</style>", "a < b and c"),
             ("<style type=\"text/css\">p > a { color: red }</style><p>Hi</p><SCRIPT async>if (a<b) {}</SCRIPT >there", "Hi\nthere"),
+            ("<!-- <title> goes here --><p>Dear Sam</p><!-->and<!-- <style> --> all", "Dear Sam\nand all"),
+            ("<p>Hi</p><!-- <b>never</b> closed", "Hi"),
             ("<title lang=en>Mail</title>Hello<style media=print>never closed", "Hello"),
         ] {
             assert_eq!(plain_text(&html_mail(html)).trim(), text, "{html}");

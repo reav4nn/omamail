@@ -688,19 +688,26 @@ struct Batch<'a> {
 /// needs no notification, but its code may still be waited for here.
 fn sort_batch(new: &[Summary], now: u64) -> Batch<'_> {
     let fresh = |s: &Summary| u64::try_from(s.timestamp).is_ok_and(|at| now.abs_diff(at) < SEEN_CODE_SECS);
+    let mut mail: Vec<&Summary> = new.iter().filter(|s| !s.seen || fresh(s)).collect();
     let mut batch = Batch::default();
     // Any subject may hide a code. In a burst only the likely ones are read,
     // so the other mail keeps to one notification.
-    let few = new.iter().filter(|s| !s.seen || fresh(s)).count() <= MAX_PREVIEWS;
-    for s in new.iter().filter(|s| !s.seen || fresh(s)) {
+    let few = mail.len() <= MAX_PREVIEWS;
+    // The few places go to unread mail first, and to the newest: of several
+    // codes the last one is the one that works.
+    mail.sort_by_key(|s| (s.seen, std::cmp::Reverse(s.uid)));
+    for s in mail {
         let room = batch.with_code.len() + batch.to_read.len() < MAX_CODE_NOTIFICATIONS;
-        match otp::find_code(&s.subject, &[]) {
+        match otp::stated_code(&s.subject) {
             Some(code) if room => batch.with_code.push((s, code)),
             None if room && batch.to_read.len() < MAX_PREVIEWS && (few || otp::is_likely(&s.subject)) => batch.to_read.push(s),
             _ if !s.seen => batch.plain.push(s),
             _ => {}
         }
     }
+    batch.with_code.sort_by_key(|(s, _)| s.uid);
+    batch.to_read.sort_by_key(|s| s.uid);
+    batch.plain.sort_by_key(|s| s.uid);
     batch
 }
 
@@ -721,8 +728,11 @@ fn announce(mailbox: &mut Mailbox, state: &mut State, new: &[Summary]) {
     let mut found = Vec::new();
     let mut without = Vec::new();
     for s in batch.to_read {
-        let preview = previews.iter().find(|(uid, _)| *uid == s.uid);
-        match preview.and_then(|(_, raw)| message::find_code(&s.subject, raw)) {
+        let code = match previews.iter().find(|(uid, _)| *uid == s.uid) {
+            Some((_, raw)) => message::find_code(&s.subject, raw),
+            None => otp::find_code(&s.subject, &[]),
+        };
+        match code {
             Some(code) => found.push((s, code)),
             None if !s.seen => without.push(s),
             None => {}
@@ -939,6 +949,33 @@ mod tests {
         ];
         let batch = sort_batch(&many, 0);
         assert_eq!((uids(&batch.to_read), uids(&batch.plain)), (vec![3], vec![1, 2, 4]));
+    }
+
+    #[test]
+    fn in_a_burst_the_newest_unread_codes_come_first() {
+        let read = |mut m: Summary| {
+            (m.seen, m.timestamp) = (true, 0);
+            m
+        };
+        let new = [
+            mail(1, "Bank", "Your code is 111222"),
+            mail(2, "Bank", "Your code is 222333"),
+            mail(3, "Bank", "Your sign-in code"),
+            mail(4, "Bank", "Your code is 444555"),
+            read(mail(5, "Bank", "Your code is 555666")),
+        ];
+        let batch = sort_batch(&new, 0);
+        assert_eq!(batch.with_code.iter().map(|(s, _)| s.uid).collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(batch.to_read.iter().map(|s| s.uid).collect::<Vec<_>>(), [3]);
+        assert_eq!(batch.plain.iter().map(|s| s.uid).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn a_number_that_only_says_what_the_code_is_for_does_not_replace_the_text() {
+        let new = [mail(1, "Host", "Your login code for server 5512")];
+        let batch = sort_batch(&new, 0);
+        assert!(batch.with_code.is_empty());
+        assert_eq!(batch.to_read.len(), 1);
     }
 
     #[test]

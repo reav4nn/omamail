@@ -64,9 +64,12 @@ and uses about 7 MB of memory.
   arrives, for any client.
 - **Verification codes.** When a new mail carries a one-time code, in its
   subject or in its text, the notification shows it and a click copies only
-  that account’s code, even if the mail was already read on the phone.
-  Order numbers, phone numbers and coupons are not taken for codes. Clicks for removed accounts or an unknown mailbox generation do nothing. The copy is marked
-  sensitive and stays out of clipboard history.
+  that account’s code, even if you already opened the mail on the phone within
+  the last five minutes. Order numbers, phone numbers and coupons are normally
+  not taken for codes. When more than three mails arrive at once, the text is
+  read only where the subject is about signing in. Clicks for removed accounts
+  or an unknown mailbox generation do nothing. The copy is marked sensitive
+  and stays out of clipboard history.
 - **Unread in the bar.** An optional bar widget shows the total unread count
   across your saved accounts, with one line per account in its tooltip.
   A click opens Omamail. It reads a small file the watch service keeps up to

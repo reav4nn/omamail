@@ -18,11 +18,11 @@ const LONGEST_CHUNK: usize = 1_000;
 /// The code in a mail: `bodies` are the same text in its different forms
 /// (plain, HTML), any of which may be the one that shows it.
 pub fn find_code(subject: &str, bodies: &[&str]) -> Option<String> {
-    let title = Text::read(subject, SUBJECT_CHARS);
-    let about = title.is_about_signing_in();
+    let title = Text::read(subject, SUBJECT_CHARS, false);
+    let (about, sold) = (title.is_about_signing_in(), title.words.iter().any(Word::is_trade));
     let mut best = title.best_code(true);
     for body in bodies {
-        let found = Text::read(body, BODY_CHARS).best_code(about);
+        let found = Text::read(body, BODY_CHARS, sold).best_code(about);
         if found.as_ref().map(|(score, _)| *score) > best.as_ref().map(|(score, _)| *score) {
             best = found;
         }
@@ -30,10 +30,23 @@ pub fn find_code(subject: &str, bodies: &[&str]) -> Option<String> {
     best.map(|(_, code)| code)
 }
 
+/// The code a subject states outright ("482913 is your code"), so that the
+/// body need not be waited for. Another number in it may only say what the
+/// code is for ("Your login code for server 5512").
+pub fn stated_code(subject: &str) -> Option<String> {
+    let title = Text::read(subject, SUBJECT_CHARS, false);
+    let code = title.best_code(true)?.1;
+    let stated = |c: &Candidate| {
+        let label = |i: Option<&Word>| i.is_some_and(|w| matches!(w.kind, Kind::Code(_)));
+        title.is_stated(c) || label(c.from.checked_sub(1).map(|i| &title.words[i])) || title.words[c.to + 1..].iter().take(5).any(|w| label(Some(w)))
+    };
+    title.candidates().iter().any(|c| c.code == code && stated(c)).then_some(code)
+}
+
 /// Whether a subject alone reads like a verification mail. Its body is worth
 /// reading before those of other mail that came at the same time.
 pub fn is_likely(subject: &str) -> bool {
-    Text::read(subject, SUBJECT_CHARS).is_about_signing_in()
+    Text::read(subject, SUBJECT_CHARS, false).is_about_signing_in()
 }
 
 struct Word {
@@ -60,6 +73,8 @@ enum Kind {
     Points,
     /// Names another kind of number: "order", "phone", "invoice".
     Other,
+    /// Another kind of code: "promo code", "Produktcode".
+    OtherCode,
     Plain,
 }
 
@@ -105,6 +120,8 @@ pub fn plain_char(c: char) -> char {
         '\u{6f0}'..='\u{6f9}' => digit(0x6f0),
         '\u{966}'..='\u{96f}' => digit(0x966),
         '\u{9e6}'..='\u{9ef}' => digit(0x9e6),
+        // The Chinese comma parts a number from the next one.
+        '\u{ff0c}' => '、',
         '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
         '\u{2010}'..='\u{2012}' => '-',
         _ => c,
@@ -143,16 +160,22 @@ fn fold(text: &str) -> String {
 }
 
 impl Text {
-    fn read(text: &str, limit: usize) -> Text {
+    /// sold: the subject is about an order or a sale.
+    fn read(text: &str, limit: usize, sold: bool) -> Text {
         let mut words = Vec::new();
         let chars: Vec<char> = text.chars().filter(|c| !is_invisible(*c)).take(limit).map(plain_char).collect();
         for (line, chars) in chars.split(|c| matches!(c, '\n' | '\r')).enumerate() {
+            // Quoted: an earlier mail, with an earlier code. ">>>482913<<<" is
+            // only decorated.
+            if chars.first() == Some(&'>') && !chars.contains(&'<') {
+                continue;
+            }
             for chunk in chars.split(|c| c.is_whitespace()).filter(|c| !c.is_empty()) {
                 split_chunk(chunk, line, &mut words);
             }
         }
         let mut text = Text { words };
-        text.name_words();
+        text.name_words(sold);
         text
     }
 }
@@ -172,9 +195,13 @@ fn cut(chunk: &[char]) -> Option<(usize, usize)> {
         let digits = |part: &[char]| part.iter().any(char::is_ascii_digit);
         match c {
             ':' => !(left[i - 1].is_ascii_digit() && right.first().is_some_and(char::is_ascii_digit)),
-            '(' | ')' | '[' | ']' | '=' | '|' | '"' | '“' | '”' | '«' | '»' | '!' | '?' | '、' | '。' | '「' | '」' | '—' | '–' | '•' => true,
-            // "482913，请勿", "482913.Do not share".
-            ',' | '.' | ';' => right.first().is_some_and(|next| is_unspaced(*next) || (left[i - 1].is_ascii_digit() && next.is_uppercase())),
+            '(' | ')' | '[' | ']' | '=' | '|' | '"' | '“' | '”' | '«' | '»' | '!' | '?' | '、' | '。' | '「' | '」' | '【' | '】' | '—' | '–' | '•' => true,
+            // "482913.Do not share", "482913,valid for".
+            ',' | '.' | ';' => right.first().is_some_and(|next| {
+                // "482913,5分钟内有效": what follows counts something.
+                let counted = c == ',' && left.len() >= 4 && right.iter().find(|c| !c.is_ascii_digit()).is_some_and(|c| is_unspaced(*c));
+                is_unspaced(*next) || counted || (left[i - 1].is_ascii_digit() && (next.is_uppercase() || (c == ',' && next.is_alphabetic())))
+            }),
             '-' => {
                 let next = right.split(|c| *c == '-').next().unwrap_or(right);
                 let one_kind = next.iter().all(char::is_ascii_digit) || next.iter().all(|c| !c.is_ascii_digit());
@@ -227,109 +254,159 @@ fn push_word(chunk: &[char], line: usize, words: &mut Vec<Word>) {
 // ---- what the words mean -------------------------------------------------
 
 /// Words that mean nothing but a one-time code.
-const SURE: &[&str] = &["otp", "pin", "passcode", "passcodes", "tan", "mtan"];
-/// Beginnings of "code" in other scripts, whatever ending follows.
-const CODE_STARTS: &[&str] = &["код", "κωδικ", "קוד", "الرمز", "رمز", "کد", "კოდ", "कोड", "কোড"];
-/// Written without spaces, so found anywhere in a run.
-const CODE_INSIDE: &[&str] = &[
-    "验证码", "驗證碼", "校验码", "校驗碼", "认证码", "認證碼", "动态码", "確認碼", "コード", "確認番号", "認証番号", "暗証番号", "인증번호", "인증코드", "코드", "확인번호", "รหัส",
+const SURE: &[&str] = &["otp", "pin", "passcode", "passcodes", "mtan"];
+/// The same, written without spaces, so found anywhere in a run.
+const SURE_INSIDE: &[&str] = &[
+    "验证码", "驗證碼", "校验码", "校驗碼", "认证码", "認證碼", "动态码", "動態碼", "确认码", "確認碼", "安全码", "安全碼", "验证代码", "安全代码", "登录码", "登入碼", "短信码",
+    "动态密码", "動態密碼", "一次性密码", "一次性密碼", "確認番号", "認証番号", "暗証番号", "ワンタイムパス", "인증번호", "확인번호", "보안번호", "일회용비밀번호",
 ];
-const CODE_ENDS: &[&str] = &["code", "codes", "kode", "koden", "kod", "koodi"];
+/// "Code" of any kind there. The word right before it, or after it in Thai,
+/// tells which.
+const CODE_INSIDE: &[&str] = &["コード", "코드", "รหัส"];
+const SIGN_IN_INSIDE: &[&str] = &[
+    "登录", "登入", "登錄", "验证", "驗證", "認証", "確認", "セキュリティ", "ログイン", "サインイン", "ワンタイム", "本人", "パス", "로그인", "인증", "확인", "보안", "일회용", "ยืนยัน", "ความปลอดภัย",
+    "เข้าสู่ระบบ",
+];
+const TRADE_INSIDE: &[&str] = &[
+    "商品", "製品", "クーポン", "割引", "注文", "プロモ", "プロモーション", "郵便", "予約", "招待", "キャンペーン", "ギフト", "紹介", "订单", "优惠", "상품", "제품", "쿠폰", "할인", "주문",
+    "우편", "예약", "초대", "프로모션", "배송", "สินค้า", "ส่วนลด", "คูปอง", "ไปรษณีย์", "คำสั่งซื้อ",
+];
+/// Beginnings of "code" in other scripts, whatever ending follows.
+const CODE_STARTS: &[&str] = &["код", "κωδικ", "קוד", "الرمز", "رمز", "كود", "کد", "کوڈ", "კოდ", "կոդ", "कोड", "কোড"];
+const CODE_ENDS: &[&str] = &["code", "codes", "kode", "koden", "kod", "koodi", "kood"];
 /// Words that end like "code" and are something else.
 const NOT_CODES: &[&str] = &[
-    "barcode", "qrcode", "postcode", "zipcode", "unicode", "promocode", "gutscheincode", "rabattcode", "aktionscode", "barkod", "karekod", "promokod",
-    "opencode", "vscode", "xcode", "leetcode", "bytecode", "encode", "decode", "geocode", "subcode", "nocode", "lowcode", "claudecode",
+    "unicode", "opencode", "vscode", "xcode", "leetcode", "bytecode", "encode", "decode", "geocode", "subcode", "nocode", "lowcode", "claudecode", "adgangskode", "adgangskoden",
+];
+/// What such a word begins with when it is a code to sign in with:
+/// "Bestätigungscode", "vahvistuskoodi", "engangskode".
+const SIGN_IN_HEADS: &[&str] = &[
+    "verif", "bestatig", "sicherheit", "zugang", "zugriff", "anmeld", "einmal", "login", "signin", "sms", "vahvist", "kirjaut", "turva", "kertakay", "toegang", "beveilig", "bevestig",
+    "inlog", "innlog", "aktiv", "activat", "engang", "sakerhet", "sikkerhe", "bekraft", "bekreft", "godkend", "auth", "autent", "freischalt", "pruf", "kinnitus", "ellenorz", "mail",
+];
+/// And when it is another code: "Kortingscode", "Produktcode", "postnummer".
+const OTHER_HEADS: &[&str] = &[
+    "korting", "rabat", "alennus", "vorteil", "produ", "track", "kunde", "klant", "client", "artikel", "article", "aktion", "actie", "kampan", "kampagn", "sporing", "sendung", "paket",
+    "geschenk", "cadeau", "gave", "vare", "vara", "tilbud", "erbjud", "buchung", "reservier", "boeking", "einladung", "uitnod", "fehler", "fejl", "virhe", "farb", "color", "colour",
+    "quell", "source", "lander", "land", "post", "zip", "bar", "qr", "kare", "strich", "strek", "mitglied", "medlem", "spar", "willkommen", "welkom", "empfehl", "freund", "zakaz",
 ];
 /// Next to "code", before or after it, these make it another kind of code.
 const OTHER_CODES: &[&str] = &[
-    "promo", "promotional", "promotion", "discount", "coupon", "voucher", "gift", "referral", "invite", "invitation", "zip", "postal", "post", "area",
-    "country", "dial", "dialling", "dialing", "error", "status", "source", "qr", "bar", "order", "booking", "reservation", "tracking", "product", "item",
+    "promo", "promotional", "promotion", "discount", "coupon", "voucher", "gift", "referral", "invite", "invitation", "zip", "postal", "post", "area", "welcome", "reward", "rewards",
+    "loyalty", "bonus", "country", "dial", "dialling", "dialing", "error", "status", "source", "qr", "bar", "order", "booking", "reservation", "tracking", "product", "item", "customer",
+    "client", "member", "membership", "store", "shop", "class", "meeting", "event", "team", "company", "model", "serial", "color", "colour",
     "dress", "vat", "tax", "swift", "bic", "iban", "sort", "branch", "open", "studio", "vs", "claude", "roo", "kilo", "review", "reviews", "reviewer",
     "owner", "owners", "base", "quality", "execution", "snippet", "editor", "conduct", "backup", "yedek", "ehtiyat", "kampanya", "indirim", "endirim", "kupon",
-    "hediye", "hediyye", "davet", "devet", "posta", "poct", "hata", "xeta", "sehv", "sifaris", "siparis", "urun", "mehsul", "referans", "промо", "ошибки", "почтовый",
-    "резервный", "резервные",
+    "hediye", "hediyye", "davet", "devet", "posta", "poct", "hata", "xeta", "sehv", "sifaris", "siparis", "urun", "mehsul", "referans", "abone", "musteri", "takip", "izleme", "vergi",
+    "descuento", "reduction", "sconto", "desconto", "cupom", "cupon", "fiscale", "fiscal", "postale", "pocztowy", "rabatowy", "промо", "ошибки", "почтовый", "поштовий", "индекс",
+    "резервный", "резервные", "товара", "товару", "скидки", "знижки", "المنتج", "الخصم", "الطلب", "خصم",
 ];
 const SIGN_IN_STARTS: &[&str] = &[
     "verif", "confirm", "authent", "authoriz", "authoris", "identi", "secur", "login", "logon", "signin", "signup", "2fa", "mfa", "activat", "dogrula", "onay",
     "tesdiq", "giris", "guvenlik", "tehlukesizlik", "aktivasyon", "aktivles", "qeydiyyat", "kayit", "вход", "войти", "подтвер", "безопас", "провер", "авториз",
-    "регистрац", "bestatig", "anmeld", "sicherheit", "connexion", "conexion", "acces", "bekraft", "inlogg", "innlogg", "uwierzyt", "logowan", "weryfik", "bezpiecz",
-    "potvrz", "overen", "registr", "recover", "reset", "one-time", "onetime",
+    "регистрац", "вхід", "підтвер", "перевір", "автентиф", "bestatig", "anmeld", "sicherheit", "connexion", "connecter", "conexion", "acces", "acceder", "bekraft", "inlogg", "innlogg", "uwierzyt", "logowan",
+    "weryfik", "bezpiecz", "potvrz", "potvrd", "overen", "overov", "ellenorz", "hitelesit", "megerosit", "registr", "recover", "reset", "one-time", "onetime", "التحقق", "تأكيد", "الدخول",
+    "الأمان", "تایید", "ورود", "सत्यापन", "लॉगिन",
 ];
 const POINTS: &[&str] = &[
-    "your", "this", "following", "below", "enter", "use", "using", "one", "single", "temporary", "unique", "digit", "here", "bu", "asagidaki", "asagidaki", "sizin",
+    "your", "this", "following", "below", "enter", "use", "using", "one", "single", "temporary", "unique", "digit", "here", "bu", "asagidaki", "sizin",
     "istifade", "kullan", "kullanin", "tek", "birdefelik", "reqemli", "haneli", "basamakli", "ваш", "вашу", "этот", "следующий", "используйте", "введите",
-    "одноразовый", "ihr", "ihren", "dein", "deinen", "votre", "tu", "su", "il", "tuo", "seu", "twoj", "je", "din", "uw", "kodunuz", "kodun", "kodunuzu",
+    "одноразовый", "одноразовий", "ihr", "ihren", "dein", "deinen", "votre", "tu", "su", "il", "tuo", "seu", "twoj", "je", "din", "uw", "vas", "kodunuz", "kodun", "kodunuzu",
+    "inserisci", "digita", "usa", "introduce", "introduzca", "ingresa", "ingrese", "utiliza", "utilice", "saisissez", "entrez", "utilisez", "digite", "insira", "wpisz", "uzyj", "voer",
+    "gebruik", "indtast", "ange", "zadejte",
 ];
 /// Names of other numbers, right before one.
 const OTHER_NUMBERS: &[&str] = &[
-    "order", "orders", "ticket", "case", "invoice", "receipt", "ref", "reference", "issue", "tel", "phone", "mobile", "fax", "account", "id", "no", "nr", "number", "build",
-    "version", "port", "ip", "since", "card", "ending", "transaction", "payment", "booking", "reservation", "tracking", "sifaris", "siparis", "faktura", "fatura", "telefon",
-    "hesab", "hesap", "nomre", "nomresi", "numara", "numarasi", "bilet", "muraciet", "заказ", "заказа", "счет", "номер", "телефон", "bestellung", "commande", "pedido", "ca", "ny",
-    "box", "suite", "room", "street", "floor", "cve", "rfc", "commit", "wa",
+    "order", "orders", "ticket", "case", "invoice", "receipt", "ref", "reference", "issue", "tel", "phone", "mobile", "fax", "account", "acc", "acct", "id", "no", "nr", "number", "numero",
+    "build", "version", "port", "ip", "since", "card", "ending", "transaction", "payment", "booking", "reservation", "tracking", "sifaris", "siparis", "faktura", "fatura", "telefon",
+    "hesab", "hesap", "nomre", "nomresi", "numara", "numarasi", "bilet", "muraciet", "kart", "karta", "заказ", "заказа", "счет", "номер", "телефон", "bestellung", "commande", "pedido", "ca",
+    "ny", "box", "suite", "room", "street", "floor", "cve", "rfc", "commit", "wa", "rs", "inr", "usd", "eur", "azn", "gbp", "rub", "try", "pln", "total", "amount", "№", "#",
 ];
 /// What a number counts, right after it.
 const UNITS: &[&str] = &[
     "minutes", "minute", "mins", "min", "hours", "hour", "hrs", "days", "day", "seconds", "sec", "ms", "px", "items", "users", "people", "points", "times", "views", "km",
     "kg", "mb", "gb", "kb", "usd", "eur", "azn", "manat", "tl", "try", "rub", "deqiqe", "saat", "gun", "dakika", "минут", "часов", "дней", "street", "avenue", "ave", "road",
 ];
+/// "The code is": what follows is the code.
+const IS: &[&str] = &["is", "are", "lautet", "ist", "est", "es", "e", "jest", "ar", "er", "este", "это"];
 
 /// Mail about buying or saving: its codes are for the checkout, its numbers
 /// are orders.
 const TRADE_STARTS: &[&str] = &[
     "order", "purchas", "shipp", "deliver", "invoice", "receipt", "booking", "reserv", "promo", "discount", "coupon", "voucher", "sale", "save", "saving", "offer", "deal",
     "checkout", "redeem", "sifaris", "siparis", "rezerv", "faktur", "fatura", "endirim", "indirim", "kampan", "kupon", "firsat", "teklif", "odenis", "заказ", "скидк", "промо",
-    "купон", "rabatt", "gutschein", "bestell", "commande", "remise", "pedido", "descuento", "sconto",
+    "купон", "товар", "замовлен", "знижк", "rabat", "gutschein", "bestell", "commande", "remise", "pedido", "descuento", "desconto", "sconto", "ordine", "prodott", "produkt", "produit",
+    "producto", "produto", "zamowien", "zakup", "korting", "alennus", "طلب", "منتج", "خصم",
+];
+/// Around letters that may be a word, these too say that it is a coupon.
+const SALE_WORDS: &[&str] = &["off", "welcome", "shop", "shopping", "gift", "free", "store", "willkommen", "bienvenue", "bienvenido", "benvenuto", "hediye", "hediyye", "xos", "hosgeldin", "подарок"];
+
+/// A password that is good for one time is a code by another name.
+const PASSWORDS: &[&str] = &[
+    "password", "passwort", "kennwort", "sifre", "parol", "парол", "contrasena", "passe", "senha", "haslo", "hasla", "wachtwoord", "losenord", "passord", "salasana", "jelszo", "heslo",
+    "المرور", "비밀번호",
+];
+const ONCE: &[&str] = &[
+    "one-time", "onetime", "single-use", "temporary", "birdefelik", "kullanimlik", "одноразов", "временн", "einmal", "usage", "uso", "unico", "unica", "jednorazow", "jednoraz", "eenmalig",
+    "engang", "monouso", "temporane", "provisoire", "tymczasow", "kertakay", "egyszer", "لمرة", "일회용",
 ];
 
 /// "kod", "kodu", "kodunuzu", "kode", but not "kodak" or "kodlama".
 fn is_kod(fold: &str) -> bool {
     fold.strip_prefix("kod").is_some_and(|end| {
-        ["", "u", "un", "unu", "unuz", "unuzu", "unuzun", "unuzdur", "unuzla", "um", "a", "e", "en", "em", "y", "la", "ini", "ni", "lar", "lari", "ov", "as", "s", "dur"].contains(&end)
+        [
+            "", "u", "un", "unu", "unuz", "unuzu", "unuzun", "unuzdur", "unuzla", "um", "a", "e", "en", "em", "y", "la", "ini", "ni", "lar", "lari", "ov", "as", "s", "dur", "i", "ingiz", "ja", "od", "odat",
+        ]
+        .contains(&end)
     })
 }
 
-fn is_code_word(fold: &str) -> bool {
+fn begins(fold: &str, list: &[&str]) -> bool {
+    list.iter().any(|s| fold.starts_with(s))
+}
+
+/// What a word on its own says about being "code".
+fn code_word(fold: &str) -> Option<Kind> {
     // "r/ClaudeCode", "example.code" are names.
     if fold.contains(['/', '.', '@', '_']) {
-        return false;
+        return None;
     }
-    is_kod(fold)
+    if SURE_INSIDE.iter().any(|s| fold.contains(s)) {
+        return Some(Kind::Code(Sense::SignIn));
+    }
+    if let Some((at, word)) = CODE_INSIDE.iter().find_map(|s| fold.rfind(s).map(|at| (at, s))) {
+        let (left, right) = (&fold[..at], &fold[at + word.len()..]);
+        let beside = |list: &[&str]| list.iter().any(|s| left.ends_with(s) || right.starts_with(s));
+        return Some(match () {
+            _ if beside(TRADE_INSIDE) => Kind::OtherCode,
+            _ if beside(SIGN_IN_INSIDE) || SIGN_IN_INSIDE.iter().any(|s| fold.contains(s)) => Kind::Code(Sense::SignIn),
+            _ => Kind::Code(Sense::Bare),
+        });
+    }
+    if is_kod(fold)
         || matches!(fold, "cod" | "codul" | "codigo" | "codigos" | "codice" | "codici")
         || CODE_STARTS.iter().any(|s| fold.starts_with(s) && fold.chars().count() <= s.chars().count() + 5)
-        || CODE_INSIDE.iter().any(|s| fold.contains(s))
-        || (CODE_ENDS.iter().any(|s| fold.ends_with(s)) && !NOT_CODES.contains(&fold))
+    {
+        return Some(Kind::Code(Sense::Bare));
+    }
+    let head = CODE_ENDS.iter().find_map(|s| fold.strip_suffix(s))?;
+    Some(match () {
+        _ if NOT_CODES.contains(&fold) => Kind::OtherCode,
+        _ if head.is_empty() => Kind::Code(Sense::Bare),
+        _ if begins(head, SIGN_IN_HEADS) => Kind::Code(Sense::SignIn),
+        _ if begins(head, OTHER_HEADS) || begins(head, TRADE_STARTS) => Kind::OtherCode,
+        _ => Kind::Code(Sense::Bare),
+    })
 }
 
 impl Text {
-    fn name_words(&mut self) {
+    fn name_words(&mut self, sold: bool) {
         for i in 0..self.words.len() {
-            let fold = self.words[i].fold.as_str();
-            let is = |j: usize, list: &[&str]| self.words.get(j).is_some_and(|w| list.contains(&w.fold.as_str()));
-            let near = |j: usize| self.words.get(j).is_some_and(|w| w.line == self.words[i].line);
-            self.words[i].kind = if SURE.contains(&fold) {
-                Kind::Code(Sense::SignIn)
-            } else if is_code_word(fold) {
-                let other = (i > 0 && near(i - 1) && !self.words[i - 1].ends && is(i - 1, OTHER_CODES))
-                    || (near(i + 1) && !self.words[i].ends && self.words[i].after.is_none() && is(i + 1, OTHER_CODES))
-                    || (is(i + 1, &["of"]) && is(i + 2, &["conduct"]));
-                if other { Kind::Other } else { Kind::Code(Sense::Bare) }
-            } else if SIGN_IN_STARTS.iter().any(|s| fold.starts_with(s))
-                || (matches!(fold, "sign" | "signing" | "log" | "logging" | "logged") && is(i + 1, &["in", "into", "on", "up"]))
-            {
-                Kind::SignIn
-            } else if POINTS.contains(&fold) {
-                Kind::Points
-            } else if OTHER_NUMBERS.contains(&fold) {
-                Kind::Other
-            } else {
-                Kind::Plain
-            };
-        }
-        // "One-time password", "birdəfəlik şifrə", "одноразовый пароль".
-        for i in 1..self.words.len() {
-            let once = |fold: &str| matches!(fold, "time" | "single-use" | "temporary" | "birdefelik" | "kullanimlik" | "одноразовый" | "einmal");
-            if once(&self.words[i - 1].fold) && ["password", "sifre", "парол", "passwort"].iter().any(|s| self.words[i].fold.starts_with(s)) {
-                self.words[i].kind = Kind::Code(Sense::SignIn);
+            self.words[i].kind = self.name(i, sold);
+            // "no.", "ref." end no sentence.
+            let w = &mut self.words[i];
+            if w.kind == Kind::Other && w.after == Some('.') && w.fold.chars().count() <= 4 {
+                w.ends = false;
             }
         }
         for i in 0..self.words.len() {
@@ -339,17 +416,74 @@ impl Text {
         }
     }
 
+    fn name(&self, i: usize, sold: bool) -> Kind {
+        let word = &self.words[i];
+        let fold = word.fold.as_str();
+        // The words next to it in the same sentence.
+        let left = i.checked_sub(1).map(|j| &self.words[j]).filter(|w| w.line == word.line && !w.ends);
+        let right = |n: usize| self.words.get(i + n).filter(|w| w.line == word.line && self.words[i..i + n].iter().all(|w| !w.ends && w.after.is_none()));
+        let signs = |w: Option<&Word>| w.is_some_and(|w| begins(&w.fold, SIGN_IN_STARTS));
+
+        // The passcode of a video call comes with its number.
+        let call = || self.words[i.saturating_sub(12)..i].iter().any(|w| ["meeting", "webinar", "conference", "gorus"].contains(&w.fold.as_str()));
+        if matches!(fold, "passcode" | "pin") && call() {
+            return Kind::OtherCode;
+        }
+        if SURE.contains(&fold) || matches!(word.text.as_str(), "TAN" | "TANs" | "mTAN") {
+            return Kind::Code(Sense::SignIn);
+        }
+        if let Some(kind) = code_word(fold) {
+            if kind != Kind::Code(Sense::Bare) {
+                return kind;
+            }
+            // "código de descuento", "code de la commande".
+            let of = (1..4).take_while(|n| right(*n).is_some_and(|w| matches!(w.fold.as_str(), "de" | "di" | "da" | "do" | "du" | "del" | "della" | "la" | "of"))).count();
+            let trade = |w: &Word| (of > 0 || !fold.starts_with("code")) && begins(&w.fold, TRADE_STARTS);
+            let other = left.is_some_and(|w| OTHER_CODES.contains(&w.fold.as_str()) || begins(&w.fold, &["rabat", "kampan", "promo"]))
+                || right(of + 1).is_some_and(|w| OTHER_CODES.contains(&w.fold.as_str()) || trade(w))
+                // On a receipt it is the bank's, or the booking's.
+                || left.is_some_and(|w| begins(&w.fold, &["approv"]) || (sold && begins(&w.fold, &["confirm", "authoriz", "authoris", "auth"])));
+            return if other { Kind::OtherCode } else { kind };
+        }
+        // "One-time password", "birdəfəlik şifrə", "contraseña de un solo uso".
+        if PASSWORDS.iter().any(|s| fold.contains(s)) {
+            let once = |j: usize| {
+                let w = &self.words[j];
+                begins(&w.fold, ONCE) || (w.fold == "time" && j > 0 && self.words[j - 1].fold == "one")
+            };
+            let near = i.saturating_sub(4)..(i + 5).min(self.words.len());
+            if near.into_iter().any(|j| self.words[j].line == word.line && once(j)) {
+                return Kind::Code(Sense::SignIn);
+            }
+        }
+        // "Verification number", "security token", "인증 번호", "mã xác minh".
+        let number = matches!(fold, "number" | "numero" | "nummer" | "номер" | "token") && left.is_some_and(|w| begins(&w.fold, &["verif", "secur", "authent", "login", "провер"]));
+        let spaced = fold.starts_with("번호") && left.is_some_and(|w| SIGN_IN_INSIDE.iter().any(|s| w.fold.ends_with(s)));
+        if number || spaced || (fold == "ma" && right(1).is_some_and(|w| w.fold == "xac")) {
+            return Kind::Code(Sense::SignIn);
+        }
+        let in_or_up = self.words.get(i + 1).is_some_and(|w| matches!(w.fold.as_str(), "in" | "into" | "on" | "up"));
+        match () {
+            _ if signs(Some(word)) || (matches!(fold, "sign" | "signing" | "log" | "logging" | "logged") && in_or_up) => Kind::SignIn,
+            _ if SIGN_IN_INSIDE.iter().any(|s| fold.contains(s)) => Kind::SignIn,
+            _ if POINTS.contains(&fold) => Kind::Points,
+            _ if OTHER_NUMBERS.contains(&fold) || (fold.ends_with("nummer") && fold.len() > 6) => Kind::Other,
+            _ => Kind::Plain,
+        }
+    }
+
     /// What the words next to "code" make of it: "your code", "verification
     /// code", "code to sign in".
     fn sense(&self, i: usize) -> Sense {
         let line = self.words[i].line;
         let around = &self.words[i.saturating_sub(4)..(i + 5).min(self.words.len())];
+        // "The code above": it stands on its own there.
+        let shown = self.words[i + 1..].first().is_some_and(|w| w.line == line && matches!(w.fold.as_str(), "above" | "below"));
         let has = |kind: Kind| around.iter().any(|w| w.line.abs_diff(line) <= 1 && w.kind == kind);
-        // "Bestätigungscode", "vahvistuskoodi", "驗證碼": all in one word.
-        let compound = self.words[i].fold.chars().count() > 9 || CODE_INSIDE.iter().any(|s| self.words[i].fold.contains(s));
         match () {
-            _ if compound || has(Kind::SignIn) => Sense::SignIn,
-            _ if has(Kind::Points) => Sense::Yours,
+            _ if has(Kind::SignIn) => Sense::SignIn,
+            // "Kodunuz" is "your code" in one word.
+            _ if shown || has(Kind::Points) || begins(&self.words[i].fold, &["kodunuz", "kodingiz"]) => Sense::Yours,
             _ => Sense::Bare,
         }
     }
@@ -367,7 +501,7 @@ impl Text {
 impl Word {
     /// Names of shops ("booking.com") say nothing.
     fn is_trade(&self) -> bool {
-        !self.text.contains('.') && TRADE_STARTS.iter().any(|s| self.fold.starts_with(s))
+        !self.text.contains('.') && (begins(&self.fold, TRADE_STARTS) || TRADE_INSIDE.iter().any(|s| self.fold.contains(s)))
     }
 }
 
@@ -382,6 +516,18 @@ fn is_code_number(digits: &str) -> bool {
     (4..=8).contains(&digits.len()) && !(digits.len() == 4 && matches!(&digits[..2], "19" | "20"))
 }
 
+/// "482913-dir", "482913'tür": a number with a grammatical ending.
+fn without_ending(text: &str) -> &str {
+    match text.rfind(['-', '\'', '’']) {
+        Some(at) if text[..at].contains(|c: char| c.is_ascii_digit()) && !text[..at].contains(char::is_lowercase) => {
+            let ending = text[at..].trim_start_matches(['-', '\'', '’']);
+            let small = ending.chars().all(|c| c.is_lowercase() && !c.is_ascii_digit()) && (1..=5).contains(&ending.chars().count());
+            if small { &text[..at] } else { text }
+        }
+        _ => text,
+    }
+}
+
 /// What a token with letters could be, if anything.
 fn letters_shape(text: &str) -> Option<Shape> {
     let compact = text.replacen('-', "", 1);
@@ -392,8 +538,16 @@ fn letters_shape(text: &str) -> Option<Shape> {
         return None;
     }
     let word = !compact.contains(|c: char| c.is_ascii_digit()) && compact.contains(['A', 'E', 'I', 'O', 'U']);
-    // "reader07", "SAVE20", "abcd1x": how names and coupons are made.
-    let named = (digits > 0 && text.trim_end_matches(|c: char| c.is_ascii_digit()).bytes().all(|b| b.is_ascii_alphabetic())) || (capitals == 0 && digits == 1);
+    // "reader07", "SAVE20", "YAY2026X", "NIM-8312", "abcd1x", "7bec656": how
+    // names, coupons, tickets and commits are made. "KQPM72" is no word with a
+    // number.
+    let stem = text.trim_end_matches(|c: char| c.is_ascii_digit());
+    let letters = stem.trim_end_matches('-');
+    let spoken = letters.len() < 4 || letters.to_ascii_uppercase().contains(['A', 'E', 'I', 'O', 'U', 'Y']);
+    let hash = compact.len() >= 7 && capitals == 0 && compact.bytes().all(|b| b.is_ascii_hexdigit());
+    let year = compact.as_bytes().windows(4).any(|w| w[..2] == *b"20" && matches!(w[2], b'2' | b'3') && w[3].is_ascii_digit());
+    let word_and_number = digits > 0 && spoken && letters.bytes().all(|b| b.is_ascii_alphabetic());
+    let named = word_and_number || year || hash || (capitals == 0 && digits == 1);
     match (digits, capitals, small) {
         _ if named => Some(Shape::Doubtful),
         (0, _, 0) if !word => Some(Shape::Mixed),
@@ -409,6 +563,12 @@ impl Text {
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.words.len() {
+            // Rows of single digits longer than any code: a scale, a table.
+            let row = self.row(i);
+            if row > 8 {
+                i += row;
+                continue;
+            }
             let found = self.spread(i).or_else(|| self.grouped(i)).or_else(|| self.single(i));
             i = found.as_ref().map_or(i, |c| c.to) + 1;
             out.extend(found);
@@ -416,9 +576,9 @@ impl Text {
         out
     }
 
-    /// "4 8 3 9 2 0": a cell or a line for each character. Characters that
-    /// count up are a scale to rate something on.
-    fn spread(&self, from: usize) -> Option<Candidate> {
+    /// How many single characters stand in a row here, a cell or a line for
+    /// each: "4 8 3 9 2 0".
+    fn row(&self, from: usize) -> usize {
         let one = |w: &Word| w.text.len() == 1 && (w.text.as_bytes()[0].is_ascii_digit() || w.text.as_bytes()[0].is_ascii_uppercase());
         let words = &self.words[from..];
         // All on one line, or each on its own.
@@ -427,19 +587,23 @@ impl Text {
             let step = w.line - words[i.saturating_sub(1)].line;
             one(w) && (*i == 0 || if in_line { step == 0 } else { (1..=2).contains(&step) })
         };
-        let run: Vec<&Word> = words.iter().enumerate().take_while(follows).map(|(_, w)| w).take(11).collect();
-        let code: String = run.iter().map(|w| w.text.as_str()).collect();
+        words.iter().enumerate().take_while(follows).count()
+    }
+
+    /// Characters that count up or down are a scale to rate something on.
+    fn spread(&self, from: usize) -> Option<Candidate> {
+        let code: String = self.words[from..from + self.row(from)].iter().map(|w| w.text.as_str()).collect();
         let digits = code.bytes().filter(u8::is_ascii_digit).count();
-        let scale = code.as_bytes().windows(2).all(|d| d[1] == d[0] + 1);
-        if !(4..=8).contains(&code.len()) || digits * 2 < code.len() || scale {
+        let steps = |by: i16| code.as_bytes().windows(2).all(|d| i16::from(d[1]) - i16::from(d[0]) == by);
+        if !(4..=8).contains(&code.len()) || digits == 0 || steps(1) || steps(-1) {
             return None;
         }
         let shape = if digits == code.len() { Shape::Digits } else { Shape::Mixed };
         Some(Candidate { from, to: from + code.len() - 1, code, shape })
     }
 
-    /// "482 913", "1234 5678": two groups of the same size. More numbers in a
-    /// row are a phone or a card.
+    /// "482 913", "1234 5678": two groups of the same size, or "code: 48 29 13".
+    /// More numbers in a row are a phone or a card.
     fn grouped(&self, from: usize) -> Option<Candidate> {
         let first = &self.words[from];
         let number = |w: &&Word| w.line == first.line && all_digits(&w.text);
@@ -448,13 +612,17 @@ impl Text {
         }
         let run: Vec<&Word> = self.words[from..].iter().take_while(number).take(4).collect();
         let (a, b) = (run.first()?, run.get(1)?);
+        let introduced = from > 0 && self.words[from - 1].after == Some(':');
+        if introduced && run.len() == 3 && run.iter().all(|w| w.text.len() == 2) {
+            return Some(Candidate { from, to: from + 2, code: run.iter().map(|w| w.text.as_str()).collect(), shape: Shape::Digits });
+        }
         let fits = a.text.len() == b.text.len() && (3..=4).contains(&a.text.len()) && a.after.is_none() && b.before.is_none();
         let more = run.len() == 4 || run.get(2).is_some_and(|c| c.text.len() == b.text.len() && b.after.is_none());
         (fits && !more).then(|| Candidate { from, to: from + 1, code: format!("{}{}", a.text, b.text), shape: Shape::Digits })
     }
 
     fn single(&self, from: usize) -> Option<Candidate> {
-        let text = self.words[from].text.as_str();
+        let text = without_ending(&self.words[from].text);
         // "G-482913": the letter is on the page already.
         let digits = text.strip_prefix("G-").or(text.strip_prefix("FB-")).filter(|t| all_digits(t)).unwrap_or(text);
         let halves = digits.split_once('-').filter(|(a, b)| all_digits(a) && all_digits(b) && a.len() == b.len() && (3..=4).contains(&a.len()));
@@ -471,54 +639,115 @@ impl Text {
 
 // ---- judging -------------------------------------------------------------
 
+/// How sure a candidate is, and the word for "code" that made it one.
+struct Verdict {
+    score: i32,
+    /// None: only the kind of mail did.
+    label: Option<usize>,
+    /// Right behind that word, or stated by the sentence.
+    direct: bool,
+}
+
 impl Text {
     /// The code this text gives, with how sure that is.
     fn best_code(&self, about_signing_in: bool) -> Option<(i32, String)> {
         let mut best: Option<(i32, String)> = None;
+        // A word for "code" that has its code gives no second one further
+        // down: "Your code: K7Q2MX", and a postcode at the end.
+        let mut taken = None;
         for candidate in self.candidates() {
-            if let Some(score) = self.judge(&candidate, about_signing_in)
-                && best.as_ref().is_none_or(|(b, _)| score > *b)
-            {
-                best = Some((score, candidate.code));
+            let Some(found) = self.judge(&candidate, about_signing_in) else { continue };
+            if found.label.is_some() && found.label == taken && !found.direct {
+                continue;
+            }
+            if found.direct {
+                taken = found.label;
+            }
+            if best.as_ref().is_none_or(|(b, _)| found.score > *b) {
+                best = Some((found.score, candidate.code));
             }
         }
         best
     }
 
-    fn judge(&self, c: &Candidate, about: bool) -> Option<i32> {
+    /// The words before a candidate in the same sentence and line, nearest
+    /// first.
+    fn clause(&self, c: &Candidate) -> impl Iterator<Item = &Word> {
+        let line = self.words[c.from].line;
+        self.words[..c.from].iter().rev().take_while(move |w| w.line == line && !w.ends)
+    }
+
+    /// "Your code is 482913", "Code for signing in: 482913", "Kodunuz
+    /// 482913-dir".
+    fn is_stated(&self, c: &Candidate) -> bool {
+        let ending = without_ending(&self.words[c.to].text).len() < self.words[c.to].text.len();
+        let says = self.clause(c).next().is_some_and(|w| w.after == Some(':') || (w.after.is_none() && (ending || IS.contains(&w.fold.as_str()))));
+        says && self.clause(c).find(|w| matches!(w.kind, Kind::Code(_) | Kind::OtherCode)).is_some_and(|w| w.kind != Kind::OtherCode)
+    }
+
+    /// Whether the text says that this is something else.
+    fn is_other(&self, c: &Candidate, stated: bool) -> bool {
+        let (first, last) = (&self.words[c.from], &self.words[c.to]);
+        let Some(previous) = c.from.checked_sub(1).map(|i| &self.words[i]) else { return false };
+        // "Order 482913", also with the label on its own line above.
+        let label = previous.line == first.line || self.words[..c.from].iter().rev().take(5).filter(|v| v.line == previous.line).count() < 5;
+        if label && matches!(previous.kind, Kind::Other | Kind::OtherCode) && !previous.ends {
+            return true;
+        }
+        // "We sent it to 48291034", "your code for 5512 is 482913".
+        let sent = previous.fold == "to" && self.clause(c).skip(1).take(6).any(|w| begins(&w.fold, &["sent", "send", "text", "deliver"]));
+        let is = self.words.get(c.to + 1).is_some_and(|w| w.line == last.line && last.after.is_none() && IS.contains(&w.fold.as_str()));
+        let another = || self.words.get(c.to + 2).is_some_and(|w| w.line == last.line && w.text.len() >= 3 && w.text.starts_with(|c: char| c.is_ascii_digit()));
+        sent || (is && !stated && another())
+    }
+
+    fn judge(&self, c: &Candidate, about: bool) -> Option<Verdict> {
         let (first, last) = (&self.words[c.from], &self.words[c.to]);
         let previous = c.from.checked_sub(1).map(|i| &self.words[i]);
         let next = self.words.get(c.to + 1);
         let starts_line = previous.is_none_or(|w| w.line < first.line);
         let ends_line = next.is_none_or(|w| w.line > last.line);
         let alone = starts_line && ends_line;
-        // "Order 482913", also with the label on its own line above;
+        let stated = self.is_stated(c);
         // "482913 items".
-        let label = previous.is_some_and(|w| w.line == first.line || self.words[..c.from].iter().rev().take(5).filter(|v| v.line == w.line).count() < 5);
-        if previous.is_some_and(|w| label && w.kind == Kind::Other && !w.ends)
-            || next.is_some_and(|w| w.line == last.line && last.after.is_none() && UNITS.contains(&w.fold.as_str()))
-        {
+        let counts = next.is_some_and(|w| w.line == last.line && last.after.is_none() && UNITS.contains(&w.fold.as_str()));
+        if counts || self.is_other(c, stated) {
             return None;
         }
 
-        // Letters and digits near talk of buying are a coupon.
+        // Letters and digits near talk of buying are a coupon, and there
+        // "code" alone is any code.
         let near = &self.words[c.from.saturating_sub(40)..(c.to + 40).min(self.words.len())];
-        let coupon = c.shape != Shape::Digits && near.iter().any(Word::is_trade);
+        let trade = near.iter().any(Word::is_trade);
+        let sale = |w: &Word| w.text.ends_with('%') || SALE_WORDS.contains(&w.fold.as_str());
+        let coupon = c.shape != Shape::Digits && (trade || (c.shape == Shape::Doubtful && near.iter().any(sale)));
         let weight = |sense: Sense| match sense {
             Sense::SignIn => 6,
             _ if coupon => -20,
             Sense::Yours => 5,
+            Sense::Bare if trade => -20,
             Sense::Bare => 0,
         };
 
+        // "Customer: 482913" is called something else by its own line.
+        let colon = previous.is_some_and(|w| w.after == Some(':'));
+        let elsewhere = colon
+            && !starts_line
+            && !stated
+            && previous.is_some_and(|w| !matches!(w.kind, Kind::Points | Kind::SignIn) && !UNITS.contains(&w.fold.as_str()));
+        let introduced = stated || (colon && !elsewhere);
+
         // The nearest word for "code" before it, and after it.
         let mut score = None;
+        let mut called = None;
         let mut ends = 0;
         for (d, w) in self.words[..c.from].iter().rev().enumerate().take(60) {
             ends += usize::from(w.ends);
             let blank = first.line - w.line;
+            if elsewhere || w.kind == Kind::OtherCode {
+                break;
+            }
             if let Kind::Code(sense) = w.kind {
-                let introduced = previous.is_some_and(|p| p.after == Some(':'));
                 let reach = match (alone, introduced) {
                     (true, _) => 60,
                     (false, true) => 25,
@@ -528,6 +757,7 @@ impl Text {
                 };
                 if d < reach {
                     score = Some(10 - (d as i32 / 6) + weight(sense));
+                    called = Some((c.from - 1 - d, sense, d == 0 || stated));
                 }
                 break;
             }
@@ -535,46 +765,53 @@ impl Text {
         for (d, w) in self.words[c.to + 1..].iter().enumerate().take(12) {
             if let Kind::Code(sense) = w.kind {
                 if (w.line == last.line || (alone && w.line - last.line <= 3)) && !last.ends {
-                    score = score.max(Some(10 - d as i32 / 2 + weight(sense)));
+                    let after = 10 - d as i32 / 2 + weight(sense);
+                    if score.is_none_or(|s| after > s) {
+                        (score, called) = (Some(after), Some((c.to + 1 + d, sense, d < 4)));
+                    }
                 }
                 break;
             }
-            if w.ends {
+            if w.ends || w.kind == Kind::OtherCode {
                 break;
             }
         }
         // No word for "code" at all: "use 482913 to sign in", or a number set
-        // apart in a mail about signing in.
-        let mut score = score.or_else(|| {
-            let to_sign_in = previous.is_some_and(|w| w.kind == Kind::Points)
-                && self.words[c.to + 1..].iter().take(8).any(|w| w.line == last.line && w.kind == Kind::SignIn);
+        // apart in a mail about signing in. Six digits, as a postcode or a
+        // customer's number seldom has.
+        let mut score = score.filter(|s| *s >= 0).or_else(|| {
+            let after = || self.words[c.to + 1..].iter().take_while(|w| w.line == last.line);
+            let to_sign_in = previous.is_some_and(|w| w.kind == Kind::Points) && after().take(8).any(|w| w.kind == Kind::SignIn);
+            let to_go_on = previous.is_some_and(|w| w.fold == "enter") && after().nth(1).is_some_and(|w| ["continue", "proceed", "finish", "complete"].contains(&w.fold.as_str()));
             let boxed = c.from < c.to && matches!((first.before, last.after), (Some('['), Some(']')) | (Some('('), Some(')')));
             let set_apart = alone || boxed || previous.is_some_and(|w| w.kind == Kind::SignIn && w.after == Some(':'));
-            match () {
-                _ if c.shape != Shape::Digits || c.code.len() < 5 => None,
-                _ if to_sign_in || (about && boxed) => Some(9),
-                _ if about && set_apart => Some(6),
+            match c.code.len() {
+                _ if c.shape != Shape::Digits => None,
+                5.. if to_sign_in => Some(9),
+                6 if to_go_on || (about && boxed) => Some(9),
+                6 if about && set_apart => Some(6),
                 _ => None,
             }
         })?;
-        score += if alone { 6 } else { 0 } + if about { 3 } else { 0 };
-        let introduced = previous.is_some_and(|w| w.after == Some(':'));
-        if introduced {
-            score += 3;
-        }
-        // "Your code: BANKET", or on the line below "Login code".
-        let called = ends_line && (introduced || (alone && previous.is_some_and(|w| w.kind == Kind::Code(Sense::SignIn))));
+        score += if alone { 6 } else { 0 } + if about { 3 } else { 0 } + if introduced { 3 } else { 0 };
+        // Letters that may be a word: "Your code: BANKET", or on the line
+        // below "Login code". A name with a number needs the plainest words.
+        let sign_in = matches!(called, Some((_, Sense::SignIn, _)));
+        let below = alone && previous.is_some_and(|w| w.kind == Kind::Code(Sense::SignIn));
+        let only_letters = !c.code.contains(|c: char| c.is_ascii_digit());
         score += match (c.shape, c.code.len()) {
             (Shape::Digits, 6) => 3,
             (Shape::Digits, _) => 1,
             (Shape::Mixed, _) => 0,
-            (Shape::Doubtful, _) if called => 0,
+            (Shape::Doubtful, _) if only_letters && ends_line && (introduced || below) => 0,
+            (Shape::Doubtful, _) if !only_letters && sign_in && (stated || below) => 0,
             (Shape::Doubtful, _) => return None,
         };
         // Letters and digits are a name, a model or a coupon unless the text
         // is sure.
         let needed = if c.shape == Shape::Digits { 12 } else { 17 };
-        (score >= needed).then_some(score)
+        let (label, direct) = called.map_or((None, false), |(at, _, direct)| (Some(at), direct));
+        (score >= needed).then_some(Verdict { score, label, direct })
     }
 }
 
@@ -771,6 +1008,138 @@ mod tests {
             Your code | How was it? Rate the code: / 1 2 3 4 5 | none
             Your code | Confirm: 1 2 3 | none",
         );
+    }
+
+    #[test]
+    fn grammatical_endings_are_not_part_of_the_code() {
+        check(
+            "Giriş | Kodunuz 831204-dir. | 831204
+            Giriş | Doğrulama kodunuz 831204'tür. | 831204
+            Giriş | Doğrulama kodunuz 831204’tür. | 831204
+            Giriş | Kodunuz K7Q2MX-dir. | K7Q2MX
+            Account verification | Verify your e-mail / >>>831204<<< / Go on with the code above to get full access to rewards and offers. | 831204
+            Giriş | Kod 831-204-dür | 831204",
+        );
+    }
+
+    #[test]
+    fn codes_are_read_in_unusual_layouts() {
+        check(
+            "Bestätige deine E-Mail | Dein Code lautet: 83 12 04 | 831204
+            您的验证码 | 您的验证码是831204,5分钟内有效。 | 831204
+            Il tuo codice di accesso | Inserisci 831204 per accedere al tuo account. | 831204
+            Invitation to a meeting | Meeting ID: 884 2210 7755 / Passcode: 554120 | none
+            Your account | Member since: 12 03 24 | none",
+        );
+    }
+
+    #[test]
+    fn a_number_named_on_the_way_is_not_the_code() {
+        check(
+            "- | Your verification code for order no. 55120934 is 831204 | 831204
+            - | Your code for ref. 5512 is 831204 | 831204
+            - | Your code for 5512 is 831204 | 831204
+            - | Your code was sent to tel. 5551204. The code is 831204. | 831204
+            - | We sent a code to 48291034. | none
+            - | Your OTP for card no. 4821 is 831204 | 831204
+            - | Your OTP for the purchase of Rs. 4599 at Example is 831204 | 831204
+            - | Your OTP for online purchase of USD 129.99 on card XX4821 is 831204 | 831204
+            - | Your old code 771209 is void. Your new code is 831204. | 831204
+            - | Your code is 831204 / > Your code is: 771209 | 831204
+            Your login code for server 5512 | Login code: 831204 | 831204
+            - | Your verification code: K7Q2MX / Example Inc / 548 Market St / 94104 | K7Q2MX
+            Re: your code | Thanks! Ring me: 8312 0457 | none
+            Never share your codes | Example Ltd, Company no. 831204 | none",
+        );
+    }
+
+    #[test]
+    fn other_kinds_of_code_are_left_alone() {
+        check(
+            "Korting | Je kortingscode: WINTER20 | none
+            Bestellung | Ihr Gutscheincode: 551209 | none
+            Zamówienie | Kod produktu: 551209 | none
+            Замовлення | Код товару: 551209 | none
+            ご注文 | 商品コード：551209 | none
+            주문 | 상품코드: 551209 | none
+            สินค้า | รหัสสินค้า: 551209 | none
+            Oferta | Tu código de descuento: 551209 | none
+            Offre | Code de la commande: 551209 | none
+            Your receipt from Example | Total paid 12.00 / Authorization code: 083120 | none
+            Reservation confirmed | Confirmation code / HMAB12CD34 | none
+            Faturanız hazır | Abone kodu: 83120457 | none
+            Welcome! | Your welcome code / Your code: NIMBUS10 | none
+            Hallo | 20% Rabatt / Dein Code: SOMMER25 | none
+            Yeni il | Kodunuz: YAY2026X | none
+            New in: tan boots | Tan 1204 leather boots | none
+            [example/app] Refactor sign-in code (7bec656) | - | none
+            NIM-8312 login code expires too early | - | none
+            How did we do? | Rate our sign-in code / 5 4 3 2 1 | none
+            Your code | 0 5 0 8 3 1 2 0 4 5 | none",
+        );
+    }
+
+    #[test]
+    fn mail_about_signing_in_has_other_numbers_too() {
+        check(
+            "Verify your email | Example Inc / 548 Market St / 94104 / USA | none
+            Your trading account | Login: 83120457 | none
+            Security alert | Request: 83120457 | none
+            Sign-in help | Enter 831204 to continue | 831204",
+        );
+    }
+
+    #[test]
+    fn one_time_passwords_in_many_languages() {
+        check(
+            "- | Ihr Einmalpasswort lautet 831204 | 831204
+            - | Votre mot de passe à usage unique est 831204 | 831204
+            - | Tu contraseña de un solo uso es 831204 | 831204
+            - | Sua senha de uso único é 831204 | 831204
+            - | La tua password monouso è 831204 | 831204
+            - | Twoje hasło jednorazowe: 831204 | 831204
+            - | Je eenmalige wachtwoord is 831204 | 831204
+            - | Ваш одноразовий пароль: 831204 | 831204
+            - | Birdəfəlik parolunuz 831204 | 831204
+            - | كلمة المرور لمرة واحدة هي 831204 | 831204
+            - | ワンタイムパスワードは831204です | 831204
+            - | 일회용 비밀번호는 831204 입니다 | 831204
+            - | 您的一次性密码是831204 | 831204
+            - | Mã xác minh của bạn là 831204 | 831204
+            - | 你的安全代码为：831204 | 831204
+            - | 您的验证码为：831204，5分钟内有效 | 831204
+            - | 【云端】831204（登录验证码），请勿泄露 | 831204
+            - | 인증 번호: 831204 | 831204
+            - | Az ellenőrző kódod: 831204 | 831204
+            - | Your security token is 831204 | 831204
+            - | Your verification number is 831204 | 831204
+            - | Your code is 831204,valid for 5 minutes | 831204",
+        );
+    }
+
+    #[test]
+    fn letters_are_read_in_a_plain_sentence() {
+        check(
+            "- | Your login code is KQPM72. | KQPM72
+            - | Your verification code is aB3xK9. | aB3xK9
+            - | Your verification code is k7q2mx. | k7q2mx
+            Your code | Your code is: / K 7 Q 2 M X / Thanks | K7Q2MX",
+        );
+    }
+
+    #[test]
+    fn a_subject_is_enough_only_when_it_states_the_code() {
+        for (subject, code) in [
+            ("482913 is your Example code", Some("482913")),
+            ("Your Example verification code is 482913", Some("482913")),
+            ("Kodunuz: 482 913", Some("482913")),
+            ("Your code 551902 15 min", Some("551902")),
+            ("Your sign-in code (482913)", Some("482913")),
+            ("Your login code for server 5512", None),
+            ("Your order 551902 has shipped", None),
+        ] {
+            assert_eq!(super::stated_code(subject).as_deref(), code, "{subject}");
+        }
     }
 
     #[test]
