@@ -144,13 +144,14 @@ fn signed_in<T>(
     what: &str,
     act: impl Fn(&SmtpTransport) -> Result<T, lettre::transport::smtp::Error>,
 ) -> Result<T, String> {
-    let attempt = |fresh| {
-        let proof = signin::bearer(account, password, fresh).map_err(|e| (e.to_string(), false))?;
-        let transport = transport(account, proof, timeout).map_err(|e| (e, false))?;
-        act(&transport).map_err(|e| (refused(account, &e, what), is_refusal(&e)))
+    // The error, and the proof when that was refused.
+    let attempt = |last: Option<&str>| {
+        let proof = signin::bearer(account, password, last).map_err(|e| (e.to_string(), None))?;
+        let transport = transport(account, proof.clone(), timeout).map_err(|e| (e, None))?;
+        act(&transport).map_err(|e| (refused(account, &e, what), is_refusal(&e).then_some(proof)))
     };
-    match attempt(false) {
-        Err((_, true)) if account.sign_in != SignIn::Password => attempt(true),
+    match attempt(None) {
+        Err((_, Some(proof))) if account.sign_in != SignIn::Password => attempt(Some(&proof)),
         result => result,
     }
     .map_err(|(e, _)| e)

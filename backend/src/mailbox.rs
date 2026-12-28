@@ -716,11 +716,11 @@ impl Mailbox {
     }
 
     pub fn connect(&mut self) -> MailResult<()> {
-        let first = self.proof(false)?;
+        let first = self.proof(None)?;
         match self.dial(&first) {
             // A token may be withdrawn before its time is over.
             Err(MailError::Auth(_)) if self.account.sign_in != SignIn::Password => {
-                let next = self.proof(true)?;
+                let next = self.proof(Some(&first))?;
                 self.dial(&next)
             }
             result => result,
@@ -728,8 +728,8 @@ impl Mailbox {
     }
 
     /// The password, or the token that stands for it.
-    fn proof(&self, fresh: bool) -> MailResult<String> {
-        signin::bearer(&self.account, &self.password, fresh).map_err(|e| match e {
+    fn proof(&self, refused: Option<&str>) -> MailResult<String> {
+        signin::bearer(&self.account, &self.password, refused).map_err(|e| match e {
             TokenError::Refused(e) => MailError::Auth(e),
             TokenError::Passing(e) => MailError::Offline(e),
         })

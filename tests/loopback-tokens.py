@@ -350,9 +350,8 @@ def the_keyring_gets_a_later_token_when_it_missed_one(desk):
     """Mailboxes only ask again once their token is over, so each send does."""
     desk.lasts = 60
     w = desk.signed_in()
-    tool = desk.root / 'secret-tool'
-    works = tool.read_text()
-    tool.write_text(works.replace('  store)', '  store) [ -f "$HOME/deaf" ] && exit 1;'))
+    works = (desk.root / 'secret-tool').read_text()
+    desk.script('secret-tool', works.replace('  store)', '  store) [ -f "$HOME/deaf" ] && exit 1;'))
     (desk.root / 'deaf').touch()
     before = desk.secret()
     w.ok('send', **DRAFT)
@@ -366,8 +365,8 @@ def the_keyring_gets_a_later_token_when_it_missed_one(desk):
 def a_waiting_keyring_holds_up_nobody(desk):
     desk.lasts = 60
     w = desk.signed_in()
-    tool = desk.root / 'secret-tool'
-    tool.write_text(tool.read_text().replace('case "$1" in', '[ -f "$HOME/asks" ] && /usr/bin/sleep 4\ncase "$1" in', 1))
+    tool = (desk.root / 'secret-tool').read_text()
+    desk.script('secret-tool', tool.replace('case "$1" in', '[ -f "$HOME/asks" ] && /usr/bin/sleep 4\ncase "$1" in', 1))
     (desk.root / 'asks').touch()
     begun = time.monotonic()
     w.ok('list', folder=INBOX)
@@ -396,17 +395,16 @@ def an_app_password_makes_way_and_the_keyring_is_not_needed(desk):
     desk.store.good = {'desk-1'}
     w = desk.signed_in()
     desk.store.good.add('desk-1')
-    tool = desk.root / 'secret-tool'
-    works = tool.read_text()
-    tool.write_text('#!/bin/sh\nexit 2\n')
+    works = (desk.root / 'secret-tool').read_text()
+    desk.script('secret-tool', 'exit 2')
     assert 'keyring' in w.error('login', online='account_1_0')
     assert desk.saved()[0]['sign_in'] == 'microsoft', 'nothing is half done'
-    tool.write_text(works)
+    desk.script('secret-tool', works)
     status = w.ok('login', online='account_1_0')
     assert (desk.root / 'forgotten').read_text().strip() == ME
     w.session = status['session']
     # From here on nothing of it is in the keyring.
-    tool.write_text('#!/bin/sh\nexit 2\n')
+    desk.script('secret-tool', 'exit 2')
     w.ok('list', folder=INBOX)
     w.ok('remove', account=status['account'])
     assert desk.saved() == []

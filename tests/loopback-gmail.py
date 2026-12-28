@@ -401,9 +401,11 @@ class Desk:
             return struct.unpack('3i', s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
 
     def script(self, name, body):
-        path = self.root / name
+        # Put in place whole: the old one may be running.
+        path = self.root / f'{name}.new'
         path.write_text(f'#!/bin/sh\n{body}\n')
         path.chmod(0o700)
+        path.rename(self.root / name)
 
     def window(self, command='serve'):
         self.windows.append(Window(self, command))

@@ -67,16 +67,17 @@ fn tokens() -> MutexGuard<'static, HashMap<String, Token>> {
     TOKENS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The token to show the mail servers. fresh: the last one was refused.
-pub fn bearer(account: &Account, secret: &str, fresh: bool) -> Result<String, TokenError> {
+/// The token to show the mail servers, other than the one they refused.
+pub fn bearer(account: &Account, secret: &str, refused: Option<&str>) -> Result<String, TokenError> {
     match &account.sign_in {
         SignIn::Password => Ok(secret.into()),
-        SignIn::Online(id) => online::token(id, fresh),
+        SignIn::Online(id) => online::token(id, refused.is_some()),
         SignIn::Microsoft => {
             let mut tokens = tokens();
             let known = tokens.get(&account.email);
+            // Another connection may have replaced the refused one already.
             if let Some(token) = known
-                && !fresh
+                && refused != Some(token.access.as_str())
                 && SystemTime::now() + MARGIN < token.until
             {
                 return Ok(token.access.clone());
@@ -579,6 +580,22 @@ mod tests {
 
     fn id_token(claims: Value) -> String {
         format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()))
+    }
+
+    #[test]
+    fn a_refused_token_that_was_replaced_meanwhile_is_not_replaced_again() {
+        let account = Account { sign_in: SignIn::Microsoft, ..Account::gmail("replaced@example.test") };
+        let token = Token {
+            access: "second".into(),
+            until: SystemTime::now() + Duration::from_secs(3000),
+            refresh: "r2".into(),
+            began: "r1".into(),
+            kept: "r2".into(),
+        };
+        tokens().insert(account.email.clone(), token);
+        assert!(bearer(&account, "r1", Some("first")).is_ok_and(|t| t == "second"));
+        assert!(bearer(&account, "r1", None).is_ok_and(|t| t == "second"));
+        forget(&account.email);
     }
 
     #[test]
