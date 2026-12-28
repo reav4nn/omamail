@@ -359,30 +359,20 @@ fn collect_inline_parts<'a>(msg: &'a Message<'a>) -> HashMap<String, InlinePart<
     parts
 }
 
-/// The one-time code in a mail with this subject.
+/// The one-time code in a mail with this subject. The plain text and the
+/// HTML are both looked at: now and then only one of them has the code.
 pub fn find_code(subject: &str, raw: &[u8]) -> Option<String> {
-    let text = body_text(&parse(raw)?);
-    otp::find_code(subject, &text).or_else(|| otp::find_code(subject, &join_digits(&text)))
-}
-
-/// Puts a code together whose digits have a table cell or a line each:
-/// "4 8 3 - 9 2 0". Nothing else may be on the line, and digits that count
-/// up, "1 2 3 4 5", are a scale.
-fn join_digits(text: &str) -> String {
-    let single = |line: &str| line.len() == 1 && line.as_bytes()[0].is_ascii_digit();
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    lines
-        .chunk_by(|a, b| single(a) && single(b))
-        .map(|run| {
-            let words: Vec<&str> = run.iter().flat_map(|l| l.split(' ')).collect();
-            let digits: Vec<u8> = words.iter().filter(|w| single(w)).map(|w| w.as_bytes()[0]).collect();
-            let code = digits.len() > 1
-                && words.iter().all(|w| single(w) || *w == "-")
-                && !digits.windows(2).all(|d| d[1] == d[0] + 1);
-            if code { String::from_utf8_lossy(&digits).into_owned() } else { run.join("\n") }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let msg = parse(raw)?;
+    let plain = msg.text_bodies().find_map(|p| match &p.body {
+        PartType::Text(text) => Some(text.to_string()),
+        _ => None,
+    });
+    let html = msg.html_bodies().find_map(|p| match &p.body {
+        PartType::Html(html) => Some(html_text(html)),
+        _ => None,
+    });
+    let bodies: Vec<&str> = plain.iter().chain(&html).map(String::as_str).collect();
+    otp::find_code(subject, &bodies)
 }
 
 fn body_text(msg: &Message) -> String {
@@ -408,6 +398,13 @@ fn html_text(html: &str) -> String {
         if name.is_empty() {
             marked.push_str(&rest[..=open]);
             rest = tag;
+            continue;
+        }
+        // Nothing in these is text, whatever attributes the tag has. (The
+        // parser skips them only when it has none.)
+        if !closing && ["style", "script", "title", "template"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
+            marked.push_str(&rest[..open]);
+            rest = after_element(tag, name);
             continue;
         }
         let Some(end) = tag.find('>') else { break };
@@ -453,6 +450,15 @@ fn html_text(html: &str) -> String {
         }
     }
     text
+}
+
+/// What follows the closing tag of `name`; nothing when it is never closed.
+fn after_element<'a>(html: &'a str, name: &str) -> &'a str {
+    html.match_indices("</")
+        .map(|(at, _)| &html[at + 2..])
+        .find(|tag| tag.get(..name.len()).is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        .and_then(|tag| tag.split_once('>'))
+        .map_or("", |(_, rest)| rest)
 }
 
 /// (file name, bytes) of the attachment at `index` in `render`'s numbering.
@@ -670,6 +676,8 @@ JVBERi0=\r\n\
             ("<h1>Order</h1><table><tr><td>Tea</td><td>2</td></tr><tr><td>Jam</td><td>1</td></tr></table>", "Order\nTea 2\nJam 1"),
             ("one<br><br><br><br>two", "one\n\ntwo"),
             ("a &lt; b <i>and</i> c<!-- <div>no</div> --><style>div</style>", "a < b and c"),
+            ("<style type=\"text/css\">p > a { color: red }</style><p>Hi</p><SCRIPT async>if (a<b) {}</SCRIPT >there", "Hi\nthere"),
+            ("<title lang=en>Mail</title>Hello<style media=print>never closed", "Hello"),
         ] {
             assert_eq!(plain_text(&html_mail(html)).trim(), text, "{html}");
         }

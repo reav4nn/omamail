@@ -62,8 +62,10 @@ and uses about 7 MB of memory.
   After a suspend or a Wi-Fi or VPN change it reconnects within seconds.
   Gmail itself usually announces new mail over IMAP 10–50 seconds after it
   arrives, for any client.
-- **Verification codes.** When a new mail carries a one-time code, the
-  notification shows it and a click copies only that account’s code. Clicks for removed accounts or an unknown mailbox generation do nothing. The copy is marked
+- **Verification codes.** When a new mail carries a one-time code, in its
+  subject or in its text, the notification shows it and a click copies only
+  that account’s code, even if the mail was already read on the phone.
+  Order numbers, phone numbers and coupons are not taken for codes. Clicks for removed accounts or an unknown mailbox generation do nothing. The copy is marked
   sensitive and stays out of clipboard history.
 - **Unread in the bar.** An optional bar widget shows the total unread count
   across your saved accounts, with one line per account in its tooltip.

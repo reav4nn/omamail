@@ -135,8 +135,8 @@ fn action_argv(cmd: &str, state: &State, uid: u32) -> String {
 fn mask_code(text: &str, code: &str) -> String {
     let code: Vec<char> = code.chars().collect();
     let chars: Vec<char> = text.chars().collect();
-    let gap = |c: char| matches!(c, ' ' | '-' | '\u{a0}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{ad}');
-    let same = |a: char, b: char| a.eq_ignore_ascii_case(&b);
+    let gap = |c: char| c.is_whitespace() || otp::plain_char(c) == '-' || otp::is_invisible(c);
+    let same = |a: char, b: char| otp::plain_char(a).eq_ignore_ascii_case(&b);
     // Where the code starting at `i` ends, if it does start there.
     let ends_at = |i: usize| -> Option<usize> {
         let (mut j, mut k) = (i, 0);
@@ -174,7 +174,7 @@ fn plain_note(delivery: &Delivery, mail: &[&Summary]) -> Option<(String, String,
     if !delivery.post {
         return None;
     }
-    let hide = |s: &Summary, text: String| match otp::find_code(&s.subject, "") {
+    let hide = |s: &Summary, text: String| match otp::find_code(&s.subject, &[]) {
         Some(code) if !delivery.show_code => mask_code(&text, &code),
         _ => text,
     };
@@ -605,6 +605,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(9 * 60);
 /// turn into dozens of fetches.
 const MAX_PREVIEWS: usize = 3;
 const MAX_CODE_NOTIFICATIONS: usize = 3;
+/// How old mail that is already read may be for its code to be announced.
+const SEEN_CODE_SECS: u64 = 5 * 60;
 /// Retries of a keyring that is not unlocked yet at login.
 const KEYRING_TRIES: u32 = 24;
 const KEYRING_RETRY: Duration = Duration::from_secs(5);
@@ -669,38 +671,58 @@ fn notify_codes(state: &mut State, delivery: &Delivery, found: &[(&Summary, Stri
     }
 }
 
-/// Most mail states its code in the subject. Otherwise the start of the body
-/// is read (without marking it read), but only when the subject reads like a
-/// verification mail. Everything that needs no body is announced first, so
-/// a slow preview never holds back ordinary mail.
+/// New mail by what its notification waits for.
+#[derive(Default)]
+struct Batch<'a> {
+    /// The subject already states the code.
+    with_code: Vec<(&'a Summary, String)>,
+    /// The start of the body has to be read first.
+    to_read: Vec<&'a Summary>,
+    plain: Vec<&'a Summary>,
+}
+
+/// Mail read on the phone or in the window before the server announced it
+/// needs no notification, but its code may still be waited for here.
+fn sort_batch(new: &[Summary], now: u64) -> Batch<'_> {
+    let fresh = |s: &Summary| u64::try_from(s.timestamp).is_ok_and(|at| now.abs_diff(at) < SEEN_CODE_SECS);
+    let mut batch = Batch::default();
+    // Any subject may hide a code. In a burst only the likely ones are read,
+    // so the other mail keeps to one notification.
+    let few = new.iter().filter(|s| !s.seen || fresh(s)).count() <= MAX_PREVIEWS;
+    for s in new.iter().filter(|s| !s.seen || fresh(s)) {
+        let room = batch.with_code.len() + batch.to_read.len() < MAX_CODE_NOTIFICATIONS;
+        match otp::find_code(&s.subject, &[]) {
+            Some(code) if room => batch.with_code.push((s, code)),
+            None if room && batch.to_read.len() < MAX_PREVIEWS && (few || otp::is_likely(&s.subject)) => batch.to_read.push(s),
+            _ if !s.seen => batch.plain.push(s),
+            _ => {}
+        }
+    }
+    batch
+}
+
+/// Some mail states its code in the subject. Otherwise the start of the body
+/// is read, without marking it read. Everything that needs no body is
+/// announced first.
 fn announce(mailbox: &mut Mailbox, state: &mut State, new: &[Summary]) {
     // Read afresh each time, so a change applies to the next notification.
     let delivery = delivery(&Settings::load(), &state.email, local_minutes());
-    let mut with_code: Vec<(&Summary, String)> = Vec::new();
-    let mut candidates: Vec<&Summary> = Vec::new();
-    let mut plain: Vec<&Summary> = Vec::new();
-    for s in new.iter().filter(|s| !s.seen) {
-        let room = with_code.len() + candidates.len() < MAX_CODE_NOTIFICATIONS;
-        match otp::find_code(&s.subject, "") {
-            Some(code) if room => with_code.push((s, code)),
-            None if room && candidates.len() < MAX_PREVIEWS && otp::has_keyword(&s.subject) => candidates.push(s),
-            _ => plain.push(s),
-        }
-    }
-    notify_codes(state, &delivery, &with_code);
-    notify_plain(state, &delivery, &plain);
-    if candidates.is_empty() {
+    let batch = sort_batch(new, now_secs());
+    notify_codes(state, &delivery, &batch.with_code);
+    notify_plain(state, &delivery, &batch.plain);
+    if batch.to_read.is_empty() {
         return;
     }
-    let uids: Vec<u32> = candidates.iter().map(|s| s.uid).collect();
+    let uids: Vec<u32> = batch.to_read.iter().map(|s| s.uid).collect();
     let previews = mailbox.fetch_previews(INBOX, &uids).unwrap_or_default();
     let mut found = Vec::new();
     let mut without = Vec::new();
-    for s in candidates {
+    for s in batch.to_read {
         let preview = previews.iter().find(|(uid, _)| *uid == s.uid);
         match preview.and_then(|(_, raw)| message::find_code(&s.subject, raw)) {
             Some(code) => found.push((s, code)),
-            None => without.push(s),
+            None if !s.seen => without.push(s),
+            None => {}
         }
     }
     notify_codes(state, &delivery, &found);
@@ -872,11 +894,48 @@ mod tests {
     }
 
     #[test]
+    fn a_code_is_announced_even_when_its_mail_was_already_read() {
+        let now = 1_800_000_000;
+        let at = |mut m: Summary, ago: i64, seen: bool| {
+            (m.timestamp, m.seen) = (now as i64 - ago, seen);
+            m
+        };
+        let uids = |mail: &[&Summary]| mail.iter().map(|s| s.uid).collect::<Vec<_>>();
+        let new = [
+            at(mail(1, "Bank", "Your code is 482913"), 40, true),
+            at(mail(2, "Bank", "Your single-use code"), 40, true),
+            at(mail(3, "Bank", "Your code is 551902"), 3600, true),
+            at(mail(4, "Bank", "Your single-use code"), 3600, true),
+            at(mail(5, "Friend", "Lunch?"), 3600, true),
+        ];
+        let batch = sort_batch(&new, now);
+        assert_eq!(batch.with_code.iter().map(|(s, code)| (s.uid, code.as_str())).collect::<Vec<_>>(), [(1, "482913")]);
+        assert_eq!(uids(&batch.to_read), [2]);
+        assert!(batch.plain.is_empty(), "mail that was read needs no notification");
+    }
+
+    #[test]
+    fn any_subject_may_hide_a_code_but_a_burst_is_not_read_through() {
+        let uids = |mail: &[&Summary]| mail.iter().map(|s| s.uid).collect::<Vec<_>>();
+        let few = [mail(1, "Shop", "Welcome!"), mail(2, "Friend", "Lunch?")];
+        let batch = sort_batch(&few, 0);
+        assert_eq!((uids(&batch.to_read), uids(&batch.plain)), (vec![1, 2], vec![]));
+        let many = [
+            mail(1, "Shop", "Welcome!"),
+            mail(2, "Friend", "Lunch?"),
+            mail(3, "Bank", "Your sign-in link"),
+            mail(4, "News", "This week"),
+        ];
+        let batch = sort_batch(&many, 0);
+        assert_eq!((uids(&batch.to_read), uids(&batch.plain)), (vec![3], vec![1, 2, 4]));
+    }
+
+    #[test]
     fn a_hidden_code_shows_nowhere_in_the_notification() {
-        for subject in ["Your code is 482913", "Your code is 482 913", "Your code is 482-913", "Code 48\u{200b}2913"] {
+        for subject in ["Your code is 482913", "Your code is 482 913", "Your code is 482-913", "Code 48\u{200b}2913", "Code ４８２９１３"] {
             let (summary, body) = code_note("me@x.com", "Bank 482913", "bank.com", subject, "482913", false);
             for text in [&summary, &body] {
-                let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+                let digits: String = text.chars().map(crate::otp::plain_char).filter(char::is_ascii_digit).collect();
                 assert!(!digits.contains("482913"), "{subject}: {text}");
                 assert!(!text.contains("482"), "{subject}: {text}");
             }
