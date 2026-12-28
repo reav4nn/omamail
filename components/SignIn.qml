@@ -114,7 +114,9 @@ Item {
   function submit() {
     if (root.app.busy || leaveAddress()) return
     var address = emailField.text.trim(), typedIn = fields()
-    var problem = refused || Providers.missing(provider, address, passwordField.text, typedIn)
+    // Why not is on the screen already.
+    if (refused) { root.app.signInError = ""; return }
+    var problem = Providers.missing(provider, address, passwordField.text, typedIn)
     if (problem) { root.app.signInError = problem; return }
     if (browser) { root.app.browseSignIn(address); return }
     root.app.signIn(address, Providers.password(provider, passwordField.text, imapRow.host), Providers.server(provider, address, typedIn))

@@ -82,9 +82,10 @@ test('what is missing or cannot work is said, and nothing is sent', () => {
   const {s, sent, address, password} = screen();
   s.submit(); assert.match(s.app.signInError, /address/);
   address('me@hotmail.com'); assert.equal(s.app.signInError, '', 'of the address before');
-  password('secret'); s.submit(); assert.match(s.app.signInError, /Microsoft/);
-  // Its servers in the fields say the same.
-  s.pick('other'); assert.equal(s.app.signInError, ''); s.submit(); assert.match(s.app.signInError, /Microsoft/);
+  // The screen says why not in the place of its help, so not again below.
+  password('secret'); s.submit(); assert.match(s.refused, /Microsoft/); assert.equal(s.app.signInError, '');
+  // The same for its servers in the fields.
+  s.pick('other'); s.submit(); assert.match(s.refused, /Microsoft/); assert.equal(s.app.signInError, '');
   address('me@gmail.com'); password(''); s.submit(); assert.match(s.app.signInError, /app password/);
   s.app.busy = true; password('x'); s.submit();
   assert.equal(sent.length, 0);
