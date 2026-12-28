@@ -170,8 +170,11 @@ impl Server {
         self.visiting = Some(Arc::clone(&visiting));
         let (out, session) = (self.out.clone(), self.token());
         std::thread::spawn(move || {
-            let event = match visit.wait(&visiting.stop) {
+            // Cancelled, or the window that asked is gone.
+            let stopped = || visiting.stop.load(Ordering::Acquire) || !out.attached();
+            let event = match visit.wait(stopped) {
                 Ok(None) => return,
+                _ if stopped() => return,
                 Ok(Some((grant, who))) => {
                     let email = who.email.clone();
                     *lock(&visiting.done) = Some((grant, who));
@@ -282,7 +285,8 @@ impl Server {
             self.accounts
                 .commit(&next, || {
                     let email = &entry.account.email;
-                    let previous = secret::lookup(email)?;
+                    let keeps = !matches!(entry.account.sign_in, SignIn::Online(_));
+                    let previous = if keeps { secret::lookup(email)? } else { None };
                     if previous.is_some() {
                         secret::clear(email)?;
                     }
@@ -334,11 +338,13 @@ impl Server {
                 connect(&entry.account, &password)?;
             }
             next.active = Some(entry.id.clone());
+            let had_secret = self.accounts.by_id(&entry.id).is_some_and(|e| !matches!(e.account.sign_in, SignIn::Online(_)));
             let lock = accounts::lock().map_err(fail_io)?;
             self.accounts
                 .commit(&next, || match (cmd, &entry.account.sign_in) {
                     // A password it had before is of no more use.
-                    ("login", SignIn::Online(_)) => secret::clear(&entry.account.email).or(Ok(())),
+                    ("login", SignIn::Online(_)) if had_secret => secret::clear(&entry.account.email),
+                    ("login", SignIn::Online(_)) => Ok(()),
                     ("login", _) => secret::store(&entry.account.email, &password),
                     _ => Ok(()),
                 })

@@ -872,7 +872,8 @@ impl Mailbox {
                 && let Err(imap::Error::Bad(words) | imap::Error::No(words)) = session.examine("INBOX")
                 && words.contains("not connected")
             {
-                return Err(MailError::Auth(token_refused("Outlook", &words)));
+                // It also happens for a while to mailboxes that are fine.
+                return Err(MailError::Server(token_refused("Outlook", &words)));
             }
             self.capabilities_known = true;
         }

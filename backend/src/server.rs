@@ -437,7 +437,11 @@ impl Server {
     /// None when the reply is sent later by another thread (see `send`).
     fn handle(&mut self, req: &Value) -> Option<Reply> {
         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or_default();
-        if cmd == "status" { return Some(Ok(self.status())); }
+        if cmd == "status" {
+            // A new window knows nothing of the sign-in in the browser.
+            self.stop_browsing();
+            return Some(Ok(self.status()));
+        }
         if req["session"].as_str() != Some(&self.token()) {
             return Some(Err(fail("This account session has ended")));
         }

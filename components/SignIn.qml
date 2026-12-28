@@ -351,6 +351,13 @@ Item {
       }
 
       Note {
+        visible: root.app.grantedFor.length > 0 && !root.app.busy && !root.app.signInError
+        text: "Microsoft signed you in as " + root.app.grantedFor + "." + (root.app.accounts.some(function(a) {
+          return a.email.toLowerCase() === root.app.grantedFor.toLowerCase()
+        }) ? " Continuing replaces the way this account signs in now." : "")
+      }
+
+      Note {
         visible: root.waiting
         text: root.app.signInPage ? "Finish signing in in your browser; Omamail goes on by itself."
           : "Add your Google account in the window that opened; Omamail goes on by itself."

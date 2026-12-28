@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -54,6 +53,8 @@ struct Token {
     /// a mailbox opened earlier still holds.
     refresh: String,
     began: String,
+    /// The one the keyring has, as far as this process knows.
+    kept: String,
 }
 
 /// A token this close to its end is not worth starting a connection with.
@@ -80,17 +81,22 @@ pub fn bearer(account: &Account, secret: &str, fresh: bool) -> Result<String, To
             {
                 return Ok(token.access.clone());
             }
-            let (refresh, began) = match known {
-                Some(t) if t.began == secret || t.refresh == secret => (t.refresh.clone(), t.began.clone()),
-                _ => (secret.to_string(), secret.to_string()),
+            let (refresh, began, kept) = match known {
+                Some(t) if [&t.began, &t.kept, &t.refresh].iter().any(|s| *s == secret) => {
+                    (t.refresh.clone(), t.began.clone(), t.kept.clone())
+                }
+                _ => (secret.to_string(), secret.to_string(), secret.to_string()),
             };
             let grant = microsoft::renew(&refresh)?;
             let access = grant.access.clone();
-            let newest = grant.refresh.clone().unwrap_or_else(|| refresh.clone());
-            tokens.insert(account.email.clone(), Token { access: grant.access, until: grant.until, refresh: newest.clone(), began });
+            let refresh = grant.refresh.unwrap_or(refresh);
+            let behind = refresh != kept;
+            tokens.insert(account.email.clone(), Token { access: grant.access, until: grant.until, refresh, began, kept });
             drop(tokens);
-            if newest != refresh {
-                keep(&account.email, &refresh, &newest);
+            if behind {
+                // Not waited for: a locked keyring may ask the user first.
+                let email = account.email.clone();
+                std::thread::spawn(move || keep(&email));
             }
             Ok(access)
         }
@@ -100,10 +106,21 @@ pub fn bearer(account: &Account, secret: &str, fresh: bool) -> Result<String, To
 /// Each refresh token is good for 90 days, and comes with a newer one when
 /// used. Only in the place of the one it came from: the account may have been
 /// removed or signed in to again meanwhile.
-fn keep(email: &str, old: &str, new: &str) {
-    let Ok(_lock) = accounts::lock() else { return };
-    if secret::lookup(email).is_ok_and(|kept| kept.as_deref() == Some(old)) {
-        let _ = secret::store(email, new);
+fn keep(email: &str) {
+    let Some((kept, newest)) = tokens().get(email).map(|t| (t.kept.clone(), t.refresh.clone())) else { return };
+    let ours = || secret::lookup(email).is_ok_and(|there| there.as_deref() == Some(&kept));
+    // Before the lock, which nobody may hold while the keyring is locked.
+    if !ours() {
+        return;
+    }
+    let Ok(lock) = accounts::lock() else { return };
+    let stored = ours() && secret::store(email, &newest).is_ok();
+    drop(lock);
+    if let Some(token) = tokens().get_mut(email)
+        && stored
+        && token.kept == kept
+    {
+        token.kept = newest;
     }
 }
 
@@ -241,7 +258,7 @@ pub mod microsoft {
         // Its first line says what is wrong, the rest is for its developers.
         let why = value["error_description"].as_str().unwrap_or_default().lines().next().unwrap_or_default();
         let why: String = why.chars().filter(|c| !c.is_control()).take(300).collect();
-        match value["error"].as_str() {
+        match value["error"].as_str().filter(|_| status != 429 && status < 500) {
             Some("temporarily_unavailable" | "server_error") | None => {
                 Err(TokenError::Passing(format!("Microsoft did not answer as expected ({status}). Try again later.")))
             }
@@ -295,10 +312,10 @@ pub mod microsoft {
     }
 
     impl Visit {
-        /// Until the browser comes back, or `stop`. None: stopped.
-        pub fn wait(&self, stop: &AtomicBool) -> Result<Option<(Grant, Who)>, TokenError> {
+        /// Until the browser comes back, or `stopped`, which gives None.
+        pub fn wait(&self, stopped: impl Fn() -> bool) -> Result<Option<(Grant, Who)>, TokenError> {
             let end = Instant::now() + BROWSER_WAIT;
-            while !stop.load(Ordering::Acquire) {
+            while !stopped() {
                 if Instant::now() > end {
                     return Err(TokenError::Refused("Signing in took too long. Try again.".into()));
                 }
@@ -405,7 +422,7 @@ pub mod microsoft {
     /// Kept for the login that follows, so that it does not ask again.
     pub fn remember(email: &str, grant: &Grant) {
         let refresh = grant.refresh.clone().unwrap_or_default();
-        tokens().insert(email.into(), Token { access: grant.access.clone(), until: grant.until, began: refresh.clone(), refresh });
+        tokens().insert(email.into(), Token { access: grant.access.clone(), until: grant.until, began: refresh.clone(), kept: refresh.clone(), refresh });
     }
 }
 
@@ -426,10 +443,17 @@ pub mod online {
         pub account: Option<Account>,
     }
 
+    /// Together, however many questions it takes: the window waits for it.
+    const PATIENCE: Duration = Duration::from_secs(12);
+
     /// The token comes over a pipe, as passwords do.
-    fn call(path: &str, interface: &str, method: &str) -> Result<Value, String> {
+    fn call(path: &str, interface: &str, method: &str, end: Instant) -> Result<Value, String> {
+        let left = end.saturating_duration_since(Instant::now()).as_secs();
+        if left == 0 {
+            return Err("no answer in time".into());
+        }
         let out = Command::new("busctl")
-            .args(["--user", "--json=short", "--timeout=20", "call", NAME, path, interface, method])
+            .args(["--user", "--json=short", &format!("--timeout={left}"), "call", NAME, path, interface, method])
             .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("busctl is not available: {e}"))?;
@@ -442,7 +466,11 @@ pub mod online {
     }
 
     pub fn list() -> Result<Vec<Found>, String> {
-        call(ROOT, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects").map(|objects| read(&objects))
+        list_until(Instant::now() + PATIENCE)
+    }
+
+    fn list_until(end: Instant) -> Result<Vec<Found>, String> {
+        call(ROOT, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", end).map(|objects| read(&objects))
     }
 
     pub fn read(objects: &Value) -> Vec<Found> {
@@ -501,12 +529,13 @@ pub mod online {
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(TokenError::Refused("Sign in again".into()));
         }
+        let end = Instant::now() + PATIENCE;
         let path = format!("{ROOT}/Accounts/{id}");
         let ask = || {
-            let answer = call(&path, &format!("{NAME}.OAuth2Based"), "GetAccessToken")?;
+            let answer = call(&path, &format!("{NAME}.OAuth2Based"), "GetAccessToken", end)?;
             answer["data"][0].as_str().filter(|t| !t.is_empty()).map(String::from).ok_or_else(|| "Online Accounts gave no token".into())
         };
-        let ensure = || call(&path, &format!("{NAME}.Account"), "EnsureCredentials");
+        let ensure = || call(&path, &format!("{NAME}.Account"), "EnsureCredentials", end);
         if fresh {
             // Looks whether the token still works, and gets a new one if not.
             let _ = ensure();
@@ -514,7 +543,7 @@ pub mod online {
         ask().map_err(|e: String| {
             // Its words do not say whether to give up; its list does.
             let _ = ensure();
-            judge(id, &list(), e)
+            judge(id, &list_until(end), e)
         })
     }
 
@@ -550,6 +579,15 @@ mod tests {
 
     fn id_token(claims: Value) -> String {
         format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()))
+    }
+
+    #[test]
+    fn a_busy_microsoft_does_not_ask_to_sign_in_again() {
+        for (status, error) in [(429, "invalid_request"), (500, "unknown_error"), (503, "service_unavailable"), (504, "invalid_grant"), (400, "temporarily_unavailable")] {
+            let said = read(status, &json!({"error": error, "error_description": "AADSTS90055: Busy."}).to_string());
+            assert!(matches!(said, Err(TokenError::Passing(_))), "{status} {error}");
+        }
+        assert!(matches!(read(400, r#"{"error":"invalid_grant"}"#), Err(TokenError::Refused(_))));
     }
 
     #[test]

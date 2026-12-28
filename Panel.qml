@@ -116,7 +116,7 @@ Item {
     onReady: mailApp.start()
     onFailed: function(message) {
       mailApp.busy = false
-      mailApp.signInPage = ""; mailApp.grantedFor = ""
+      mailApp.signInPage = ""; mailApp.grantedFor = ""; mailApp.askingOnline = false
       if (mailApp.sending) mailApp.sendError = "Delivery unknown: the backend stopped. Check Sent before retrying."
       else if (mailApp.saving) mailApp.sendError = "The backend stopped while saving. Check Drafts before saving again."
       mailApp.sending = false
@@ -142,6 +142,8 @@ Item {
   // in the browser meanwhile, and whom it let in.
   property bool microsoft: false
   property string signInPage: ""
+  property string signInHint: ""
+  property int signInSeq: 0
   property string grantedFor: ""
   // The Google accounts in the desktop's Online Accounts. knownOnline: the ones
   // there when its window was opened to add one; null when nobody waits for it.
@@ -330,6 +332,8 @@ Item {
     backend.session = data.session
     accountId = data.account || ""; accounts = data.accounts; email = data.email || ""
     microsoft = data.microsoft === true; signInPage = ""; grantedFor = ""; knownOnline = null
+    // An answer of the session before never comes.
+    askingOnline = false
     version = data.version; configured = data.configured; signInError = data.error || ""
     loginAddress = email
     phase = configured ? "mail" : "signin"
@@ -466,9 +470,10 @@ Item {
   function browseSignIn(address) {
     if (busy) return
     stopSignIn()
-    signInError = ""
+    signInError = ""; signInHint = address
+    var seq = signInSeq
     backend.request("browse", {hint: address}, function(ok, data) {
-      if (phase !== "signin") return
+      if (phase !== "signin" || seq !== signInSeq) return
       if (!ok) { signInError = data; return }
       signInPage = data.url
       Qt.openUrlExternally(data.url)
@@ -480,6 +485,11 @@ Item {
     signInPage = ""; signInError = error
     if (error) return
     grantedFor = address
+    // Someone else than asked for, or an account that signs in another way
+    // so far: not without a click.
+    var same = function(a) { return a.toLowerCase() === address.toLowerCase() }
+    var saved = accounts.find(function(a) { return same(a.email) })
+    if (signInHint && !same(signInHint) || saved && saved.sign_in !== "microsoft") return
     finishSignIn()
   }
 
@@ -489,6 +499,7 @@ Item {
   }
 
   function stopSignIn() {
+    ++signInSeq
     knownOnline = null
     if (!signInPage && !grantedFor) return
     signInPage = ""; grantedFor = ""
@@ -516,7 +527,9 @@ Item {
   // The desktop's own window signs in to Google; lookOnline() sees it happen.
   function openOnline() {
     signInError = ""
+    var seq = signInSeq
     backend.request("open_online_accounts", {}, function(ok, data) {
+      if (phase !== "signin" || seq !== signInSeq) return
       if (!ok) { signInError = data; return }
       knownOnline = onlineAccounts.filter(function(a) { return !a.attention }).map(function(a) { return a.id })
     })

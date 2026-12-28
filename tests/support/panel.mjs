@@ -81,7 +81,7 @@ export function panel(extra = {}, uids = [10, 11, 12]) {
     folder: 'INBOX', query: '', listToken: 4, viewToken: 3, listValidity: 7, listLive: true, loadingList: false, listError: '',
     view: null, viewFolder: '', viewValidity: 0, viewError: '', preview: null, cursor: 1, selectedUid: uids[1], total: uids.length, marked: [], status: '', undoId: 0,
     currentFlagged: false, warm: [], syncStage: '', syncNote: '', refreshPending: false, pendingSelectUid: -1, pendingTarget: null, pendingLink: '',
-    microsoft: true, signInPage: '', grantedFor: '', onlineAccounts: [], knownOnline: null, askingOnline: false,
+    microsoft: true, signInPage: '', signInHint: '', signInSeq: 0, grantedFor: '', onlineAccounts: [], knownOnline: null, askingOnline: false,
     conversation: null, sendError: '', signInError: '', loginAddress: '', confirmAction: null, holdSeq: 0, closing: 0,
     Fmt: Object.assign(Object.create(Fmt), {shortDate: () => ''}),
     Qt: {callLater: f => later.push(f), openUrlExternally: u => hidden.push(u)},

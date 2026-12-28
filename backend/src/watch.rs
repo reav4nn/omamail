@@ -12,7 +12,7 @@
 //! codes never appear in `/proc/<pid>/cmdline`.
 
 use crate::accounts::{self, Accounts, Entry};
-use crate::config;
+use crate::config::{self, SignIn};
 use crate::liveness;
 use crate::mailbox::{MailError, Mailbox, Summary};
 use crate::message;
@@ -615,6 +615,9 @@ const KEYRING_RETRY: Duration = Duration::from_secs(5);
 const AUTH_RETRY_FIRST: Duration = Duration::from_secs(10 * 60);
 const AUTH_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 const AUTH_RETRIES: u32 = 30;
+/// Online Accounts is asked again sooner: it costs no refused login.
+const ONLINE_RETRY_FIRST: Duration = Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 10 });
+const ONLINE_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
 
 fn domain_of(s: &Summary) -> String {
     s.from.first().and_then(|p| p.email.rsplit_once('@')).map(|(_, d)| d.to_string()).unwrap_or_default()
@@ -817,6 +820,14 @@ fn watch_account(entry: Entry) -> i32 {
                 if let Some(wait) = backoff.after_round(started.elapsed()) {
                     liveness::sleep(wait, kicks);
                 }
+            }
+            // It may be too early after login, or be put right in the
+            // desktop's own window, which nobody tells the watcher.
+            Err(MailError::Auth(e)) if matches!(account.sign_in, SignIn::Online(_)) => {
+                let wait = ONLINE_RETRY_FIRST.saturating_mul(1 << auth_failures.min(8)).min(ONLINE_RETRY_MAX);
+                auth_failures += 1;
+                eprintln!("omamail watch: {e}; retrying in {}s", wait.as_secs());
+                std::thread::sleep(wait);
             }
             Err(MailError::Auth(_)) if !logged_in || auth_failures >= AUTH_RETRIES => {
                 eprintln!("omamail watch: {} rejected the stored sign-in", account.service());

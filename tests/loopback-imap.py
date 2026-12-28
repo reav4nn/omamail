@@ -103,7 +103,7 @@ else: sys.exit(2)
 ''')
             secret.chmod(0o700)
             systemctl = root / 'systemctl'; systemctl.write_text('#!/bin/sh\nexit 0\n'); systemctl.chmod(0o700)
-            env = dict(os.environ, PATH=str(root), HOME=str(root), XDG_CONFIG_HOME=str(root/'config'),
+            env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/omamail-test', PATH=str(root), HOME=str(root), XDG_CONFIG_HOME=str(root/'config'),
                        XDG_CACHE_HOME=str(root/'cache'), XDG_STATE_HOME=str(root/'state'), SSL_CERT_FILE=str(root/'ca.crt'))
             watch = subprocess.Popen([binary, 'watch'], env=env, stderr=subprocess.DEVNULL)
             try:

@@ -12,6 +12,7 @@ import http.server
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
@@ -343,6 +344,107 @@ def an_account_gone_from_the_desktop_asks_to_sign_in(desk):
     reply = w.ask('list', folder=INBOX)
     assert reply['code'] == 'auth' and 'no longer in Online Accounts' in reply['error'], reply
     assert 'no longer' in w.error('login', online='account_1_0')
+
+
+def the_keyring_gets_a_later_token_when_it_missed_one(desk):
+    """Mailboxes only ask again once their token is over, so each send does."""
+    desk.lasts = 60
+    w = desk.signed_in()
+    tool = desk.root / 'secret-tool'
+    works = tool.read_text()
+    tool.write_text(works.replace('  store)', '  store) [ -f "$HOME/deaf" ] && exit 1;'))
+    (desk.root / 'deaf').touch()
+    before = desk.secret()
+    w.ok('send', **DRAFT)
+    time.sleep(0.3)
+    assert desk.secret() == before
+    (desk.root / 'deaf').unlink()
+    w.ok('send', **DRAFT)
+    desk.wait('the newest token', lambda: desk.secret() == f'refresh-{desk.count}')
+
+
+def a_waiting_keyring_holds_up_nobody(desk):
+    desk.lasts = 60
+    w = desk.signed_in()
+    tool = desk.root / 'secret-tool'
+    tool.write_text(tool.read_text().replace('case "$1" in', '[ -f "$HOME/asks" ] && /usr/bin/sleep 4\ncase "$1" in', 1))
+    (desk.root / 'asks').touch()
+    begun = time.monotonic()
+    w.ok('list', folder=INBOX)
+    w.ok('send', **DRAFT)
+    assert time.monotonic() - begun < 3
+
+
+def a_window_that_closes_ends_its_visit(desk):
+    w = desk.window('attach')
+    url = w.ok('browse', hint='')['url']
+    assert reachable(url)
+    w.close()
+    desk.wait('the port to be closed', lambda: not reachable(url))
+    w = desk.window('attach')
+    url = w.ok('browse', hint='')['url']
+    desk.browser(url)
+    w.event('granted')
+    w.close()
+    w = desk.window('attach')
+    assert w.error('login', microsoft=True) == 'Sign in with Microsoft first'
+
+
+def an_app_password_makes_way_and_the_keyring_is_not_needed(desk):
+    desk.online()
+    (desk.root / 'online-token').write_text('desk-1\n')
+    desk.store.good = {'desk-1'}
+    w = desk.signed_in()
+    desk.store.good.add('desk-1')
+    tool = desk.root / 'secret-tool'
+    works = tool.read_text()
+    tool.write_text('#!/bin/sh\nexit 2\n')
+    assert 'keyring' in w.error('login', online='account_1_0')
+    assert desk.saved()[0]['sign_in'] == 'microsoft', 'nothing is half done'
+    tool.write_text(works)
+    status = w.ok('login', online='account_1_0')
+    assert (desk.root / 'forgotten').read_text().strip() == ME
+    w.session = status['session']
+    # From here on nothing of it is in the keyring.
+    tool.write_text('#!/bin/sh\nexit 2\n')
+    w.ok('list', folder=INBOX)
+    w.ok('remove', account=status['account'])
+    assert desk.saved() == []
+
+
+def a_silent_desktop_is_not_waited_for_long(desk):
+    desk.online()
+    (desk.root / 'online-token').write_text('desk-1\n')
+    desk.store.good = {'desk-1'}
+    w = desk.window()
+    w.ok('login', online='account_1_0')
+    w.close()
+    desk.script('busctl', 'n=${3#--timeout=}; echo "$n" >> "$HOME/waits"; exec /usr/bin/sleep "$n"')
+    w = desk.window()
+    begun = time.monotonic()
+    assert w.ask('list', folder=INBOX)['code'] == 'error'
+    assert time.monotonic() - begun < 14, (desk.root / 'waits').read_text()
+
+
+def the_watcher_waits_for_the_desktop(desk):
+    desk.online()
+    (desk.root / 'online-token').write_text('desk-1\n')
+    desk.store.good = {'desk-1'}
+    w = desk.window()
+    w.ok('login', online='account_1_0')
+    w.close()
+    # Right after login: no token yet, and the desktop thinks it needs help.
+    (desk.root / 'online-token').unlink()
+    desk.online(attention=True)
+    watch = subprocess.Popen([desk.binary, 'watch'], env=desk.env, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.6)
+        assert watch.poll() is None, 'it gave up'
+        (desk.root / 'online-token').write_text('desk-1\n')
+        desk.wait('the watcher to get in', lambda: list(desk.root.glob('state/omamail/accounts/*/watch.json')), 12)
+    finally:
+        watch.kill()
+        watch.wait()
 
 
 SCENARIOS = [f for f in list(globals().values()) if callable(f) and getattr(f, '__code__', None) and f.__code__.co_varnames[:1] == ('desk',)

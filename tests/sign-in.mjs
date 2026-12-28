@@ -234,3 +234,25 @@ test('an account that needed attention goes on once it is fine again', () => {
   p.openOnline(); answer('open_online_accounts', true); p.stopSignIn();
   p.lookOnline(); answer('online_accounts', true, [{id: 'x', email: 'x@gmail.com', attention: false}]); assert.deepEqual(cmds(), []);
 });
+
+test('someone else than asked for is let in only after a click', () => {
+  const {p, answer, cmds} = signin();
+  p.browseSignIn('me@hotmail.com'); answer('browse', true, {url: PAGE});
+  p.onGranted('Other@hotmail.com', ''); assert.deepEqual([p.grantedFor, cmds()], ['Other@hotmail.com', []]);
+  p.finishSignIn(); answer('login', true, signedIn('Other@hotmail.com'));
+  // The address of a saved account that has a password.
+  for (const [sign_in, sent] of [['password', []], ['online', []], ['microsoft', ['login']]]) {
+    const {p, answer, cmds} = panel({configured: false, phase: 'signin', accounts: [{id: 'A', email: 'Me@gmail.com', sign_in}]});
+    p.browseSignIn(''); answer('browse', true, {url: PAGE}); p.onGranted('me@gmail.com', '');
+    assert.deepEqual([p.grantedFor, cmds()], ['me@gmail.com', sent], sign_in);
+  }
+});
+
+test('answers that come after the screen was left change nothing', () => {
+  const {p, answer} = signin();
+  p.openOnline(); p.stopSignIn(); answer('open_online_accounts', true); assert.equal(p.knownOnline, null);
+  p.browseSignIn(''); p.stopSignIn(); answer('browse', true, {url: PAGE}); assert.equal(p.signInPage, '');
+  // The question of a session that has ended is never answered.
+  p.lookOnline(); assert.equal(p.askingOnline, true);
+  p.applyAccount(signedIn('me@gmail.com')); assert.equal(p.askingOnline, false);
+});

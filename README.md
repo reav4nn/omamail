@@ -154,7 +154,7 @@ your desktop's Online Accounts, where you sign in to Google in the browser. Leav
 *Mail* switched on there; Omamail notices the account and opens it. An account
 that is there already shows as *Use you@gmail.com*. Omamail asks Online Accounts
 for a short-lived access token when it connects and keeps no password for the
-account. Removing it in Online Accounts ends Omamail's access.
+account. After you remove it in Online Accounts, Omamail cannot connect again.
 
 The password is kept in the desktop keyring, never in a file. An account is
 saved only after signing in to it worked. Everything goes over TLS, usually on
