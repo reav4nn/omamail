@@ -260,6 +260,29 @@ mod tests {
     }
 
     #[test]
+    fn rejects_every_reserved_range() {
+        for ip in [
+            // This network, other than 0.0.0.0 itself.
+            "0.1.2.3",
+            // Benchmarking, reserved for future use, and broadcast.
+            "198.18.0.1", "198.19.255.254", "240.0.0.1", "255.255.255.254", "255.255.255.255",
+            // Documentation and multicast.
+            "192.0.2.1", "198.51.100.7", "203.0.113.9", "224.0.0.1", "239.255.255.250",
+            // Private and reserved IPv4 inside IPv4-mapped or -compatible IPv6.
+            "::ffff:10.0.0.1", "::ffff:192.168.1.1", "::ffff:169.254.169.254", "::ffff:100.64.0.1",
+            "::ffff:198.18.0.1", "::ffff:240.0.0.1", "::192.168.1.1",
+            // IPv6 multicast and documentation, local-use NAT64.
+            "ff02::1", "ff05::fb", "2001:db8::1", "64:ff9b:1::a00:1",
+        ] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        // Just outside those ranges.
+        for ip in ["198.17.255.255", "198.20.0.1", "100.63.255.255", "100.128.0.1", "223.255.255.255", "2001:db9::1"] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
     fn resolver_refuses_localhost() {
         let agent = ureq::Agent::with_parts(
             ureq::Agent::config_builder().proxy(None).build(),
