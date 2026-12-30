@@ -1,7 +1,7 @@
 use crate::images;
 use crate::mailbox::{Person, display_text, is_format_char, people};
 use crate::otp;
-use crate::sanitize::{clean_html_resolved, clean_html_with, percent_decode, text_to_html};
+use crate::sanitize::{clean_html_resolved, clean_html_with, is_hidden_style, percent_decode, text_to_html};
 use mail_parser::{Encoding, Message, MessageParser, MessagePart, MimeHeaders, PartType};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -419,6 +419,20 @@ fn html_text(html: &str) -> String {
             continue;
         }
         let Some(end) = tag.find('>') else { break };
+        // The reader removes hidden elements (preheaders, teasers), so a
+        // reply or forward must not quote them either.
+        if !closing && hides(&tag[name.len()..end]) {
+            marked.push_str(&rest[..open]);
+            let is = |names: &[&str]| names.iter().any(|n| name.eq_ignore_ascii_case(n));
+            rest = if is(&["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]) {
+                &tag[end + 1..]
+            } else {
+                // These end where the next one starts, even unclosed.
+                let unnested = is(&["p", "li", "dt", "dd", "tr", "td", "th", "option"]);
+                after_open(&tag[end + 1..], name, unnested)
+            };
+            continue;
+        }
         marked.push_str(&rest[..open + end + 2]);
         rest = &tag[end + 1..];
         match name.to_ascii_lowercase().as_str() {
@@ -461,6 +475,65 @@ fn html_text(html: &str) -> String {
         }
     }
     text
+}
+
+/// Whether a start tag's attributes (`attrs`, after its name) hide the
+/// element, as the reader judges it: a `hidden` attribute, or a style that
+/// hides it.
+fn hides(attrs: &str) -> bool {
+    let mut rest = attrs;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
+        if rest.is_empty() {
+            return false;
+        }
+        let len = rest.find(|c: char| c.is_whitespace() || c == '=' || c == '/').unwrap_or(rest.len());
+        if len == 0 {
+            rest = &rest[1..];
+            continue;
+        }
+        let name = &rest[..len];
+        rest = rest[len..].trim_start();
+        let mut value = "";
+        if let Some(v) = rest.strip_prefix('=') {
+            let v = v.trim_start();
+            (value, rest) = match v.chars().next() {
+                Some(q @ ('"' | '\'')) => v[1..].split_once(q).unwrap_or((&v[1..], "")),
+                _ => v.split_at(v.find(char::is_whitespace).unwrap_or(v.len())),
+            };
+        }
+        if name.eq_ignore_ascii_case("hidden") || (name.eq_ignore_ascii_case("style") && is_hidden_style(value)) {
+            return true;
+        }
+    }
+}
+
+/// What follows the end of the `name` element whose start tag came just
+/// before `html`, counting the ones nested in it; nothing when it never ends.
+/// An `unnested` one ends at the start of the next one too.
+fn after_open<'a>(html: &'a str, name: &str, unnested: bool) -> &'a str {
+    let mut depth = 1;
+    let mut rest = html;
+    while let Some(lt) = rest.find('<') {
+        let tag = &rest[lt + 1..];
+        let closing = tag.starts_with('/');
+        let inner = &tag[usize::from(closing)..];
+        let len = inner.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(inner.len());
+        if inner[..len].eq_ignore_ascii_case(name) && !closing && unnested {
+            return &rest[lt..];
+        }
+        rest = tag;
+        if inner[..len].eq_ignore_ascii_case(name) {
+            if !closing {
+                depth += 1;
+            } else if depth == 1 {
+                return tag.split_once('>').map_or("", |(_, after)| after);
+            } else {
+                depth -= 1;
+            }
+        }
+    }
+    ""
 }
 
 /// What follows the closing tag of `name`; nothing when it is never closed.
@@ -698,6 +771,27 @@ JVBERi0=\r\n\
     }
 
     #[test]
+    fn replies_and_forwards_leave_out_what_the_reader_hides() {
+        for (html, text) in [
+            ("<div style=\"display:none;max-height:0\">Preview text</div><p>Hello</p>", "Hello"),
+            ("<div style=\"display: none\"><div>nested</div>more</div><p>Hi</p>", "Hi"),
+            ("<span hidden>x</span>Hi <span HIDDEN=\"until-found\">y</span>there", "Hi there"),
+            ("<table><tr><td style='opacity:0'>teaser</td><td>Shown</td></tr></table>", "Shown"),
+            ("<div style=display:none>a</div><p style=\"color:red\">Kept</p>", "Kept"),
+            ("<p>One <img hidden src=x>two<br hidden>three</p>", "One twothree"),
+            ("<meta hidden><p hidden>unclosed<p>Next<li hidden>a<li>b", "Next\n- b"),
+            ("<p>Before</p><div hidden>never closed<p>rest", "Before"),
+        ] {
+            assert_eq!(plain_text(&html_mail(html)).trim(), text, "{html}");
+        }
+        let raw = html_mail("<div style=\"display:none\">Preview text</div><p>Visible</p>");
+        for mode in ["reply", "forward"] {
+            let body = draft(&raw, mode, "me@example.test").unwrap().body;
+            assert!(body.contains("Visible") && !body.contains("Preview"), "{mode}: {body}");
+        }
+    }
+
+    #[test]
     fn a_code_is_found_however_its_digits_are_laid_out() {
         let code = |html: &str| find_code("Your verification code", &html_mail(html));
         let cells: String = "483920".chars().map(|d| format!("<td>{d}</td>")).collect();
@@ -721,6 +815,9 @@ JVBERi0=\r\n\
         plain_text(&html_mail(&"<div".repeat(500_000)));
         plain_text(&html_mail(&"< ".repeat(500_000)));
         plain_text(&html_mail(&"<!--".repeat(500_000)));
+        plain_text(&html_mail(&"<div hidden><div>".repeat(200_000)));
+        plain_text(&html_mail(&"<p hidden>x".repeat(200_000)));
+        plain_text(&html_mail(&format!("<div style=\"{}", " ".repeat(1_000_000))));
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 

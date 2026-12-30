@@ -866,7 +866,7 @@ fn trim_links(html: &str) -> String {
     out
 }
 
-fn is_hidden_style(style: &str) -> bool {
+pub(crate) fn is_hidden_style(style: &str) -> bool {
     let compact: String = style.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
     let zero = |prop: &str| {
         compact.split(';').any(|decl| {
