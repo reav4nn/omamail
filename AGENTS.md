@@ -11,6 +11,7 @@ IMAP services (`Providers.js`). QML panel
 cd backend && cargo test --locked && cargo clippy --locked   # before every commit
 cargo test --locked --features demo                          # if demo.rs or server.rs changed
 bash tests/install-script.sh                                 # offline install.sh checks
+bash tests/update-button.sh                                  # update.sh: check, review, decline, install
 node --test tests/*.mjs                                      # QML functions, without a window
 python3 tests/loopback-imap.py backend/target/debug/omamail  # against local mail servers; also loopback-gmail.py, loopback-other.py, loopback-tokens.py
 ./install.sh             # install backend (source in dev checkouts), units, and plugin files

@@ -1,4 +1,16 @@
 {
   "tooltip.none": "Omamail: no unread count yet",
-  "tooltip.account": { "one": "%1: %2 unread", "other": "%1: %2 unread" }
+  "tooltip.account": { "one": "%1: %2 unread", "other": "%1: %2 unread" },
+  "update.check": "Check for updates",
+  "update.checking": "Checking…",
+  "update.retry": "Try again",
+  "update.review": "Review update",
+  "update.managed": "The plugin repository has changes. Review them before installing.",
+  "update.available": "Omamail %1 is available. Review the changes before installing.",
+  "update.mismatch": "The plugin and backend versions differ. Run install.sh again and reopen Omamail.",
+  "update.current": "Omamail is up to date.",
+  "update.failed": "Couldn’t check for updates. Check your connection or try again later.",
+  "update.terminal": "Review the changes and confirm installation in the terminal.",
+  "update.enterReview": "Enter review update",
+  "update.enterCheck": "Enter check for updates"
 }

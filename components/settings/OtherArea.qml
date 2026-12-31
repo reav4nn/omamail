@@ -5,6 +5,7 @@ import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import ".."
 import "../../Format.js" as Fmt
 
 // Where attachments go, how long Omamail stays connected after closing,
@@ -129,6 +130,20 @@ AreaPage {
     options: [{ value: "0", label: "Off" }, { value: "10", label: "10 minutes" }, { value: "30", label: "30 minutes" }]
     value: String(root.settings.linger)
     onChosen: function(next) { root.app.saveSetting("linger", parseInt(next, 10)) }
+  }
+
+  SettingRow {
+    id: updateRow
+    title: "Omamail " + root.app.version
+    description: root.app.updates.message
+    enterHint: root.app.updates.hint
+    clickActivates: true
+    onActivated: root.app.updates.activate()
+
+    UpdateButton {
+      updates: root.app.updates
+      onClicked: updateRow.pick()
+    }
   }
 
   ToggleRow {

@@ -65,6 +65,7 @@ Item {
     case "l": enterArea(); return true
     case "h": inArea = false; return true
     case "Enter":
+      if (event.isAutoRepeat) return true
       if (inArea && area) area.activate()
       else enterArea()
       return true

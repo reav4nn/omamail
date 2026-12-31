@@ -235,6 +235,7 @@ Item {
   property int pendingSelectUid: -1
   property string pendingSelectFolder: ""
   property int pendingSelectValidity: 0
+  readonly property UpdateCheck updates: UpdateCheck { runningVersion: mailApp.version }
   property bool aboutOpen: false
   // "move" or "go" while a folder is being chosen (FolderPicker.qml).
   property string pickerMode: ""
@@ -1760,6 +1761,7 @@ Item {
       return true
     }
     if (aboutOpen && phase === "mail") {
+      if (event.key === Qt.Key_U && !event.isAutoRepeat && !(event.modifiers & ~Qt.ShiftModifier)) updates.activate()
       if (event.key === Qt.Key_Escape || event.key === Qt.Key_Question || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) aboutOpen = false
       return true
     }

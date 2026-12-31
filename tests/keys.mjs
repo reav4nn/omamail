@@ -7,7 +7,7 @@ import vm from 'node:vm';
 
 const Qt = {
   Key_Space: 0x20, Key_NumberSign: 0x23, Key_Comma: 0x2c, Key_Slash: 0x2f, Key_Question: 0x3f,
-  Key_A: 0x41, Key_E: 0x45, Key_J: 0x4a, Key_R: 0x52, Key_Z: 0x5a,
+  Key_A: 0x41, Key_E: 0x45, Key_J: 0x4a, Key_R: 0x52, Key_U: 0x55, Key_Z: 0x5a,
   Key_Escape: 0x01000000, Key_Tab: 0x01000001, Key_Backtab: 0x01000002, Key_Backspace: 0x01000003,
   Key_Return: 0x01000004, Key_Enter: 0x01000005, Key_Delete: 0x01000007, Key_Home: 0x01000010,
   Key_End: 0x01000011, Key_Left: 0x01000012, Key_Up: 0x01000013, Key_Right: 0x01000014,
@@ -222,6 +222,17 @@ test('with no settings every key does what it did before', () => {
   const {p, calls} = panel();
   assert.equal(press(p, 0x57, 'w', 0), false); assert.equal(press(p, Qt.Key_E, '\u0005', Qt.ControlModifier), false);
   assert.deepEqual(calls, []);
+});
+
+test('u in About checks for updates, once for each press', () => {
+  const {p, calls} = panel();
+  p.aboutOpen = true; p.updates = {activate:() => calls.push(['update'])};
+  p.handleKey({key:0x55, text:'u', modifiers:0});
+  p.handleKey({key:0x55, text:'u', modifiers:0, isAutoRepeat:true});
+  assert.deepEqual(calls, [['update']]); assert.equal(p.aboutOpen, true);
+  press(p, 0x55, 'U', Qt.ShiftModifier); press(p, 0x55, '\u0015', Qt.ControlModifier);
+  assert.equal(calls.length, 2);
+  assert.equal(press(p, Qt.Key_Escape, '\u001b'), true); assert.equal(p.aboutOpen, false);
 });
 
 test('a key from the settings replaces the default', () => {

@@ -151,19 +151,26 @@ Item {
           }
         }
 
+        Text {
+          textFormat: Text.PlainText
+          width: parent.width
+          text: root.app.updates.message
+          visible: text.length > 0
+          wrapMode: Text.WordWrap
+          color: root.app.updates.available ? Commons.Color.accent : Commons.Color.foreground
+          font.family: Style.font.family
+          renderType: Text.NativeRendering
+          font.pixelSize: Style.font.bodySmall
+        }
+
         Item {
           width: parent.width
           height: closeButton.height
 
-          Text {
-            textFormat: Text.PlainText
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-            text: "Esc to close"
-            color: Qt.darker(Commons.Color.foreground, 1.6)
-            font.family: Style.font.family
-            renderType: Text.NativeRendering
-            font.pixelSize: Style.font.caption
+          UpdateButton {
+            updates: root.app.updates
+            width: Math.min(implicitWidth, parent.width - closeButton.width - Style.space(10))
+            tooltipText: text + " (u)"
           }
 
           Button {
@@ -172,6 +179,7 @@ Item {
             bordered: true
             iconText: Fmt.icons.close
             text: "Close"
+            tooltipText: "Esc"
             onClicked: root.closed()
           }
         }

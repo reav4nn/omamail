@@ -233,7 +233,7 @@ These are the default keys. Every one of them can be changed in Settings (`,`).
 | `z` | Undo the last archive or move (while the status bar offers it) |
 | `R` | Refresh |
 | `,` | Settings |
-| `?` | About: version, author, source and license |
+| `?` | About: version, author, source and license; `u` there checks for updates |
 | `Esc` | Clear marks, then the search, then close |
 | `Ctrl+Enter` | Send (composer) |
 | `Ctrl+S` | Save the draft (composer) |
@@ -272,13 +272,17 @@ make them. Settings are grouped into six areas.
   the mail arrives.
 - **Writing.** A signature for each account.
 - **Other.** The download folder, how long the backend stays connected after
-  the window closes (0, 10 or 30 minutes), which accounts are left out of the
-  bar count, and the daily update check.
+  the window closes (0, 10 or 30 minutes), checking for updates now or once a
+  day, and which accounts are left out of the bar count.
 
 The choices are saved in `~/.config/omamail/settings.json`. Without that file
 Omamail behaves as it always did.
 
 ## Updates
+
+*Check for updates* in About (`?`) and in *Settings → Other* looks for a new
+version when you press it. If there is one, the button becomes *Review update*
+and opens a terminal that shows the changes and asks before installing.
 
 Once a day a user timer checks for new commits and posts a notification
 listing them. Click it, or run:
@@ -290,7 +294,9 @@ listing them. Click it, or run:
 This runs `omarchy plugin update`, which shows the diff before anything is
 installed. Read changes to `backend/`, `share/checksums/` and `install.sh` before accepting:
 `install.sh` verifies and installs that release binary (or builds `backend/`). Only then does it update the backend and restart the
-shell. The daily check fetches into `~/.cache/omamail/update.git` and never
+shell. If you installed from a checkout elsewhere, the button compares the
+latest GitHub release instead and replaces the installed copy with it; your
+checkout stays as it is. The daily check fetches into `~/.cache/omamail/update.git` and never
 touches the plugin folder. To turn it off for good:
 
 ```bash
@@ -304,7 +310,7 @@ changes besides enabling the plugin.
 
 | | |
 |---|---|
-| **Network** | The IMAP and SMTP server of each account you add (for Gmail `imap.gmail.com:993` and `smtp.gmail.com:465`), TLS only. TLS 1.3, or 1.2 for a server that has nothing newer. A daily `git fetch` of this repository for the update check, and downloading the checksum-verified release binary from this repository during install. |
+| **Network** | The IMAP and SMTP server of each account you add (for Gmail `imap.gmail.com:993` and `smtp.gmail.com:465`), TLS only. TLS 1.3, or 1.2 for a server that has nothing newer. A daily `git fetch` of this repository for the update check, a request to this repository on GitHub when you press *Check for updates*, and downloading the checksum-verified release binary from this repository during install. |
 | **Secrets** | The app password lives only in the keyring (`secret-tool`): never in argv, a file or a log. Access tokens from Online Accounts stay in memory. Notifications go straight to D-Bus and codes are piped to `wl-copy`, so senders, subjects and codes never appear in process arguments. The one exception is a mail link you click in another program, which the desktop passes as an argument. |
 | **Files** | Backend in `~/.local/lib/omamail/`, account settings and `settings.json` in `~/.config/omamail/`, image, build and update caches in `~/.cache/omamail/`, service state and saved headers in `~/.local/state/omamail/` (including `unread.json`, the INBOX unread count per account, which only you can read), the window's socket in `$XDG_RUNTIME_DIR/omamail/` (only you can open it), attachments in `$XDG_DOWNLOAD_DIR` (or `~/Downloads`) unless you choose another folder in Settings. |
 | **Desktop** | Launcher entry, mail link entry and icon in `~/.local/share/`; `omamail-watch.service`, `omamail-update-check.service` and `.timer` in `~/.config/systemd/user/`. |

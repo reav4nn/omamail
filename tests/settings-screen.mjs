@@ -93,6 +93,13 @@ test('Enter opens the area from the list and changes the row inside it', () => {
   assert.deepEqual(area.log, [['activate'], ['activate'], ['activate']]);
 });
 
+test('a held Enter does not press a row again', () => {
+  const {s, area} = screen();
+  s.route(ev(Qt.Key_L, 'l'));
+  s.route(ev(Qt.Key_Return, '\r')); s.route({...ev(Qt.Key_Return, '\r'), isAutoRepeat: true});
+  assert.deepEqual(area.log, [['activate']]);
+});
+
 test('an area with nothing in it cannot be entered', () => {
   const {s} = screen(null);
   s.areaLoader.item = null;
