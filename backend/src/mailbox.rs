@@ -3,12 +3,13 @@ use crate::liveness;
 use crate::send::{BuiltDraft, DraftRef};
 use crate::signin::{self, TokenError};
 use crate::utf7;
-use imap::types::{Fetch, Flag, NameAttribute, UnsolicitedResponse};
+use imap::types::{Fetch, Flag, UnsolicitedResponse};
+use imap_proto::{MailboxDatum, Response, StatusAttribute};
 use mail_parser::{Address, MessageParser};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 type Session = imap::Session<Stream>;
 
 const HEADER_FETCH: &str =
-    "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE CONTENT-TYPE)])";
+    "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE CONTENT-TYPE)])";
 const RECIPIENT_FETCH: &str = "(UID BODY.PEEK[HEADER.FIELDS (TO CC)]<0.4096>)";
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(45);
 /// Ending IDLE: the connection is dropped right after (see `idle`), so the
@@ -349,6 +350,61 @@ pub struct Folder {
     pub unread: u32,
 }
 
+#[derive(Default)]
+struct FolderListing {
+    folders: Vec<Folder>,
+    delimiter: Option<String>,
+    unread: HashMap<String, u32>,
+}
+
+impl FolderListing {
+    fn add(&mut self, path: &str, delim: &str, flags: Vec<&str>, gmail: bool) {
+        let attrs: Vec<_> = flags.iter().map(|a| a.to_ascii_lowercase()).collect();
+        if attrs
+            .iter()
+            .any(|a| a == "\\noselect" || a == "\\nonexistent")
+        {
+            return;
+        }
+
+        let role = if path.eq_ignore_ascii_case("INBOX") {
+            Some("inbox")
+        } else {
+            attrs.iter().find_map(|a| match a.as_str() {
+                "\\flagged" => Some("flagged"),
+                "\\sent" => Some("sent"),
+                "\\drafts" => Some("drafts"),
+                "\\all" => Some("all"),
+                "\\archive" if !gmail => Some("archive"),
+                "\\junk" => Some("junk"),
+                "\\trash" => Some("trash"),
+                "\\important" => Some("important"),
+                _ => None,
+            })
+        };
+        if role == Some("important") {
+            return;
+        }
+        self.delimiter = Some(delim.to_string());
+        let mut name = if role == Some("inbox") {
+            "Inbox".to_string()
+        } else {
+            utf7::decode(path)
+        };
+        // Some servers keep every folder inside the inbox.
+        let prefix = format!("{}{delim}", if gmail { "[Gmail]" } else { "INBOX" });
+        if let Some(stripped) = name.strip_prefix(&prefix) {
+            name = stripped.to_string();
+        }
+        self.folders.push(Folder {
+            path: path.to_string(),
+            name,
+            role,
+            unread: 0,
+        });
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Person {
     pub name: String,
@@ -663,6 +719,17 @@ fn expand_uids(set: &str, max: usize) -> Option<Vec<u32>> {
     Some(uids)
 }
 
+/// Only the most recently listed folders need sizes for read-ahead. A UID
+/// identifies one immutable message within a folder and UIDVALIDITY.
+const SIZE_FOLDERS: usize = 16;
+const SIZES_PER_FOLDER: usize = 1024;
+
+struct FolderSizes {
+    path: String,
+    validity: u32,
+    by_uid: HashMap<u32, u32>,
+}
+
 /// One IMAP connection. Not shared between threads: each thread owns its own.
 pub struct Mailbox {
     account: Account,
@@ -676,6 +743,7 @@ pub struct Mailbox {
     uidvalidity: u32,
     /// Per-folder sender/subject index for substring search (see `search`).
     indexes: HashMap<String, HeaderIndex>,
+    sizes: VecDeque<FolderSizes>,
     pub exists: u32,
     pub uidnext: u32,
     /// The server announced new messages (EXISTS) in a reply to some other
@@ -717,6 +785,7 @@ impl Mailbox {
             delimiter: "/".into(),
             uidvalidity: 0,
             indexes: HashMap::new(),
+            sizes: VecDeque::new(),
             exists: 0,
             uidnext: 0,
             arrived: false,
@@ -889,11 +958,14 @@ impl Mailbox {
         // once saves a round trip on every reconnect.
         if !self.capabilities_known {
             let caps = session.capabilities()?;
-            self.capabilities = ["MOVE", "UIDPLUS", "X-GM-EXT-1", "LITERAL+", "LITERAL-", "IDLE"]
-                .into_iter()
-                .filter(|c| caps.has_str(c))
-                .map(String::from)
-                .collect();
+            self.capabilities = [
+                "MOVE", "UIDPLUS", "X-GM-EXT-1", "LITERAL+", "LITERAL-", "IDLE",
+                "LIST-STATUS", "SPECIAL-USE",
+            ]
+            .into_iter()
+            .filter(|c| caps.has_str(c))
+            .map(String::from)
+            .collect();
             // Outlook with IMAP turned off lets one in, and then says "User is
             // authenticated but not connected" to everything.
             if self.account.sign_in == SignIn::Microsoft
@@ -927,6 +999,7 @@ impl Mailbox {
         }
         self.tracked = None;
         self.selected = None;
+        self.sizes.clear();
     }
 
     /// Drops a connection whose stream can no longer be trusted, without
@@ -936,6 +1009,7 @@ impl Mailbox {
         self.session = None;
         self.tracked = None;
         self.selected = None;
+        self.sizes.clear();
         if let Ok(mut b) = self.read_budget.lock() {
             *b = BudgetState::default();
         }
@@ -1047,66 +1121,93 @@ impl Mailbox {
 
     // ------------------------------------------------------------- folders
 
+    /// LIST-STATUS interleaves folder names and counts. Match them by path,
+    /// since status lines need not follow the corresponding name immediately.
+    fn folder_listing(&mut self, combined: bool) -> MailResult<FolderListing> {
+        let command = if !combined {
+            r#"LIST "" "*""#
+        } else if self.has_capability("SPECIAL-USE") {
+            r#"LIST "" "*" RETURN (SPECIAL-USE STATUS (UNSEEN))"#
+        } else {
+            r#"LIST "" "*" RETURN (STATUS (UNSEEN))"#
+        };
+        let raw = match self.session()?.run_command_and_read_response(command) {
+            Ok(raw) => raw,
+            Err(imap::Error::Parse(_)) if combined => {
+                // imap 2.4 may have stopped mid-reply. Let run reconnect and
+                // use plain LIST on the new connection.
+                self.capabilities.remove("LIST-STATUS");
+                return Err(MailError::Network("invalid LIST-STATUS response".into()));
+            }
+            Err(imap::Error::Bad(words)) if combined => {
+                // Not understood, so don't ask again. A NO may pass.
+                self.capabilities.remove("LIST-STATUS");
+                return Err(MailError::Server(words));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let gmail = self.has_capability("X-GM-EXT-1");
+        let mut listing = FolderListing::default();
+        let mut rest = raw.as_slice();
+        while !rest.is_empty() {
+            let (next, response) = imap_proto::parse_response(rest)
+                .map_err(|_| MailError::Server("invalid folder listing".into()))?;
+            rest = next;
+            let Response::MailboxData(data) = response else { continue };
+            match data {
+                MailboxDatum::Status { mailbox, status } if combined => {
+                    for item in status {
+                        if let StatusAttribute::Unseen(n) = item {
+                            listing.unread.insert(mailbox.to_string(), n);
+                        }
+                    }
+                }
+                MailboxDatum::List { flags, delimiter, name } => {
+                    listing.add(name, delimiter.unwrap_or("/"), flags, gmail);
+                }
+                MailboxDatum::Exists(_) | MailboxDatum::Recent(_) => self.arrived = true,
+                _ => {}
+            }
+        }
+        Ok(listing)
+    }
+
     pub fn folders(&mut self, with_counts: bool) -> MailResult<Vec<Folder>> {
         self.run(|mb| {
             let gmail = mb.has_capability("X-GM-EXT-1");
-            let mut delimiter = "/".to_string();
-            let names = mb.session()?.list(Some(""), Some("*"))?;
-            let mut found: Vec<Folder> = Vec::new();
-            for n in names.iter() {
-                let attrs: Vec<String> = n
-                    .attributes()
-                    .iter()
-                    .map(|a| match a {
-                        NameAttribute::NoSelect => "\\noselect".to_string(),
-                        NameAttribute::Custom(c) => c.to_ascii_lowercase(),
-                        _ => String::new(),
-                    })
-                    .collect();
-                if attrs
-                    .iter()
-                    .any(|a| a == "\\noselect" || a == "\\nonexistent")
-                {
-                    continue;
+            let listing = if with_counts && mb.has_capability("LIST-STATUS") {
+                match mb.folder_listing(true) {
+                    Ok(list) if !list.folders.is_empty() => {
+                        // Without SPECIAL-USE a server can mark virtual folders
+                        // only in plain LIST. Gmail may also omit its flags in
+                        // RETURN. Confirm roles before showing filing actions.
+                        let missing_roles = if gmail {
+                            list.folders.iter().any(|f| {
+                                f.role.is_none()
+                                    && (f.path.starts_with("[Gmail]/") || f.path.starts_with("[GoogleMail]/"))
+                            })
+                        } else {
+                            !mb.has_capability("SPECIAL-USE")
+                        };
+                        if missing_roles {
+                            let mut plain = mb.folder_listing(false)?;
+                            plain.unread = list.unread;
+                            plain
+                        } else {
+                            list
+                        }
+                    }
+                    Ok(_) => {
+                        mb.capabilities.remove("LIST-STATUS");
+                        mb.folder_listing(false)?
+                    }
+                    Err(MailError::Server(_)) => mb.folder_listing(false)?,
+                    Err(e) => return Err(e),
                 }
-                let path = n.name().to_string();
-                let role = if path.eq_ignore_ascii_case("INBOX") {
-                    Some("inbox")
-                } else {
-                    attrs.iter().find_map(|a| match a.as_str() {
-                        "\\flagged" => Some("flagged"),
-                        "\\sent" => Some("sent"),
-                        "\\drafts" => Some("drafts"),
-                        "\\all" => Some("all"),
-                        "\\archive" if !gmail => Some("archive"),
-                        "\\junk" => Some("junk"),
-                        "\\trash" => Some("trash"),
-                        "\\important" => Some("important"),
-                        _ => None,
-                    })
-                };
-                if role == Some("important") {
-                    continue;
-                }
-                let delim = n.delimiter().unwrap_or("/");
-                delimiter = delim.to_string();
-                let mut name = if role == Some("inbox") {
-                    "Inbox".to_string()
-                } else {
-                    utf7::decode(&path)
-                };
-                // Some servers keep every folder inside the inbox.
-                let prefix = format!("{}{delim}", if gmail { "[Gmail]" } else { "INBOX" });
-                if let Some(stripped) = name.strip_prefix(&prefix) {
-                    name = stripped.to_string();
-                }
-                found.push(Folder {
-                    path,
-                    name,
-                    role,
-                    unread: 0,
-                });
-            }
+            } else {
+                mb.folder_listing(false)?
+            };
+            let mut found = listing.folders;
             // In Gmail a folder with such a name is a label like any other.
             if !gmail {
                 name_roles(&mut found);
@@ -1120,8 +1221,13 @@ impl Mailbox {
                 )
             });
             if with_counts {
-                for f in found.iter_mut() {
+                for f in &mut found {
                     if matches!(f.role, Some("inbox") | Some("junk") | None) {
+                        if let Some(&count) = listing.unread.get(&f.path) {
+                            f.unread = count;
+                            continue;
+                        }
+                        // A missing STATUS is different from zero unread.
                         f.unread = match mb.status(&f.path, "UNSEEN") {
                             Ok(n) => n,
                             Err(MailError::Server(_)) => 0,
@@ -1131,7 +1237,7 @@ impl Mailbox {
                 }
             }
             mb.folders = Some(found.clone());
-            mb.delimiter = delimiter;
+            mb.delimiter = listing.delimiter.unwrap_or_else(|| "/".into());
             Ok(found)
         })
     }
@@ -1260,6 +1366,7 @@ impl Mailbox {
         self.exists = mailbox.exists;
         self.uidnext = mailbox.uid_next.unwrap_or(0);
         self.uidvalidity = mailbox.uid_validity.unwrap_or(0);
+        self.sizes.retain(|s| s.path != path || s.validity == self.uidvalidity);
         self.selected = Some(path.to_string());
         Ok(())
     }
@@ -1308,6 +1415,7 @@ impl Mailbox {
             }
             let lo = hi.saturating_sub(limit - 1).max(1);
             let fetches = mb.session()?.fetch(format!("{lo}:{hi}"), HEADER_FETCH)?;
+            mb.remember_sizes(&fetches);
             let messages = listed(&fetches);
             Ok(Page {
                 messages,
@@ -1331,7 +1439,9 @@ impl Mailbox {
             let lo = saved.messages.iter().map(|m| m.uid).min().unwrap_or(0);
             let hi = saved.messages.iter().map(|m| m.uid).max().unwrap_or(0);
             let mut marks: HashMap<u32, (bool, bool)> = HashMap::new();
-            for f in mb.session()?.uid_fetch(format!("{lo}:{hi}"), "(UID FLAGS)")?.iter() {
+            let fetches = mb.session()?.uid_fetch(format!("{lo}:{hi}"), "(UID FLAGS RFC822.SIZE)")?;
+            mb.remember_sizes(&fetches);
+            for f in fetches.iter() {
                 if let Some(uid) = f.uid.filter(|u| (lo..=hi).contains(u)) {
                     let flags = f.flags();
                     marks.insert(uid, (flags.contains(&Flag::Seen), flags.contains(&Flag::Flagged)));
@@ -1355,6 +1465,7 @@ impl Mailbox {
             if mb.uidnext > hi + 1 {
                 // `N:*` also answers with the highest UID when it is below N.
                 let fetches = mb.session()?.uid_fetch(format!("{}:*", hi + 1), HEADER_FETCH)?;
+                mb.remember_sizes(&fetches);
                 messages.extend(listed(&fetches).into_iter().filter(|m| m.uid > hi));
             }
             messages.sort_by_key(|m| std::cmp::Reverse(m.uid));
@@ -1520,6 +1631,7 @@ impl Mailbox {
         }
         let set = uid_set(uids)?;
         let fetches = self.session()?.uid_fetch(set, HEADER_FETCH)?;
+        self.remember_sizes(&fetches);
         Ok(listed(&fetches))
     }
 
@@ -1591,6 +1703,30 @@ impl Mailbox {
         }
     }
 
+    fn remember_sizes(&mut self, fetches: &[Fetch]) {
+        let Some(path) = &self.selected else { return };
+        if self.uidvalidity == 0 || fetches.is_empty() {
+            return;
+        }
+        let mut sizes = self.sizes.iter().position(|s| s.path == *path)
+            .and_then(|i| self.sizes.remove(i))
+            .unwrap_or_else(|| FolderSizes {
+                path: path.clone(),
+                validity: self.uidvalidity,
+                by_uid: HashMap::new(),
+            });
+        for f in fetches {
+            if let (Some(uid), Some(size)) = (f.uid, f.size) {
+                if sizes.by_uid.len() >= SIZES_PER_FOLDER && !sizes.by_uid.contains_key(&uid) {
+                    sizes.by_uid.clear();
+                }
+                sizes.by_uid.insert(uid, size);
+            }
+        }
+        self.sizes.push_front(sizes);
+        self.sizes.truncate(SIZE_FOLDERS);
+    }
+
     /// The sizes of `uids` in bytes, as the server counts them, bounded by
     /// response bytes and `deadline` for read-ahead.
     pub fn sizes_within(
@@ -1600,7 +1736,6 @@ impl Mailbox {
         expected_validity: u32,
         deadline: Instant,
     ) -> MailResult<HashMap<u32, u32>> {
-        let set = uid_set(uids)?;
         self.with_budget(
             PREFETCH_SIZES_BYTES,
             PREFETCH_SIZES_BYTES.saturating_add(PREFETCH_OVERHEAD),
@@ -1608,8 +1743,22 @@ impl Mailbox {
             |mb| {
                 mb.select(path, false)?;
                 mb.reject_reused_uids(expected_validity)?;
-                let fetches = mb.session()?.uid_fetch(&set, "(UID RFC822.SIZE)")?;
-                Ok(fetches.iter().filter_map(|f| Some((f.uid?, f.size?))).collect())
+                let cached = mb.sizes.iter().find(|s| s.path == path && s.validity == expected_validity);
+                let mut sizes = HashMap::new();
+                let mut missing = Vec::new();
+                for &uid in uids {
+                    if let Some(&size) = cached.and_then(|s| s.by_uid.get(&uid)) {
+                        sizes.insert(uid, size);
+                    } else {
+                        missing.push(uid);
+                    }
+                }
+                if !missing.is_empty() {
+                    let fetches = mb.session()?.uid_fetch(uid_set(&missing)?, "(UID RFC822.SIZE)")?;
+                    mb.remember_sizes(&fetches);
+                    sizes.extend(fetches.iter().filter_map(|f| Some((f.uid?, f.size?))));
+                }
+                Ok(sizes)
             },
         )
     }
@@ -1975,6 +2124,7 @@ impl Mailbox {
                 uids.push(this);
             }
             let fetches = mb.session()?.uid_fetch(uid_set(&uids)?, HEADER_FETCH)?;
+            mb.remember_sizes(&fetches);
             let mut messages: Vec<Summary> = fetches
                 .iter()
                 .filter(|f| f.header().is_some() && (f.uid == Some(this) || !f.flags().contains(&Flag::Draft)))

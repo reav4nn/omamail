@@ -7,8 +7,8 @@
 //!   event    {"event": "changed", "folder": "INBOX", "session": token}
 //! Requests run one at a time on a worker thread that owns the IMAP
 //! connection; a second connection sits in IDLE on INBOX to push changes.
-//! The one exception is `hold`, the mail being written in the window, which
-//! is answered as it is read (see drafts.rs).
+//! Rendering and sending run separately. The window's `hold` requests
+//! are answered as they are read (see drafts.rs).
 
 mod account_commands;
 mod drafts;
@@ -46,6 +46,9 @@ const PREFETCH_MAX: usize = 2;
 /// hold the one connection while the user waits for something else.
 const PREFETCH_BYTES: u32 = 1024 * 1024;
 const PREFETCH_TIMEOUT: Duration = Duration::from_secs(4);
+/// Limit the number of bodies being parsed in parallel. Downloading images
+/// is mostly waiting on other servers, so it doesn't take one of these.
+const MAX_RENDER_JOBS: usize = 4;
 /// Local request line and backlog caps between the window and the worker.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_PENDING: usize = 64;
@@ -205,6 +208,12 @@ struct Session {
     idle_stop: Arc<liveness::SocketCancel>,
 }
 
+struct Render {
+    owner: String,
+    images: bool,
+    job: std::thread::JoinHandle<()>,
+}
+
 struct Server {
     out: Out,
     session: Option<Session>,
@@ -212,7 +221,7 @@ struct Server {
     boot: String,
     epoch: u64,
     sending: Arc<AtomicBool>,
-    images: Vec<(String, std::thread::JoinHandle<()>)>,
+    renders: Vec<Render>,
     credential_error: String,
     /// Body cache keyed by folder, UID, and the UIDVALIDITY it was fetched
     /// under. A rebuilt mailbox reuses UIDs, so a hit under another
@@ -221,7 +230,7 @@ struct Server {
     /// Requests sent to the worker and not yet taken off the channel.
     pending: Arc<AtomicUsize>,
     /// A body served from `raw_cache` that still has to be marked read. The
-    /// mark goes out after the reply, so a cached open shows at once.
+    /// mark goes out once rendering is underway, so it never delays the view.
     deferred_seen: Option<(String, u32, u32)>,
     /// The last move, which `undo` can put back. Only the last one: the
     /// window offers it for a few seconds, like Gmail.
@@ -314,7 +323,7 @@ impl Server {
                     // The UI asks for this when its row is unread or only
                     // saved. The body is in memory, so a failed mark (offline)
                     // must not fail the open; the next list shows the flag.
-                    // It is sent right after the reply (`flush_deferred`).
+                    // The worker can send it while the view renders.
                     if mark_seen {
                         self.deferred_seen = Some((folder.to_string(), uid, expected_validity));
                     }
@@ -383,7 +392,7 @@ impl Server {
             return Ok(json!(warm));
         }
         let deadline = Instant::now() + PREFETCH_TIMEOUT;
-        // One small round trip first, so large mail is never read ahead.
+        // Only sizes missing from the list need a separate fetch.
         let sizes = match self.session()?.mailbox.sizes_within(&folder, &cold, validity, deadline) {
             Ok(sizes) => sizes,
             Err(_) => return Ok(json!(warm)),
@@ -434,7 +443,7 @@ impl Server {
         }
     }
 
-    /// None when the reply is sent later by another thread (see `send`).
+    /// None when another thread answers the request.
     fn handle(&mut self, req: &Value) -> Option<Reply> {
         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or_default();
         if cmd == "status" {
@@ -455,8 +464,8 @@ impl Server {
         if cmd == "send" {
             return self.send(req);
         }
-        if cmd == "open" && req.get("images").and_then(Value::as_bool) == Some(true) {
-            return self.open_with_images(req);
+        if cmd == "open" {
+            return self.open(req).err().map(Err);
         }
         Some(self.dispatch(cmd, req))
     }
@@ -517,18 +526,6 @@ impl Server {
                 let query = str_arg(req, "query")?.to_string();
                 self.session()
                     .and_then(|s| Ok(json!(s.mailbox.search(&folder, &query, 100)?)))
-            }
-            "open" => {
-                let folder = str_arg(req, "folder")?.to_string();
-                let uid = u32_arg(req, "uid")?;
-                let mark = req.get("mark").and_then(Value::as_bool).unwrap_or(true);
-                let validity = optional_u32(req, "uidvalidity");
-                let raw = self.raw(&folder, uid, mark, validity)?;
-                let observed = self.generation(&folder, validity);
-                Ok(stamp_validity(
-                    json!(message::render_for(&raw, uid, false, Some(self.active_id()))),
-                    observed,
-                ))
             }
             "prefetch" => self.prefetch(req),
             "flag" => {
@@ -719,32 +716,29 @@ impl Server {
         Ok(json!({"path": path, "opened": opened}))
     }
 
-    /// Downloading up to 40 remote images can take a while; it runs on its
-    /// own thread so the worker keeps serving the list and other mail.
-    fn open_with_images(&mut self, req: &Value) -> Option<Reply> {
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let folder = match str_arg(req, "folder") {
-            Ok(f) => f.to_string(),
-            Err(e) => return Some(Err(e)),
-        };
-        let uid = match u32_arg(req, "uid") {
-            Ok(u) => u,
-            Err(e) => return Some(Err(e)),
-        };
+    /// Keep the IMAP connection on this worker. Once the bytes are here,
+    /// parsing MIME, cleaning HTML and loading images can run independently.
+    fn open(&mut self, req: &Value) -> Result<(), Failure> {
+        let folder = str_arg(req, "folder")?;
+        let uid = u32_arg(req, "uid")?;
+        let images = req.get("images").and_then(Value::as_bool).unwrap_or(false);
+        let mark = !images && req.get("mark").and_then(Value::as_bool).unwrap_or(true);
         let validity = optional_u32(req, "uidvalidity");
-        let raw = match self.raw(&folder, uid, false, validity) {
-            Ok(raw) => raw,
-            Err(e) => return Some(Err(e)),
-        };
-        let observed = self.generation(&folder, validity);
-        let out = self.out.clone();
+        let raw = self.raw(folder, uid, mark, validity)?;
+        let observed = self.generation(folder, validity);
         let owner = self.active_id().to_owned();
-        self.images.retain(|(_, j)| !j.is_finished());
-        self.images.push((owner.clone(), std::thread::spawn(move || {
-            let view = stamp_validity(json!(message::render_for(&raw, uid, true, Some(&owner))), observed);
-            out.emit(&json!({"id": id, "ok": true, "data": view}));
-        })));
-        None
+        let account = owner.clone();
+        let out = self.out.clone();
+        let id = req["id"].clone();
+        let job = std::thread::Builder::new()
+            .spawn(move || {
+                let view = message::render_for(&raw, uid, images, Some(&account));
+                let data = stamp_validity(json!(view), observed);
+                out.emit(&json!({"id": id, "ok": true, "data": data}));
+            })
+            .map_err(|e| fail(format!("Could not start the message reader: {e}")))?;
+        self.renders.push(Render { owner, images, job });
+        Ok(())
     }
 
     /// Up to six addresses for what the composer has typed. The index is
@@ -1086,7 +1080,7 @@ const AHEAD: [&str; 2] = ["thread", "prefetch"];
 /// `open` goes first when only reads are ahead of it, and what is only read
 /// ahead (`AHEAD`) waits for everything else; a newer one replaces it. Those
 /// replaced are put in `dropped`, to be answered with nothing found.
-fn next_request(queue: &mut VecDeque<Value>, dropped: &mut Vec<Value>) -> Option<Value> {
+fn next_request(queue: &mut VecDeque<Value>, dropped: &mut Vec<Value>, can_open: bool) -> Option<Value> {
     for cmd in AHEAD {
         let asked: Vec<usize> = (0..queue.len()).filter(|&i| cmd_of(&queue[i]) == cmd).collect();
         if let Some((_, older)) = asked.split_last() {
@@ -1098,6 +1092,14 @@ fn next_request(queue: &mut VecDeque<Value>, dropped: &mut Vec<Value>) -> Option
     let mut pick = None;
     for (i, req) in queue.iter().enumerate() {
         if cmd_of(req) == "open" {
+            if !can_open && req["images"] != true {
+                // Leave opens in the bounded request queue, before fetching
+                // any bodies. Reads can still run up to the next change.
+                let at = queue.iter()
+                    .take_while(|r| reads_only(r) || cmd_of(r) == "open")
+                    .position(|r| reads_only(r) && !AHEAD.contains(&cmd_of(r)))?;
+                return queue.remove(at);
+            }
             pick = Some(i);
             break;
         }
@@ -1314,7 +1316,7 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
                 (Some(panel), Accounts::load()?)
             };
             Ok((panel, Server { out: worker_out.clone(), session: None, accounts, boot, epoch: 0,
-                credential_error: String::new(), sending, images: vec![],
+                credential_error: String::new(), sending, renders: vec![],
                 raw_cache: VecDeque::new(), pending: Arc::clone(&queued), deferred_seen: None, undo: None, undo_seq: 0, contacts: Arc::new(Mutex::new(None)), inbox: worker_inbox, visiting: None }))
         });
         let (_panel, mut server) = match init {
@@ -1345,7 +1347,9 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
                 queue.push_back(req);
             }
             let mut dropped = Vec::new();
-            let next = next_request(&mut queue, &mut dropped);
+            server.renders.retain(|r| !r.job.is_finished());
+            let parsing = server.renders.iter().filter(|r| !r.images).count();
+            let next = next_request(&mut queue, &mut dropped, parsing < MAX_RENDER_JOBS);
             let taken = dropped.len() + usize::from(next.is_some());
             if taken > 0 {
                 server.pending.fetch_sub(taken, Ordering::AcqRel);
@@ -1356,7 +1360,16 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
                     .for_client(client_of(&req))
                     .emit(&json!({"id": req.get("id").cloned().unwrap_or(Value::Null), "ok": true, "data": nothing}));
             }
-            let Some(req) = next else { continue };
+            let Some(req) = next else {
+                // All render slots are taken and an open is waiting. Wake
+                // immediately for new work, otherwise recheck the slots.
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(req) => queue.push_back(req),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                continue;
+            };
             if req.get(CHORE).is_some() {
                 server.out = worker_out.events();
                 server.do_chore(&req);
@@ -1464,27 +1477,45 @@ mod tests {
     fn open_runs_ahead_of_queued_reads() {
         let mut q = queue_of(&["list", "folders", "open"]);
         let mut dropped = vec![];
-        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped).unwrap()), "open");
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true).unwrap()), "open");
         assert_eq!(cmds(&q), ["list", "folders"]);
+    }
+
+    #[test]
+    fn busy_renderers_leave_opens_queued_but_let_reads_through() {
+        let mut q = queue_of(&["open", "open", "folders", "move", "list"]);
+        let mut dropped = vec![];
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, false).unwrap()), "folders");
+        assert!(next_request(&mut q, &mut dropped, false).is_none());
+        assert_eq!(cmds(&q), ["open", "open", "move", "list"]);
+        assert_eq!(next_request(&mut q, &mut dropped, true).unwrap()["id"], 0);
+        assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn slow_image_downloads_hold_nothing_back() {
+        let mut q: VecDeque<Value> = [json!({"id": 0, "cmd": "open", "images": true}), json!({"id": 1, "cmd": "move"})].into();
+        assert_eq!(next_request(&mut q, &mut vec![], false).unwrap()["id"], 0);
+        assert_eq!(next_request(&mut q, &mut vec![], false).unwrap()["id"], 1);
     }
 
     #[test]
     fn open_never_passes_a_change() {
         let mut q = queue_of(&["folders", "move", "open"]);
         let mut dropped = vec![];
-        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped).unwrap()), "folders");
-        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped).unwrap()), "move");
-        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped).unwrap()), "open");
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true).unwrap()), "folders");
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true).unwrap()), "move");
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true).unwrap()), "open");
     }
 
     #[test]
     fn read_ahead_waits_and_only_the_newest_is_kept() {
         let mut q = queue_of(&["prefetch", "unread", "prefetch"]);
         let mut dropped = vec![];
-        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped).unwrap()), "unread");
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true).unwrap()), "unread");
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0]["id"], 0);
-        let last = next_request(&mut q, &mut dropped).unwrap();
+        let last = next_request(&mut q, &mut dropped, true).unwrap();
         assert_eq!(last["id"], 2);
         assert!(q.is_empty());
     }
@@ -1493,7 +1524,7 @@ mod tests {
     fn a_conversation_waits_like_the_read_ahead_does() {
         let mut q = queue_of(&["thread", "prefetch", "thread", "folders", "open"]);
         let mut dropped = vec![];
-        let order: Vec<String> = std::iter::from_fn(|| next_request(&mut q, &mut dropped))
+        let order: Vec<String> = std::iter::from_fn(|| next_request(&mut q, &mut dropped, true))
             .map(|r| format!("{}{}", cmd_of(&r), r["id"]))
             .collect();
         assert_eq!(order, ["open4", "folders3", "prefetch1", "thread2"]);
@@ -1720,7 +1751,7 @@ mod tests {
         ));
 
         let mut dropped = Vec::new();
-        let next = next_request(&mut queue, &mut dropped).unwrap();
+        let next = next_request(&mut queue, &mut dropped, true).unwrap();
         assert_eq!(next["id"], 2);
         queued.fetch_sub(1 + dropped.len(), Ordering::AcqRel);
 

@@ -60,6 +60,8 @@ class Store:
         self.append_answer = None   # 'no': refuse; 'drop': store it, then cut the line
         self.lost = []
         self.fetch_delay = 0
+        self.list_status = None
+        self.lists = []
 
     def add(self, path, message):
         with self.lock:
@@ -154,10 +156,27 @@ class Imap(socketserver.StreamRequestHandler):
 
     def command(self, store, word, rest):
         if word == 'CAPABILITY':
-            self.send('* CAPABILITY IMAP4rev1 IDLE MOVE UIDPLUS X-GM-EXT-1 LITERAL+ SPECIAL-USE\r\n')
+            extra = ' LIST-STATUS' if store.list_status else ''
+            if store.list_status != 'unmarked':
+                extra += ' SPECIAL-USE'
+            self.send(f'* CAPABILITY IMAP4rev1 IDLE MOVE UIDPLUS X-GM-EXT-1 LITERAL+{extra}\r\n')
         elif word == 'LIST':
-            for path in store.folders:
-                self.send(f'* LIST (\\HasNoChildren{" " + ATTRS[path] if path in ATTRS else ""}) "/" "{path}"\r\n')
+            store.lists.append(rest)
+            counts = 'RETURN' in rest
+            if counts and store.list_status == 'refuse':
+                return 'BAD no extensions'
+            if counts and store.list_status == 'busy':
+                store.list_status = 'complete'
+                return 'NO [UNAVAILABLE] try again'
+            if counts and store.list_status == 'malformed':
+                self.send('* LIST broken\r\n')
+                return 'OK done'
+            for path, held in store.folders.items():
+                attr = ATTRS.get(path) if not counts or 'SPECIAL-USE' in rest else None
+                self.send(f'* LIST (\\HasNoChildren{" " + attr if attr else ""}) "/" "{path}"\r\n')
+                if counts and not (store.list_status == 'partial' and path == 'Projects'):
+                    unseen = sum('\\Seen' not in m.flags for m in held.values())
+                    self.send(f'* STATUS "{path}" (UNSEEN {unseen})\r\n')
         elif word == 'SELECT':
             path = unquote(rest.split(' ', 1)[1])
             if path not in store.folders:
@@ -454,6 +473,130 @@ DRAFT = dict(to='"Lee, Ann" <ann@example.test>', cc='carl@example.test', bcc='hi
 
 
 # ---- scenarios ---------------------------------------------------------------
+def all_unread_counts_take_one_command(desk):
+    store = desk.store
+    store.list_status = 'complete'
+    for path in (INBOX, SPAM, 'Projects', 'Projects', SENT):
+        store.deliver(path, mail('New'), seen=False)
+    w = desk.window()
+    folders = {f['path']: f for f in w.ok('folders')}
+    assert folders[INBOX]['unread'] == folders[SPAM]['unread'] == 1
+    assert folders['Projects']['unread'] == 2 and folders[SENT]['unread'] == 0
+    assert folders[TRASH]['role'] == 'trash' and folders[ALL]['role'] == 'all'
+    assert store.lists == ['LIST "" "*" RETURN (SPECIAL-USE STATUS (UNSEEN))'], store.lists
+    assert not [cmd for _, cmd in store.log if cmd.startswith('STATUS ')]
+
+
+def gmail_system_folders_keep_their_roles_without_special_use(desk):
+    desk.store.list_status = 'unmarked'
+    desk.store.deliver(INBOX, mail('New'), seen=False)
+    folders = {f['path']: f for f in desk.window().ok('folders')}
+    assert folders[TRASH]['role'] == 'trash' and folders[ALL]['role'] == 'all'
+    assert folders[INBOX]['unread'] == 1
+    assert ['RETURN' in cmd for cmd in desk.store.lists] == [True, False]
+    assert not [cmd for _, cmd in desk.store.log if cmd.startswith('STATUS ')]
+
+
+def missing_counts_are_asked_for_separately(desk):
+    desk.store.list_status = 'partial'
+    desk.store.deliver('Projects', mail('New'), seen=False)
+    counts = {f['path']: f['unread'] for f in desk.window().ok('folders')}
+    assert counts['Projects'] == 1
+    assert [cmd for _, cmd in desk.store.log if cmd.startswith('STATUS ')] == ['STATUS "Projects" (UNSEEN)']
+
+
+def a_refused_list_status_falls_back_to_list(desk):
+    desk.store.list_status = 'refuse'
+    desk.store.deliver(INBOX, mail('New'), seen=False)
+    w = desk.window()
+    for _ in range(2):
+        assert {f['path']: f['unread'] for f in w.ok('folders')}[INBOX] == 1
+    assert ['RETURN' in cmd for cmd in desk.store.lists] == [True, False, False]
+
+
+def a_passing_list_status_refusal_is_forgotten(desk):
+    desk.store.list_status = 'busy'
+    desk.store.deliver(INBOX, mail('New'), seen=False)
+    w = desk.window()
+    for _ in range(2):
+        assert {f['path']: f['unread'] for f in w.ok('folders')}[INBOX] == 1
+    assert ['RETURN' in cmd for cmd in desk.store.lists] == [True, False, True]
+
+
+def a_broken_list_status_is_retried_on_a_clean_connection(desk):
+    desk.store.list_status = 'malformed'
+    desk.store.deliver(INBOX, mail('New'), seen=False)
+    w = desk.window()
+    assert {f['path']: f['unread'] for f in w.ok('folders')}[INBOX] == 1
+    assert ['RETURN' in cmd for cmd in desk.store.lists] == [True, False]
+    assert w.ok('unread', folder=INBOX) == 1
+
+
+def read_ahead_uses_list_sizes_and_skips_large_messages(desk):
+    store = desk.store
+    small = store.deliver(INBOX, mail('Small'), seen=False)
+    big = store.deliver(INBOX, mail('Big', body='x' * 1048576))
+    w = desk.window()
+    validity = w.ok('list', folder=INBOX)['uidvalidity']
+    store.log.clear()
+    assert w.ok('prefetch', folder=INBOX, uids=[small, big], uidvalidity=validity) == [small]
+    fetches = [cmd for _, cmd in store.log if cmd.startswith('UID FETCH')]
+    assert len(fetches) == 1 and f'{small} (UID FLAGS BODY.PEEK[]' in fetches[0], fetches
+    view = w.ok('open', folder=INBOX, uid=small, uidvalidity=validity, mark=False)
+    assert view['subject'] == 'Small' and view['uidvalidity'] == validity
+    w.ok('open', folder=INBOX, uid=small, uidvalidity=validity, images=True)
+    assert w.ok('unread', folder=INBOX) == 1
+    w.ok('open', folder=INBOX, uid=small, uidvalidity=validity)
+    assert w.ok('unread', folder=INBOX) == 0
+
+
+def read_ahead_only_asks_for_unknown_sizes(desk):
+    store = desk.store
+    first = store.deliver(INBOX, mail('Saved'))
+    w = desk.window()
+    w.ok('list', folder=INBOX)
+    w.close()
+    w = desk.window()
+    validity = w.ok('list', folder=INBOX)['uidvalidity']
+    second = store.deliver(INBOX, mail('New'))
+    store.log.clear()
+    assert w.ok('prefetch', folder=INBOX, uids=[first, second], uidvalidity=validity) == [first, second]
+    sizes = [cmd for _, cmd in store.log if 'RFC822.SIZE' in cmd]
+    assert sizes == [f'UID FETCH {second} (UID RFC822.SIZE)'], sizes
+
+
+def read_ahead_respects_the_folder_and_uidvalidity(desk):
+    store = desk.store
+    uid = store.deliver(INBOX, mail('Large', body='x' * 1048576))
+    store.next['Projects'] = uid
+    store.validity['Projects'] = store.validity[INBOX]
+    store.deliver('Projects', mail('Small'))
+    w = desk.window()
+    old = w.ok('list', folder=INBOX)['uidvalidity']
+    assert w.ok('prefetch', folder='Projects', uids=[uid], uidvalidity=old) == [uid]
+    with store.lock:
+        store.validity[INBOX] += 1
+        store.folders[INBOX][uid].raw = mail('Rebuilt')
+    assert w.ok('prefetch', folder=INBOX, uids=[uid], uidvalidity=old + 1) == [uid]
+    assert w.ok('open', folder=INBOX, uid=uid, uidvalidity=old + 1)['subject'] == 'Rebuilt'
+
+
+def rapid_opens_answer_each_request_with_its_own_message(desk):
+    uids = [desk.store.deliver(INBOX, mail(f'Letter {i}')) for i in range(10)]
+    w = desk.window()
+    validity = w.ok('list', folder=INBOX)['uidvalidity']
+    expected = {}
+    for i, uid in enumerate(uids):
+        w.tell('open', folder=INBOX, uid=uid, mark=False, uidvalidity=validity)
+        expected[w.seq] = (uid, f'Letter {i}', validity)
+    while expected:
+        reply = json.loads(w.process.stdout.readline())
+        if 'id' in reply:
+            assert reply['ok'], reply
+            view = reply['data']
+            assert (view['uid'], view['subject'], view['uidvalidity']) == expected.pop(reply['id'])
+
+
 def saves_a_draft_and_replaces_it(desk):
     w = desk.window()
     first = w.ok('save_draft', **DRAFT, in_reply_to='<x@example.test>', references='<x@example.test>')

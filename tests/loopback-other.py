@@ -331,6 +331,31 @@ def folders_are_known_by_name(desk):
     assert roles == {INBOX: 'inbox', SENT: 'sent', DRAFTS: 'drafts', TRASH: 'trash', SPAM: 'junk', 'Projects': None}
 
 
+def list_status_keeps_folders_known_by_name(desk):
+    desk.store.can += ' LIST-STATUS SPECIAL-USE'
+    desk.store.deliver(SPAM, mail('New'), seen=False)
+    w = desk.signed_in()
+    folders = {f['path']: f for f in w.ok('folders')}
+    assert folders[SPAM]['role'] == 'junk' and folders[SPAM]['unread'] == 1
+    assert folders[TRASH]['role'] == 'trash' and folders[SENT]['role'] == 'sent'
+    assert desk.store.lists == ['LIST "" "*" RETURN (SPECIAL-USE STATUS (UNSEEN))']
+    assert not [cmd for _, cmd in desk.store.log if cmd.startswith('STATUS ')]
+
+
+def a_virtual_folder_marked_only_in_plain_list_keeps_its_mail(desk):
+    store = desk.store
+    store.can += ' LIST-STATUS'
+    store.folders[gmail.ALL], store.next[gmail.ALL], store.validity[gmail.ALL] = {}, 1, 99
+    uid = store.deliver(gmail.ALL, mail('One'))
+    w = desk.signed_in()
+    folders = {f['path']: f for f in w.ok('folders')}
+    assert folders[gmail.ALL]['role'] == 'all'
+    assert store.lists == ['LIST "" "*" RETURN (STATUS (UNSEEN))', 'LIST "" "*"']
+    assert not [cmd for _, cmd in store.log if cmd.startswith('STATUS ')]
+    assert w.ok('move', folder=gmail.ALL, uids=[uid], path='Projects')['copied']
+    assert uid in desk.folder(gmail.ALL) and len(desk.folder('Projects')) == 1
+
+
 def archiving_makes_the_folder_and_undo_takes_mail_back(desk):
     one, two = desk.store.deliver(INBOX, mail('One')), desk.store.deliver(INBOX, mail('Two'))
     w = desk.signed_in()

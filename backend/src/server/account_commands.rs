@@ -275,9 +275,9 @@ impl Server {
                 .ok_or_else(|| fail("Account no longer exists"))?
                 .clone();
             // A slow render may still be writing this account's images.
-            for (_, job) in self.images.extract_if(.., |(owner, _)| owner == id) {
-                job.join()
-                    .map_err(|_| fail("Image worker stopped unexpectedly"))?;
+            for render in self.renders.extract_if(.., |r| r.owner == id) {
+                render.job.join()
+                    .map_err(|_| fail("Message reader stopped unexpectedly"))?;
             }
             next.remove(id);
             let changed = next.active != self.accounts.active;

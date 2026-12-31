@@ -844,12 +844,13 @@ dependencies = [
 
 [[package]]
 name = "omamail"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "ammonia",
  "base64 0.22.1",
  "imagesize",
  "imap",
+ "imap-proto",
  "lettre",
  "libc",
  "mail-parser",
