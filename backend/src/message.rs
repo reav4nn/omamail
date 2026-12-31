@@ -1,7 +1,7 @@
 use crate::images;
 use crate::mailbox::{Person, display_text, is_format_char, people};
 use crate::otp;
-use crate::sanitize::{clean_html_resolved, clean_html_with, percent_decode, text_to_html};
+use crate::sanitize::{clean_html_resolved, clean_html_with, is_hidden_style, percent_decode, text_to_html};
 use mail_parser::{Encoding, Message, MessageParser, MessagePart, MimeHeaders, PartType};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -419,6 +419,18 @@ fn html_text(html: &str) -> String {
             continue;
         }
         let Some(end) = tag.find('>') else { break };
+        // The reader removes hidden elements (preheaders, teasers), so a
+        // reply or forward must not quote them either.
+        if !closing && hides(&tag[name.len()..end]) {
+            marked.push_str(&rest[..open]);
+            let is = |names: &[&str]| names.iter().any(|n| name.eq_ignore_ascii_case(n));
+            rest = if is(&["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]) {
+                &tag[end + 1..]
+            } else {
+                after_open(&tag[end + 1..], name)
+            };
+            continue;
+        }
         marked.push_str(&rest[..open + end + 2]);
         rest = &tag[end + 1..];
         match name.to_ascii_lowercase().as_str() {
@@ -461,6 +473,101 @@ fn html_text(html: &str) -> String {
         }
     }
     text
+}
+
+/// Whether a start tag's attributes (`attrs`, after its name) hide the
+/// element, as the reader judges it: a `hidden` attribute, or a style that
+/// hides it.
+fn hides(attrs: &str) -> bool {
+    let mut rest = attrs;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
+        if rest.is_empty() {
+            return false;
+        }
+        let len = rest.find(|c: char| c.is_whitespace() || c == '=' || c == '/').unwrap_or(rest.len());
+        if len == 0 {
+            rest = &rest[1..];
+            continue;
+        }
+        let name = &rest[..len];
+        rest = rest[len..].trim_start();
+        let mut value = "";
+        if let Some(v) = rest.strip_prefix('=') {
+            let v = v.trim_start();
+            (value, rest) = match v.chars().next() {
+                Some(q @ ('"' | '\'')) => v[1..].split_once(q).unwrap_or((&v[1..], "")),
+                _ => v.split_at(v.find(char::is_whitespace).unwrap_or(v.len())),
+            };
+        }
+        if name.eq_ignore_ascii_case("hidden") || (name.eq_ignore_ascii_case("style") && is_hidden_style(value)) {
+            return true;
+        }
+    }
+}
+
+/// What follows the end of the `name` element whose start tag came just
+/// before `html`; nothing when it never ends. A `<p>`, list item or table
+/// part may leave out its end tag, so it also ends where HTML ends it.
+fn after_open<'a>(html: &'a str, name: &str) -> &'a str {
+    let name = name.to_ascii_lowercase();
+    // What holds elements like this one: inside another of these, the tags
+    // that would end this one belong to that.
+    let holders: &[&str] = match name.as_str() {
+        "li" => &["ul", "ol"],
+        "dt" | "dd" => &["dl"],
+        "tr" | "td" | "th" => &["table"],
+        "option" => &["select"],
+        "p" => &[],
+        _ => &[name.as_str()],
+    };
+    let mut depth = 0;
+    let mut rest = html;
+    while let Some(lt) = rest.find('<') {
+        let from = &rest[lt..];
+        let tag = &from[1..];
+        rest = tag;
+        let closing = tag.starts_with('/');
+        let inner = &tag[usize::from(closing)..];
+        let len = inner.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(inner.len());
+        let other = inner[..len].to_ascii_lowercase();
+        if depth == 0 {
+            if closing && other == name {
+                return tag.split_once('>').map_or("", |(_, after)| after);
+            }
+            if ends_unclosed(&name, &other, closing) {
+                return from;
+            }
+        }
+        if holders.contains(&other.as_str()) {
+            depth = if closing { depth - 1 } else { depth + 1 };
+        }
+    }
+    ""
+}
+
+/// Whether the tag `other` ends an open `name` that has no end tag.
+fn ends_unclosed(name: &str, other: &str, closing: bool) -> bool {
+    match (name, closing) {
+        // Blocks don't fit in a paragraph, and one that closes was around it.
+        ("p", _) => [
+            "address", "article", "aside", "blockquote", "center", "dd", "details", "div", "dl", "dt", "fieldset", "figure",
+            "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre",
+            "section", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
+        ]
+        .contains(&other),
+        ("li", false) => other == "li",
+        ("li", true) => ["ul", "ol"].contains(&other),
+        ("dt" | "dd", false) => ["dt", "dd"].contains(&other),
+        ("dt" | "dd", true) => other == "dl",
+        ("td" | "th", false) => ["td", "th", "tr", "tbody", "thead", "tfoot"].contains(&other),
+        ("td" | "th", true) => ["tr", "tbody", "thead", "tfoot", "table"].contains(&other),
+        ("tr", false) => ["tr", "tbody", "thead", "tfoot"].contains(&other),
+        ("tr", true) => ["tbody", "thead", "tfoot", "table"].contains(&other),
+        ("option", false) => ["option", "optgroup"].contains(&other),
+        ("option", true) => ["optgroup", "select"].contains(&other),
+        _ => false,
+    }
 }
 
 /// What follows the closing tag of `name`; nothing when it is never closed.
@@ -698,6 +805,37 @@ JVBERi0=\r\n\
     }
 
     #[test]
+    fn replies_and_forwards_leave_out_what_the_reader_hides() {
+        for (html, text) in [
+            ("<div style=\"display:none;max-height:0\">Preview text</div><p>Hello</p>", "Hello"),
+            ("<div style=\"display: none\"><div>nested</div>more</div><p>Hi</p>", "Hi"),
+            ("<span hidden>x</span>Hi <span HIDDEN=\"until-found\">y</span>there", "Hi there"),
+            ("<table><tr><td style='opacity:0'>teaser</td><td>Shown</td></tr></table>", "Shown"),
+            ("<div style=display:none>a</div><p style=\"color:red\">Kept</p>", "Kept"),
+            ("<p>One <img hidden src=x>two<br hidden>three</p>", "One twothree"),
+            ("<meta hidden><p hidden>unclosed<p>Next<li hidden>a<li>b", "Next\n- b"),
+            ("<p>Before</p><div hidden>never closed<p>rest", "Before"),
+            // No end tag: it ends with what is around it, or at the next block.
+            ("<p hidden>teaser<div>Hello</div>", "Hello"),
+            ("<div><p hidden>teaser</div>Hello", "Hello"),
+            ("<table><tr><td hidden>x</tr></table>Hello", "Hello"),
+            ("<table><tr hidden><td>x</table>Hello", "Hello"),
+            ("<ul><li hidden>x</ul>Hello", "Hello"),
+            ("<dl><dt hidden>x<dd>Shown</dl>", "Shown"),
+            // A table or list inside a hidden cell or item is hidden with it.
+            ("<table><tr><td hidden><table><tr><td>Preview</td></tr></table>more</td><td>Shown</td></tr></table>", "Shown"),
+            ("<ul><li hidden>a<ul><li>b</li></ul>c</li><li>Shown</li></ul>", "- Shown"),
+        ] {
+            assert_eq!(plain_text(&html_mail(html)).trim(), text, "{html}");
+        }
+        let raw = html_mail("<div style=\"display:none\">Preview text</div><p>Visible</p>");
+        for mode in ["reply", "forward"] {
+            let body = draft(&raw, mode, "me@example.test").unwrap().body;
+            assert!(body.contains("Visible") && !body.contains("Preview"), "{mode}: {body}");
+        }
+    }
+
+    #[test]
     fn a_code_is_found_however_its_digits_are_laid_out() {
         let code = |html: &str| find_code("Your verification code", &html_mail(html));
         let cells: String = "483920".chars().map(|d| format!("<td>{d}</td>")).collect();
@@ -721,6 +859,10 @@ JVBERi0=\r\n\
         plain_text(&html_mail(&"<div".repeat(500_000)));
         plain_text(&html_mail(&"< ".repeat(500_000)));
         plain_text(&html_mail(&"<!--".repeat(500_000)));
+        plain_text(&html_mail(&"<div hidden><div>".repeat(200_000)));
+        plain_text(&html_mail(&"<p hidden>x".repeat(200_000)));
+        plain_text(&html_mail(&"<td hidden><table>".repeat(200_000)));
+        plain_text(&html_mail(&format!("<div style=\"{}", " ".repeat(1_000_000))));
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
