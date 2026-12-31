@@ -31,6 +31,9 @@ Item {
   readonly property int titleSize: Math.round(Style.font.body * 1.67 * zoom)
   readonly property int smallSize: Math.max(11, Math.round(Style.font.body * zoom) - 1)
   readonly property int lineHeight: Fmt.lineHeight(reading.spacing)
+  // Bold in the reader's face: the title, and bold text in the mail.
+  readonly property int boldWeight: boldFace.weight
+  BoldWeight { id: boldFace; font.family: root.readingFamily }
   readonly property var preview: app.preview
   // The placeholder waits a moment, so a body already in memory never
   // flashes it.
@@ -77,6 +80,7 @@ Item {
     + " div, li { line-height: " + lineHeight + "%; }"
     + " h3 { font-size: " + Math.round(readingSize * 1.3) + "px; margin-top: 4px; margin-bottom: 10px; }"
     + " h4 { font-size: " + readingSize + "px; margin-top: 2px; margin-bottom: 6px; }"
+    + " b, strong, th, h3, h4 { font-weight: " + boldWeight + "; }"
     // The one blank the sanitizer leaves between cards and sections: a
     // line of body text tall.
     + " p.gap { margin: 0px; font-size: " + readingSize + "px; line-height: 100%; }"
@@ -104,6 +108,7 @@ Item {
       : "Select a message"
     color: root.app.viewError.length > 0 ? Commons.Color.urgent : root.muted
     font.family: Style.font.family
+    renderType: Text.NativeRendering
     font.pixelSize: Style.font.body
   }
 
@@ -131,7 +136,7 @@ Item {
       color: Commons.Color.foreground
       font.family: root.readingFamily
       font.pixelSize: root.titleSize
-      font.bold: true
+      font.weight: root.boldWeight
     }
 
     Item {
@@ -150,6 +155,7 @@ Item {
           + (root.preview.fromEmail && root.preview.fromEmail !== root.preview.fromName ? " <" + root.preview.fromEmail + ">" : "") : ""
         color: Commons.Color.foreground
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.body
       }
 
@@ -160,6 +166,7 @@ Item {
         text: root.preview ? Fmt.longDate(root.preview.timestamp) : ""
         color: root.muted
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.caption
       }
     }
@@ -228,7 +235,7 @@ Item {
       color: Commons.Color.foreground
       font.family: root.readingFamily
       font.pixelSize: root.titleSize
-      font.bold: true
+      font.weight: root.boldWeight
     }
 
     Item {
@@ -245,6 +252,7 @@ Item {
         text: root.mail ? Fmt.fullPeople(root.mail.from) : ""
         color: Commons.Color.foreground
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.body
       }
 
@@ -255,6 +263,7 @@ Item {
         text: root.mail ? Fmt.longDate(root.mail.timestamp) : ""
         color: root.muted
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.caption
       }
     }
@@ -267,6 +276,7 @@ Item {
         + (root.mail.cc.length > 0 ? "   Cc: " + Fmt.people(root.mail.cc) : "") : ""
       color: root.muted
       font.family: Style.font.family
+      renderType: Text.NativeRendering
       font.pixelSize: Style.font.caption
     }
 
@@ -343,6 +353,7 @@ Item {
           text: Fmt.icons.image + "  " + (root.mail ? root.mail.remote_images : 0) + " remote images blocked"
           color: root.muted
           font.family: Style.font.family
+          renderType: Text.NativeRendering
           font.pixelSize: Style.font.caption
         }
         Button {
@@ -433,6 +444,7 @@ Item {
       }
       color: root.muted
       font.family: Style.font.family
+      renderType: Text.NativeRendering
       font.pixelSize: Style.font.caption
     }
 
@@ -470,8 +482,9 @@ Item {
           elide: Text.ElideRight
           color: Commons.Color.foreground
           font.family: Style.font.family
+          renderType: Text.NativeRendering
           font.pixelSize: Style.font.bodySmall
-          font.bold: !threadRow.modelData.seen
+          font.weight: !threadRow.modelData.seen ? root.app.boldWeight : Font.Normal
         }
 
         Text {
@@ -483,6 +496,7 @@ Item {
           text: (threadRow.modelData.attachment ? Fmt.icons.attachment + "  " : "") + Fmt.shortDate(threadRow.modelData.timestamp)
           color: threadRow.modelData.seen ? root.muted : Commons.Color.accent
           font.family: Style.font.family
+          renderType: Text.NativeRendering
           font.pixelSize: Style.font.caption
         }
       }
@@ -522,6 +536,7 @@ Item {
             text: Fmt.icons.attachment + " " + chip.modelData.name + "  " + Fmt.size(chip.modelData.size)
             color: Commons.Color.foreground
             font.family: Style.font.family
+            renderType: Text.NativeRendering
             font.pixelSize: Style.font.caption
             elide: Text.ElideMiddle
             width: Math.min(implicitWidth, Style.space(260))

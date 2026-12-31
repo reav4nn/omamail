@@ -140,6 +140,8 @@ Item {
       width: ListView.view.width
 
       PanelSectionHeader {
+        font.weight: root.app.boldWeight
+        renderType: Text.NativeRendering
         visible: entry.startsGroup
         leftPadding: Style.space(10)
         topPadding: entry.index === 0 ? Math.ceil(Style.font.caption * 0.15) : Style.space(16)
@@ -181,6 +183,7 @@ Item {
             elide: Text.ElideRight
             color: Commons.Color.foreground
             font.family: Style.font.family
+            renderType: Text.NativeRendering
             font.pixelSize: Style.font.body
           }
 
@@ -199,6 +202,7 @@ Item {
               text: "default " + entry.action.keys.map(KeyTable.display).join(" ")
               color: Qt.darker(Commons.Color.foreground, 1.6)
               font.family: Style.font.family
+              renderType: Text.NativeRendering
               font.pixelSize: Style.font.caption
             }
 
@@ -210,6 +214,7 @@ Item {
               text: row.lost.map(function(t) { return KeyTable.display(t.key) + " is on " + KeyTable.action(t.by).label }).join(", ")
               color: Commons.Color.warning
               font.family: Style.font.family
+              renderType: Text.NativeRendering
               font.pixelSize: Style.font.caption
             }
 
@@ -220,6 +225,7 @@ Item {
               text: "Press a key…"
               color: Commons.Color.accent
               font.family: Style.font.family
+              renderType: Text.NativeRendering
               font.pixelSize: Style.font.bodySmall
             }
 
@@ -230,6 +236,7 @@ Item {
               text: "No key"
               color: Commons.Color.warning
               font.family: Style.font.family
+              renderType: Text.NativeRendering
               font.pixelSize: Style.font.bodySmall
             }
 
@@ -252,6 +259,7 @@ Item {
                   text: KeyTable.display(chip.modelData)
                   color: Commons.Color.foreground
                   font.family: Style.font.family
+                  renderType: Text.NativeRendering
                   font.pixelSize: Style.font.bodySmall
                 }
               }
@@ -308,6 +316,7 @@ Item {
         text: "The mail view's hint line"
         color: Qt.darker(Commons.Color.foreground, 1.6)
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.caption
       }
 
@@ -319,6 +328,7 @@ Item {
         text: KeyTable.hint(root.keys).split(" · ").map(function(part) { return part.replace(/ /g, "\u00a0") }).join(" · ")
         color: Commons.Color.foreground
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.caption
       }
     }

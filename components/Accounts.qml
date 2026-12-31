@@ -20,6 +20,7 @@ Item {
       text: "Accounts"
       color: Commons.Color.foreground
       font.family: Style.font.family
+      renderType: Text.NativeRendering
       font.pixelSize: Style.font.display
     }
 
@@ -62,6 +63,7 @@ Item {
       wrapMode: Text.WordWrap
       color: root.app.busy ? Commons.Color.foreground : Commons.Color.urgent
       font.family: Style.font.family
+      renderType: Text.NativeRendering
       font.pixelSize: Style.font.bodySmall
     }
     Row {

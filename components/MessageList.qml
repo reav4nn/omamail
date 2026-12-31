@@ -64,6 +64,7 @@ Item {
     Behavior on opacity { NumberAnimation { duration: 220 } }
     color: root.app.syncNote.length > 0 && root.app.syncStage === "" && root.app.freshAbove >= 0 ? Commons.Color.accent : root.muted
     font.family: Style.font.family
+    renderType: Text.NativeRendering
     font.pixelSize: Style.font.caption
   }
 
@@ -79,6 +80,7 @@ Item {
     elide: Text.ElideRight
     color: root.muted
     font.family: Style.font.family
+    renderType: Text.NativeRendering
     font.pixelSize: Style.font.caption
     text: root.app.query.length > 0
       ? "Results for “" + root.app.query + "” · " + root.app.total
@@ -199,6 +201,7 @@ Item {
         text: Fmt.shortDate(row.timestamp)
         color: row.seen ? root.muted : Commons.Color.accent
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.caption
       }
 
@@ -214,8 +217,9 @@ Item {
         elide: Text.ElideRight
         color: Commons.Color.foreground
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.body
-        font.bold: !row.seen
+        font.weight: !row.seen ? root.app.boldWeight : Font.Normal
       }
 
       Text {
@@ -228,6 +232,7 @@ Item {
         text: (row.attachment ? Fmt.icons.attachment : "") + (row.flagged ? " " + Fmt.icons.flagged : "")
         color: row.flagged ? Commons.Color.accent : root.muted
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.bodySmall
       }
 
@@ -243,6 +248,7 @@ Item {
         elide: Text.ElideRight
         color: row.seen ? root.muted : Commons.Color.foreground
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.bodySmall
       }
     }
@@ -286,6 +292,7 @@ Item {
     horizontalAlignment: Text.AlignHCenter
     wrapMode: Text.WordWrap
     font.family: Style.font.family
+    renderType: Text.NativeRendering
     font.pixelSize: Style.font.bodySmall
   }
 }

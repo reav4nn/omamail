@@ -81,6 +81,7 @@ RowSurface {
       elide: Text.ElideRight
       color: Commons.Color.foreground
       font.family: Style.font.family
+      renderType: Text.NativeRendering
       font.pixelSize: Style.font.body
     }
 
@@ -92,6 +93,7 @@ RowSurface {
       wrapMode: Text.WordWrap
       color: row.descriptionColor
       font.family: Style.font.family
+      renderType: Text.NativeRendering
       font.pixelSize: Style.font.caption
     }
   }

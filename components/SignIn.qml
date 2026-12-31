@@ -139,6 +139,7 @@ Item {
     elide: Text.ElideRight
     color: Qt.darker(Commons.Color.foreground, 1.4)
     font.family: Style.font.family
+    renderType: Text.NativeRendering
     font.pixelSize: Style.font.bodySmall
   }
 
@@ -148,6 +149,7 @@ Item {
     wrapMode: Text.WordWrap
     color: Qt.darker(Commons.Color.foreground, 1.4)
     font.family: Style.font.family
+    renderType: Text.NativeRendering
     font.pixelSize: Style.font.bodySmall
   }
 
@@ -201,8 +203,9 @@ Item {
         text: "Omamail"
         color: Commons.Color.foreground
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.display
-        font.bold: true
+        font.weight: root.app.boldWeight
       }
 
       Flow {
@@ -228,6 +231,7 @@ Item {
         wrapMode: Text.WordWrap
         color: root.refused ? Commons.Color.foreground : Qt.darker(Commons.Color.foreground, 1.4)
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.bodySmall
         text: root.refused || root.service.help + (root.browser ? " Omamail never sees the password; Microsoft's permission is kept in your system keyring."
           : " The password is stored in your system keyring, never in a file.")
@@ -300,6 +304,7 @@ Item {
         wrapMode: Text.WordWrap
         color: Commons.Color.urgent
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.bodySmall
         text: root.app.signInError
       }

@@ -142,6 +142,8 @@ AreaPage {
   }
 
   PanelSectionHeader {
+    font.weight: root.app.boldWeight
+    renderType: Text.NativeRendering
     leftPadding: Style.space(10)
     topPadding: Style.space(16)
     bottomPadding: Style.space(4)

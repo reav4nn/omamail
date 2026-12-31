@@ -142,6 +142,7 @@ Item {
               text: Fmt.folderIcon(row.modelData.role)
               color: row.selected ? Commons.Color.accent : Qt.darker(Commons.Color.foreground, 1.2)
               font.family: Style.font.family
+              renderType: Text.NativeRendering
               font.pixelSize: Style.font.icon
             }
 
@@ -156,6 +157,7 @@ Item {
               elide: Text.ElideMiddle
               color: Commons.Color.foreground
               font.family: Style.font.family
+              renderType: Text.NativeRendering
               font.pixelSize: Style.font.body
             }
           }
@@ -169,6 +171,7 @@ Item {
             : "No folder with that name"
           color: root.muted
           font.family: Style.font.family
+          renderType: Text.NativeRendering
           font.pixelSize: Style.font.caption
         }
       }

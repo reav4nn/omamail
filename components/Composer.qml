@@ -296,8 +296,9 @@ Item {
       text: root.title()
       color: Commons.Color.foreground
       font.family: Style.font.family
+      renderType: Text.NativeRendering
       font.pixelSize: Style.font.heading
-      font.bold: true
+      font.weight: root.app.boldWeight
     }
 
     Text {
@@ -307,6 +308,7 @@ Item {
       text: "From: " + root.draft.from
       color: Commons.Color.foreground
       font.family: Style.font.family
+      renderType: Text.NativeRendering
       font.pixelSize: Style.font.bodySmall
     }
 
@@ -414,6 +416,7 @@ Item {
               text: modelData.name
               color: Commons.Color.foreground
               font.family: Style.font.family
+              renderType: Text.NativeRendering
               font.pixelSize: Style.font.body
             }
             Text {
@@ -423,6 +426,7 @@ Item {
               text: modelData.email
               color: root.muted
               font.family: Style.font.family
+              renderType: Text.NativeRendering
               font.pixelSize: Style.font.bodySmall
             }
           }
@@ -508,6 +512,7 @@ Item {
       text: root.app.sendError
       color: Commons.Color.urgent
       font.family: Style.font.family
+      renderType: Text.NativeRendering
       font.pixelSize: Style.font.bodySmall
     }
 
