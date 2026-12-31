@@ -531,13 +531,27 @@ pub struct Conversation {
     pub messages: Vec<Summary>,
 }
 
-/// The number after `key` in a FETCH reply without literals.
-fn fetched_number(raw: &[u8], key: &str) -> Option<u64> {
+/// The number after `key` in the FETCH reply for `uid`, without literals.
+/// Other FETCH lines can come first: the server reports flag changes made
+/// elsewhere in the reply to any command.
+fn fetched_number(raw: &[u8], uid: u32, key: &str) -> Option<u64> {
     let text = String::from_utf8_lossy(raw);
-    let line = text.lines().find(|l| l.starts_with("* ") && l.contains(" FETCH ("))?;
-    let rest = &line[line.find(&format!("{key} "))? + key.len() + 1..];
-    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-    rest[..end].parse().ok()
+    text.lines()
+        .filter(|l| l.starts_with("* ") && l.contains(" FETCH ("))
+        .find(|l| fetch_item(l, "UID") == Some(uid.into()))
+        .and_then(|l| fetch_item(l, key))
+}
+
+/// The number after `key` in one FETCH line: a whole item name, not the end
+/// of a longer one, followed by digits.
+fn fetch_item(line: &str, key: &str) -> Option<u64> {
+    line.match_indices(&format!("{key} "))
+        .filter(|(i, _)| line[..*i].ends_with(['(', ' ']))
+        .find_map(|(i, _)| {
+            let rest = &line[i + key.len() + 1..];
+            let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            rest[..end].parse().ok()
+        })
 }
 
 /// Reads `* OK [COPYUID <validity> <from> <to>]` (RFC 4315) from a MOVE
@@ -1944,7 +1958,7 @@ impl Mailbox {
             let raw = mb
                 .session()?
                 .run_command_and_read_response(format!("UID FETCH {uid} (UID X-GM-THRID X-GM-MSGID)"))?;
-            let (Some(thread), Some(message)) = (fetched_number(&raw, "X-GM-THRID"), fetched_number(&raw, "X-GM-MSGID"))
+            let (Some(thread), Some(message)) = (fetched_number(&raw, uid, "X-GM-THRID"), fetched_number(&raw, uid, "X-GM-MSGID"))
             else {
                 return Ok(None);
             };
@@ -2652,6 +2666,26 @@ mod tests {
         let shown: Vec<(u32, &str)> = rows.iter().map(|m| (m.uid, m.subject.as_str())).collect();
         assert_eq!(shown, [(12, "Hello"), (11, "Hello")]);
         assert!(rows.iter().all(|m| m.from.len() == 1));
+    }
+
+    #[test]
+    fn conversation_ids_come_from_the_asked_messages_reply() {
+        // Flag changes made elsewhere can arrive first, in any reply.
+        let raw = b"* 3 FETCH (FLAGS (\\Seen))\r\n\
+            * 5 FETCH (UID 9 FLAGS ())\r\n\
+            * 7 FETCH (UID 42 X-GM-THRID 1700000000000000001 X-GM-MSGID 1700000000000000002)\r\n\
+            A7 OK Success\r\n";
+        assert_eq!(fetched_number(raw, 42, "X-GM-THRID"), Some(1_700_000_000_000_000_001));
+        assert_eq!(fetched_number(raw, 42, "X-GM-MSGID"), Some(1_700_000_000_000_000_002));
+        // Another message's reply is not this one's.
+        let other = b"* 5 FETCH (UID 9 X-GM-THRID 11 X-GM-MSGID 12)\r\n\
+            * 7 FETCH (UID 42 X-GM-THRID 21 X-GM-MSGID 22)\r\nA7 OK\r\n";
+        assert_eq!(fetched_number(other, 42, "X-GM-THRID"), Some(21));
+        assert_eq!(fetched_number(other, 4, "X-GM-THRID"), None);
+        assert_eq!(fetched_number(b"A7 OK\r\n", 42, "X-GM-THRID"), None);
+        // A keyword spelled like an item is not the item.
+        let keyword = b"* 7 FETCH (FLAGS (UID \\Seen) UID 42 X-GM-THRID 31 X-GM-MSGID 32)\r\nA7 OK\r\n";
+        assert_eq!(fetched_number(keyword, 42, "X-GM-THRID"), Some(31));
     }
 
     #[test]
