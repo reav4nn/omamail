@@ -427,9 +427,7 @@ fn html_text(html: &str) -> String {
             rest = if is(&["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]) {
                 &tag[end + 1..]
             } else {
-                // These end where the next one starts, even unclosed.
-                let unnested = is(&["p", "li", "dt", "dd", "tr", "td", "th", "option"]);
-                after_open(&tag[end + 1..], name, unnested)
+                after_open(&tag[end + 1..], name)
             };
             continue;
         }
@@ -509,31 +507,67 @@ fn hides(attrs: &str) -> bool {
 }
 
 /// What follows the end of the `name` element whose start tag came just
-/// before `html`, counting the ones nested in it; nothing when it never ends.
-/// An `unnested` one ends at the start of the next one too.
-fn after_open<'a>(html: &'a str, name: &str, unnested: bool) -> &'a str {
-    let mut depth = 1;
+/// before `html`; nothing when it never ends. A `<p>`, list item or table
+/// part may leave out its end tag, so it also ends where HTML ends it.
+fn after_open<'a>(html: &'a str, name: &str) -> &'a str {
+    let name = name.to_ascii_lowercase();
+    // What holds elements like this one: inside another of these, the tags
+    // that would end this one belong to that.
+    let holders: &[&str] = match name.as_str() {
+        "li" => &["ul", "ol"],
+        "dt" | "dd" => &["dl"],
+        "tr" | "td" | "th" => &["table"],
+        "option" => &["select"],
+        "p" => &[],
+        _ => &[name.as_str()],
+    };
+    let mut depth = 0;
     let mut rest = html;
     while let Some(lt) = rest.find('<') {
-        let tag = &rest[lt + 1..];
+        let from = &rest[lt..];
+        let tag = &from[1..];
+        rest = tag;
         let closing = tag.starts_with('/');
         let inner = &tag[usize::from(closing)..];
         let len = inner.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(inner.len());
-        if inner[..len].eq_ignore_ascii_case(name) && !closing && unnested {
-            return &rest[lt..];
-        }
-        rest = tag;
-        if inner[..len].eq_ignore_ascii_case(name) {
-            if !closing {
-                depth += 1;
-            } else if depth == 1 {
+        let other = inner[..len].to_ascii_lowercase();
+        if depth == 0 {
+            if closing && other == name {
                 return tag.split_once('>').map_or("", |(_, after)| after);
-            } else {
-                depth -= 1;
             }
+            if ends_unclosed(&name, &other, closing) {
+                return from;
+            }
+        }
+        if holders.contains(&other.as_str()) {
+            depth = if closing { depth - 1 } else { depth + 1 };
         }
     }
     ""
+}
+
+/// Whether the tag `other` ends an open `name` that has no end tag.
+fn ends_unclosed(name: &str, other: &str, closing: bool) -> bool {
+    match (name, closing) {
+        // Blocks don't fit in a paragraph, and one that closes was around it.
+        ("p", _) => [
+            "address", "article", "aside", "blockquote", "center", "dd", "details", "div", "dl", "dt", "fieldset", "figure",
+            "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre",
+            "section", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
+        ]
+        .contains(&other),
+        ("li", false) => other == "li",
+        ("li", true) => ["ul", "ol"].contains(&other),
+        ("dt" | "dd", false) => ["dt", "dd"].contains(&other),
+        ("dt" | "dd", true) => other == "dl",
+        ("td" | "th", false) => ["td", "th", "tr", "tbody", "thead", "tfoot"].contains(&other),
+        ("td" | "th", true) => ["tr", "tbody", "thead", "tfoot", "table"].contains(&other),
+        ("tr", false) => ["tr", "tbody", "thead", "tfoot"].contains(&other),
+        ("tr", true) => ["tbody", "thead", "tfoot", "table"].contains(&other),
+        ("option", false) => ["option", "optgroup"].contains(&other),
+        ("option", true) => ["optgroup", "select"].contains(&other),
+        _ => false,
+    }
 }
 
 /// What follows the closing tag of `name`; nothing when it is never closed.
@@ -781,6 +815,16 @@ JVBERi0=\r\n\
             ("<p>One <img hidden src=x>two<br hidden>three</p>", "One twothree"),
             ("<meta hidden><p hidden>unclosed<p>Next<li hidden>a<li>b", "Next\n- b"),
             ("<p>Before</p><div hidden>never closed<p>rest", "Before"),
+            // No end tag: it ends with what is around it, or at the next block.
+            ("<p hidden>teaser<div>Hello</div>", "Hello"),
+            ("<div><p hidden>teaser</div>Hello", "Hello"),
+            ("<table><tr><td hidden>x</tr></table>Hello", "Hello"),
+            ("<table><tr hidden><td>x</table>Hello", "Hello"),
+            ("<ul><li hidden>x</ul>Hello", "Hello"),
+            ("<dl><dt hidden>x<dd>Shown</dl>", "Shown"),
+            // A table or list inside a hidden cell or item is hidden with it.
+            ("<table><tr><td hidden><table><tr><td>Preview</td></tr></table>more</td><td>Shown</td></tr></table>", "Shown"),
+            ("<ul><li hidden>a<ul><li>b</li></ul>c</li><li>Shown</li></ul>", "- Shown"),
         ] {
             assert_eq!(plain_text(&html_mail(html)).trim(), text, "{html}");
         }
@@ -817,6 +861,7 @@ JVBERi0=\r\n\
         plain_text(&html_mail(&"<!--".repeat(500_000)));
         plain_text(&html_mail(&"<div hidden><div>".repeat(200_000)));
         plain_text(&html_mail(&"<p hidden>x".repeat(200_000)));
+        plain_text(&html_mail(&"<td hidden><table>".repeat(200_000)));
         plain_text(&html_mail(&format!("<div style=\"{}", " ".repeat(1_000_000))));
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
