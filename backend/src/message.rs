@@ -406,7 +406,8 @@ fn html_text(html: &str) -> String {
         let closing = tag.starts_with('/');
         let name = &tag[usize::from(closing)..];
         let name = &name[..name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(name.len())];
-        if name.is_empty() {
+        // A tag starts with a letter: "I <3 you" is text.
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
             marked.push_str(&rest[..=open]);
             rest = tag;
             continue;
@@ -418,7 +419,12 @@ fn html_text(html: &str) -> String {
             rest = after_element(tag, name);
             continue;
         }
-        let Some(end) = tag.find('>') else { break };
+        // A quote that never closes holds the rest of the mail, as in HTML.
+        let Some(end) = start_tag_end(tag) else {
+            marked.push_str(&rest[..open]);
+            rest = "";
+            break;
+        };
         // The reader removes hidden elements (preheaders, teasers), so a
         // reply or forward must not quote them either.
         if !closing && hides(&tag[name.len()..end]) {
@@ -431,7 +437,11 @@ fn html_text(html: &str) -> String {
             };
             continue;
         }
-        marked.push_str(&rest[..open + end + 2]);
+        // The text converter ends a tag at any '>', so one in a quoted value
+        // must not reach it.
+        marked.push_str(&rest[..=open]);
+        marked.extend(tag[..end].chars().map(|c| if c == '<' || c == '>' { ' ' } else { c }));
+        marked.push('>');
         rest = &tag[end + 1..];
         match name.to_ascii_lowercase().as_str() {
             "li" if !closing => marked.extend([EDGE, '-', ' ']),
@@ -473,6 +483,48 @@ fn html_text(html: &str) -> String {
         }
     }
     text
+}
+
+/// Where the tag after its '<' ends: the first '>' outside a quoted
+/// attribute value, as HTML reads it (`<div title="a>b" hidden>`). An '='
+/// with no attribute name before it starts a name, not a value.
+fn start_tag_end(tag: &str) -> Option<usize> {
+    let bytes = tag.as_bytes();
+    // Past the tag's own name ("/p", "div").
+    let mut i = tag.find(|c: char| c.is_ascii_whitespace() || c == '>' || (c == '/' && !tag.starts_with(c))).unwrap_or(tag.len());
+    // Whether an attribute name was read that a value may follow.
+    let mut named = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'>' => return Some(i),
+            b'=' if named => {
+                i += 1;
+                while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+                    i += 1;
+                }
+                match bytes.get(i) {
+                    Some(&q @ (b'"' | b'\'')) => i += 2 + tag[i + 1..].find(q as char)?,
+                    // Unquoted, a quote is just a character in the value.
+                    _ => {
+                        while bytes.get(i).is_some_and(|&b| b != b'>' && !b.is_ascii_whitespace()) {
+                            i += 1;
+                        }
+                    }
+                }
+                named = false;
+            }
+            b'/' => {
+                named = false;
+                i += 1;
+            }
+            b if b.is_ascii_whitespace() => i += 1,
+            _ => {
+                named = true;
+                i += 1;
+            }
+        }
+    }
+    None
 }
 
 /// Whether a start tag's attributes (`attrs`, after its name) hide the
@@ -832,6 +884,30 @@ JVBERi0=\r\n\
         for mode in ["reply", "forward"] {
             let body = draft(&raw, mode, "me@example.test").unwrap().body;
             assert!(body.contains("Visible") && !body.contains("Preview"), "{mode}: {body}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_angle_bracket_does_not_end_a_hidden_tag() {
+        for html in [
+            "<div title=\"a>b\" style=\"display:none\">Preview text</div><p>Hello</p>",
+            "<span data-x='>' hidden>Preview text</span><p>Hello</p>",
+            "<p title = \"1 > 0\">Hello</p>",
+            "<p>Hello</p><div title=\"x><div hidden>Preview text</div>",
+            "<p a=b\"c>Hello</p><span hidden title=\">\">Preview text</span>",
+            "<p =\" a=\">\" hidden>Preview text</p><p>Hello</p>",
+            "<html><head lang=\"en\"><body><p>Hello</p>",
+        ] {
+            let raw = html_mail(html);
+            assert!(!render(&raw, 1, false).html.contains("Preview"), "reader: {html}");
+            assert_eq!(plain_text(&raw).trim(), "Hello", "{html}");
+        }
+        for (html, text) in [
+            // Not a tag: an unclosed quote after it does not hide the rest.
+            ("<p>I <3 cats=\" and dogs</p><p>Rest</p>", "I\nRest"),
+            ("<div =\"a>\" hidden>Shown</div>", "\" hidden>Shown"),
+        ] {
+            assert_eq!(plain_text(&html_mail(html)).trim(), text, "{html}");
         }
     }
 
