@@ -109,8 +109,9 @@ Item {
       text: "Settings"
       color: Commons.Color.foreground
       font.family: Style.font.family
+      renderType: Text.NativeRendering
       font.pixelSize: Style.font.heading
-      font.bold: true
+      font.weight: root.app.boldWeight
     }
 
     Column {
@@ -149,8 +150,9 @@ Item {
             elide: Text.ElideRight
             color: Commons.Color.foreground
             font.family: Style.font.family
+            renderType: Text.NativeRendering
             font.pixelSize: Style.font.body
-            font.bold: areaRow.chosen
+            font.weight: areaRow.chosen ? root.app.boldWeight : Font.Normal
           }
         }
       }
@@ -188,8 +190,9 @@ Item {
         text: root.areas[root.areaIndex].title
         color: Commons.Color.foreground
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.display
-        font.bold: true
+        font.weight: root.app.boldWeight
       }
 
       Text {
@@ -200,6 +203,7 @@ Item {
         text: root.areas[root.areaIndex].about
         color: Qt.darker(Commons.Color.foreground, 1.4)
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.bodySmall
       }
     }

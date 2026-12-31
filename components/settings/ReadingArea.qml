@@ -103,6 +103,7 @@ AreaPage {
         text: "A message, as the reader shows it"
         color: Qt.darker(Commons.Color.foreground, 1.6)
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.caption
       }
 
@@ -127,6 +128,7 @@ AreaPage {
         text: "The message list"
         color: Qt.darker(Commons.Color.foreground, 1.6)
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.caption
       }
 
@@ -163,6 +165,7 @@ AreaPage {
             text: listRow.modelData.date
             color: listRow.modelData.seen ? root.muted : Commons.Color.accent
             font.family: Style.font.family
+            renderType: Text.NativeRendering
             font.pixelSize: Style.font.caption
           }
 
@@ -177,8 +180,9 @@ AreaPage {
             elide: Text.ElideRight
             color: Commons.Color.foreground
             font.family: Style.font.family
+            renderType: Text.NativeRendering
             font.pixelSize: Style.font.body
-            font.bold: !listRow.modelData.seen
+            font.weight: !listRow.modelData.seen ? root.app.boldWeight : Font.Normal
           }
 
           Text {
@@ -193,6 +197,7 @@ AreaPage {
             elide: Text.ElideRight
             color: listRow.modelData.seen ? root.muted : Commons.Color.foreground
             font.family: Style.font.family
+            renderType: Text.NativeRendering
             font.pixelSize: Style.font.bodySmall
           }
         }

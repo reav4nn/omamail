@@ -87,6 +87,10 @@ Item {
   }
 
   // ---- state ---------------------------------------------------------------
+  // Bold in the shell's face, for everything but the mail itself.
+  readonly property int boldWeight: boldFace.weight
+  BoldWeight { id: boldFace; font.family: Style.font.family }
+
   // Built by install.sh outside the plugin's git checkout (see there).
   readonly property string backendPath: Quickshell.env("HOME") + "/.local/lib/omamail/omamail"
   readonly property string installScript: decodeURIComponent(String(Qt.resolvedUrl("install.sh")).replace(/^file:\/\//, ""))
@@ -1929,6 +1933,7 @@ Item {
         text: "Omamail"
         color: Qt.darker(Commons.Color.foreground, 1.6)
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.display
       }
 
@@ -1943,8 +1948,9 @@ Item {
           text: "One more step"
           color: Commons.Color.foreground
           font.family: Style.font.family
+          renderType: Text.NativeRendering
           font.pixelSize: Style.font.display
-          font.bold: true
+          font.weight: mailApp.boldWeight
         }
         Text {
           textFormat: Text.PlainText
@@ -1953,6 +1959,7 @@ Item {
           text: "The mail backend is not installed yet. Run this in a terminal, then open Omamail again:"
           color: Qt.darker(Commons.Color.foreground, 1.4)
           font.family: Style.font.family
+          renderType: Text.NativeRendering
           font.pixelSize: Style.font.bodySmall
         }
         TextField {
@@ -2077,6 +2084,7 @@ Item {
           anchors.verticalCenter: parent.verticalCenter
           color: Qt.darker(Commons.Color.foreground, 1.6)
           font.family: Style.font.family
+          renderType: Text.NativeRendering
           font.pixelSize: Style.font.caption
           text: mailApp.phase === "settings" ? (settingsLoader.item ? settingsLoader.item.hint : "")
             : mailApp.draft ? "Ctrl+Enter send · Ctrl+S save draft · Tab next field · Esc save and close"
@@ -2094,6 +2102,7 @@ Item {
           elide: Text.ElideMiddle
           color: mailApp.hoveredLink.length > 0 ? Commons.Color.accent : Commons.Color.foreground
           font.family: Style.font.family
+          renderType: Text.NativeRendering
           font.pixelSize: Style.font.caption
           text: mailApp.hoveredLink.length > 0 ? mailApp.hoveredLink
             : mailApp.status.length > 0 ? mailApp.status

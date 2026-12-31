@@ -42,6 +42,8 @@ AreaPage {
   }
 
   PanelSectionHeader {
+    font.weight: root.app.boldWeight
+    renderType: Text.NativeRendering
     leftPadding: Style.space(10)
     bottomPadding: Style.space(4)
     text: "New mail"
@@ -61,6 +63,8 @@ AreaPage {
   }
 
   PanelSectionHeader {
+    font.weight: root.app.boldWeight
+    renderType: Text.NativeRendering
     leftPadding: Style.space(10)
     topPadding: Style.space(16)
     bottomPadding: Style.space(4)
@@ -95,6 +99,8 @@ AreaPage {
   }
 
   PanelSectionHeader {
+    font.weight: root.app.boldWeight
+    renderType: Text.NativeRendering
     leftPadding: Style.space(10)
     topPadding: Style.space(16)
     bottomPadding: Style.space(4)
@@ -139,6 +145,7 @@ AreaPage {
         text: "A code notification"
         color: Qt.darker(Commons.Color.foreground, 1.6)
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.caption
       }
 
@@ -147,8 +154,9 @@ AreaPage {
         text: "Northwind Bank"
         color: Commons.Color.foreground
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.body
-        font.bold: true
+        font.weight: root.app.boldWeight
       }
 
       Text {
@@ -158,6 +166,7 @@ AreaPage {
         text: root.app.accounts.length > 0 ? String(root.app.accounts[0].email || "") : "you@example.com"
         color: root.muted
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.bodySmall
       }
 
@@ -168,8 +177,9 @@ AreaPage {
           text: root.notify.showCode ? "482913" : "Verification code"
           color: Commons.Color.foreground
           font.family: Style.font.family
+          renderType: Text.NativeRendering
           font.pixelSize: Style.font.bodySmall
-          font.bold: root.notify.showCode
+          font.weight: root.notify.showCode ? root.app.boldWeight : Font.Normal
         }
 
         Text {
@@ -177,6 +187,7 @@ AreaPage {
           text: "  ·  click to copy"
           color: Commons.Color.foreground
           font.family: Style.font.family
+          renderType: Text.NativeRendering
           font.pixelSize: Style.font.bodySmall
         }
       }
@@ -187,6 +198,7 @@ AreaPage {
         text: "northwind.example  ·  Your sign-in code is " + (root.notify.showCode ? "482913" : "••••••")
         color: root.muted
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.bodySmall
       }
 
@@ -197,6 +209,7 @@ AreaPage {
         text: "The code is on the clipboard already."
         color: Commons.Color.accent
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.caption
       }
     }

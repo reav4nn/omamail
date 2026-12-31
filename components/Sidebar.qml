@@ -32,8 +32,9 @@ Item {
       text: "Omamail"
       color: Commons.Color.foreground
       font.family: Style.font.family
+      renderType: Text.NativeRendering
       font.pixelSize: Style.font.heading
-      font.bold: true
+      font.weight: root.app.boldWeight
     }
 
     Button {
@@ -91,6 +92,7 @@ Item {
         text: Fmt.folderIcon(row.modelData.role)
         color: row.selected ? Commons.Color.accent : Qt.darker(Commons.Color.foreground, 1.2)
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.icon
       }
 
@@ -105,8 +107,9 @@ Item {
         elide: Text.ElideRight
         color: Commons.Color.foreground
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.body
-        font.bold: row.selected
+        font.weight: row.selected ? root.app.boldWeight : Font.Normal
       }
 
       Text {
@@ -119,8 +122,9 @@ Item {
         text: row.modelData.unread
         color: Commons.Color.accent
         font.family: Style.font.family
+        renderType: Text.NativeRendering
         font.pixelSize: Style.font.caption
-        font.bold: true
+        font.weight: root.app.boldWeight
       }
     }
   }

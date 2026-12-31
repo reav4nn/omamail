@@ -84,8 +84,9 @@ Item {
               text: "Omamail"
               color: Commons.Color.foreground
               font.family: Style.font.family
+              renderType: Text.NativeRendering
               font.pixelSize: Style.font.display
-              font.bold: true
+              font.weight: root.app.boldWeight
             }
 
             Text {
@@ -95,6 +96,7 @@ Item {
               text: "A light, keyboard-driven mail client for the Omarchy shell."
               color: Qt.darker(Commons.Color.foreground, 1.4)
               font.family: Style.font.family
+              renderType: Text.NativeRendering
               font.pixelSize: Style.font.caption
             }
           }
@@ -120,6 +122,7 @@ Item {
                 text: row.modelData.label
                 color: Qt.darker(Commons.Color.foreground, 1.6)
                 font.family: Style.font.family
+                renderType: Text.NativeRendering
                 font.pixelSize: Style.font.bodySmall
               }
 
@@ -130,6 +133,7 @@ Item {
                 wrapMode: Text.Wrap
                 color: row.modelData.link ? Commons.Color.accent : Commons.Color.foreground
                 font.family: Style.font.family
+                renderType: Text.NativeRendering
                 font.pixelSize: Style.font.bodySmall
                 font.underline: link.containsMouse
 
@@ -158,6 +162,7 @@ Item {
             text: "Esc to close"
             color: Qt.darker(Commons.Color.foreground, 1.6)
             font.family: Style.font.family
+            renderType: Text.NativeRendering
             font.pixelSize: Style.font.caption
           }
 
