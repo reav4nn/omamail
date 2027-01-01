@@ -3,7 +3,8 @@
 // The mail view's keys: every action, its label and its default keys. The
 // settings file may give an action other keys ("keys": {id: [names]}); an
 // empty list leaves it without one. Esc, Enter, the arrows, Ctrl+A and the
-// comma are not in here: the panel handles them itself.
+// comma are not in here: the panel handles them itself, like 1 to 9, which
+// open an account while no action has them.
 //
 // A key name is a lowercase letter, a named key (Space, PageUp, PageDown,
 // Delete, Backspace, Home, End, Tab) or a character as typed ("#", "?").
@@ -14,6 +15,8 @@ var actions = [
   { id: "prev", label: "Previous message", keys: ["k"], group: "Moving" },
   { id: "nextFolder", label: "Next folder", keys: ["Shift+j"], group: "Moving" },
   { id: "prevFolder", label: "Previous folder", keys: ["Shift+k"], group: "Moving" },
+  { id: "nextAccount", label: "Next account", keys: ["Shift+l"], group: "Moving" },
+  { id: "prevAccount", label: "Previous account", keys: ["Shift+h"], group: "Moving" },
   { id: "scrollDown", label: "Scroll down", keys: ["Space"], group: "Moving" },
   { id: "scrollUp", label: "Scroll up", keys: ["Shift+Space"], group: "Moving" },
   { id: "pageDown", label: "Page down", keys: ["PageDown"], group: "Moving" },
@@ -212,16 +215,17 @@ function shortcut(overrides, id) {
 }
 
 // Words after the keys in the mail view's hint line; an action without a
-// key drops out of it.
+// key drops out of it, and so do the accounts while there is only one.
 var hints = [
-  [["next", "prev"], "move"], [["nextFolder", "prevFolder"], "folder"], [["search"], "search"],
+  [["next", "prev"], "move"], [["nextFolder", "prevFolder"], "folder"], [["prevAccount", "nextAccount"], "account"], [["search"], "search"],
   [["compose"], "compose"], [["reply"], "reply"], [["replyAll"], "all"], [["forward"], "forward"],
   [["archive"], "archive"], [["trash"], "delete"], [["star"], "star"], [["toggleRead"], "unread"]
 ]
 
-function hint(overrides) {
+function hint(overrides, accounts) {
   var parts = []
   for (var i = 0; i < hints.length; i++) {
+    if (hints[i][1] === "account" && !(accounts > 1)) continue
     var keys = hints[i][0].map(function(id) { return shortcut(overrides, id) }).filter(function(k) { return k })
     if (keys.length > 0) parts.push(keys.join("/") + " " + hints[i][1])
   }

@@ -116,3 +116,30 @@ test('what is moved is what the picker was opened for', () => {
   p.openPicker('move'); p.cursor = 0; p.pickFolder(FOLDERS[7]);
   assert.deepEqual(cmds(), []); assert.match(p.status, /no longer/);
 });
+
+test('g finds the other accounts too, v does not', () => {
+  const {p, answer, cmds} = panel();
+  p.openPicker('go');
+  assert.equal(p.pickerFolders('').length, FOLDERS.length + 1);
+  const [other] = plain(p.pickerFolders('b@ex')); assert.equal(other.name, 'b@example.test');
+  assert.deepEqual(plain(p.pickerFolders('a@example')), [], 'not the one that is open');
+  p.pickFolder(other); assert.equal(p.switchingTo, 'B'); assert.equal(p.folder, 'INBOX');
+  // Refused: everything stays.
+  assert.deepEqual(answer('select', false, 'Password rejected'), {account: 'B'});
+  assert.equal(p.switchingTo, ''); assert.equal(p.accountId, 'A'); assert.equal(p.status, 'Password rejected');
+  p.openPicker('move'); assert.deepEqual(plain(p.pickerFolders('b@ex')), []); p.closePicker();
+  // Also when the folders of this account could not be read.
+  p.folders = []; p.openPicker('move'); assert.equal(p.pickerMode, '');
+  p.openPicker('go'); assert.deepEqual(plain(p.pickerFolders('')).map(f => f.name), ['b@example.test']); p.closePicker();
+  p.sending = true; p.openAccountBy(1); assert.deepEqual(cmds(), []); assert.match(p.status, /sending/);
+});
+
+test('the sidebar counts unread mail of every account', () => {
+  const text = JSON.stringify({v: 1, accounts: [{email: 'B@example.test', unread: 3}, {email: 'a@example.test', unread: 9}, {email: 'c', unread: '4'}, {email: 'd', unread: -1}, null]});
+  const s = controller('components/Sidebar.qml', {app: {accountId: 'A', folders: FOLDERS}, unread: Fmt.unreadByAddress(text)});
+  assert.equal(s.unreadOf({id: 'B', email: 'b@example.test'}), 3);
+  assert.equal(s.unreadOf({id: 'A', email: 'a@example.test'}), 5, 'the open account has its own count');
+  assert.equal(s.unreadOf({id: 'C', email: 'c'}), 0);
+  s.app.folders = []; assert.equal(s.unreadOf({id: 'A', email: 'a@example.test'}), 0);
+  for (const broken of ['', '{', 'null', '{"accounts":{}}']) assert.deepEqual(plain(Fmt.unreadByAddress(broken)), {});
+});

@@ -31,7 +31,7 @@ test('defaults_match_today', () => {
   assert.equal(map.e, 'archive'); assert.equal(map['#'], 'trash'); assert.equal(map.Delete, 'trash');
   assert.equal(map['Shift+r'], 'refresh'); assert.equal(map['?'], 'about'); assert.equal(map['Shift+Space'], 'scrollUp');
   assert.equal(map.j, 'next'); assert.equal(map['Shift+j'], 'nextFolder'); assert.equal(map['/'], 'search');
-  assert.deepEqual(plain(K.actions.map(a => a.id)), ['next','prev','nextFolder','prevFolder','scrollDown','scrollUp',
+  assert.deepEqual(plain(K.actions.map(a => a.id)), ['next','prev','nextFolder','prevFolder','nextAccount','prevAccount','scrollDown','scrollUp',
     'pageDown','pageUp','threadNext','threadPrev','goTo','search','compose','reply','replyAll','forward','archive','trash','spam','moveTo','star','toggleRead','mark',
     'loadImages','undo','refresh','about']);
   for (const a of K.actions) assert.match(a.label, /^[A-Z][a-z ]+$/);
@@ -134,6 +134,7 @@ test('key names read as they are typed', () => {
 test('the hint lines follow the keys', () => {
   assert.equal(K.hint({}), 'j/k move · J/K folder · / search · c compose · r reply · a all · f forward · e archive · # delete · s star · u unread');
   assert.equal(K.markingHint({}), 'x marks · Ctrl+A marks all · e # ! v s u act on marks');
+  assert.equal(K.hint({}, 1), K.hint({})); assert.match(K.hint({}, 2), /· J\/K folder · H\/L account · \/ search ·/);
   const moved = K.assign({}, 'star', 'e');
   assert.equal(K.hint(moved), 'j/k move · J/K folder · / search · c compose · r reply · a all · f forward · # delete · e star · u unread');
   assert.equal(K.markingHint(moved), 'x marks · Ctrl+A marks all · # ! v e u act on marks');
@@ -231,6 +232,7 @@ function panel(keys) {
     busy:false, confirming:false, sending:false, saving:false, configured:true, phase:'mail', aboutOpen:false, pickerMode:'', draft:null,
     folderRole:'inbox', closing:0, holdTimer:{stop(){}, start(){}}, pendingLink:'',
     settingsLoader:{item:null},
+    accounts:[], accountId:'', switchingTo:'',
     marked:[], query:'', status:'', opened:true, email:'a@example.test', loginAddress:'', signInError:'',
     window:{visible:false}, statusTimer:{interval:0, restart(){}, stop(){}}, keySink:{forceActiveFocus(){}},
     confirmDialog:{handleKey:()=>true}, composerLoader:{item:null}, settingsLoaded:false, markPending:null, pendingSettings:{}, settingsSeq:0,
@@ -307,6 +309,26 @@ test('a key from the settings replaces the default', () => {
   const off = panel({trash:[]});
   assert.equal(press(off.p, Qt.Key_Delete, '', 0), false); assert.equal(press(off.p, Qt.Key_NumberSign, '#', 0), false);
   assert.deepEqual(off.calls, []);
+});
+
+test('digits and H, L open the other accounts', () => {
+  const three = {accounts:['A', 'B', 'C'].map(id => ({id, email:id + '@example.test'})), accountId:'A'};
+  const opened = (state, keys, ...presses) => {
+    const {p, requests, calls} = panel(keys); Object.assign(p, state);
+    for (const e of presses) { p.handleKey({modifiers:0, ...e}); p.busy = false; }
+    return [requests.map(r => r.cmd + ' ' + r.args.account), calls];
+  };
+  const H = {key:0x48, text:'H', modifiers:Qt.ShiftModifier}, L = {key:0x4c, text:'L', modifiers:Qt.ShiftModifier};
+  const digit = n => ({key:0x30 + n, text:String(n)});
+  assert.deepEqual(opened(three, {}, digit(3), L, H), [['select C', 'select B', 'select C'], []]);
+  assert.deepEqual(opened({...three, accountId:'C'}, {}, L), [['select A'], []]);
+  // The open one, no such account, a key held down.
+  assert.deepEqual(opened(three, {}, digit(1), digit(4), digit(0), {...L, isAutoRepeat:true}, {...digit(2), isAutoRepeat:true}), [[], []]);
+  // A digit with an action of its own, and a Persian digit.
+  assert.deepEqual(opened(three, {star:['2']}, digit(2)), [[], [['toggleStar']]]);
+  assert.deepEqual(opened(three, {}, typed(11, '۲')), [['select B'], []]);
+  const one = {accounts:three.accounts.slice(0, 1), accountId:'A'};
+  assert.deepEqual(opened(one, {}, digit(1), L), [[], []]);
 });
 
 test('in settings, keys go to the settings screen first', () => {

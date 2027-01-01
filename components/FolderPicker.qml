@@ -8,7 +8,7 @@ import qs.Ui
 import "../Format.js" as Fmt
 
 // Choosing a folder by typing a few letters of its name, to move mail there
-// or to open it. A card over a scrim, like the About card.
+// or to open it; the other accounts can be opened here too. A card over a scrim, like the About card.
 Item {
   id: root
 
@@ -168,6 +168,7 @@ Item {
           width: parent.width
           text: root.choices.length > 0 ? (root.moving ? "Enter moves · Esc closes" : "Enter opens · Esc closes")
             : root.moving && field.text.length === 0 ? "No folders to move to yet. They are made on your mail service's site."
+            : !root.moving && root.app.accounts.length > 1 ? "No folder or account with that name"
             : "No folder with that name"
           color: root.muted
           font.family: Style.font.family

@@ -11,6 +11,7 @@ var icons = {
   junk: "\u{f0028}",
   trash: "\u{f01b4}",
   label: "\u{f0315}",
+  account: "\u{f0004}",
   compose: "\u{f03eb}",
   reply: "\u{f045a}",
   replyAll: "\u{f045b}",
@@ -185,6 +186,19 @@ function matchFolders(folders, query) {
   }
   found.sort(function(a, b) { return a.rank - b.rank || a.order - b.order })
   return found.map(function(f) { return f.folder })
+}
+
+// INBOX unread counts by address, from the file the watch service keeps for
+// the bar. Anything but a count is left out.
+function unreadByAddress(text) {
+  var out = {}
+  var data
+  try { data = JSON.parse(String(text || "")) } catch (e) { return out }
+  if (!data || !Array.isArray(data.accounts)) return out
+  data.accounts.forEach(function(a) {
+    if (a && typeof a.email === "string" && Number.isSafeInteger(a.unread) && a.unread > 0) out[a.email.toLowerCase()] = a.unread
+  })
+  return out
 }
 
 // Where mail can be filed: the inbox, the archive of a service that has one

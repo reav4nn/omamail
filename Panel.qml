@@ -137,6 +137,8 @@ Item {
   property string email: ""
   property var accounts: []
   property string accountId: ""
+  // The account being opened, until the backend has answered.
+  property string switchingTo: ""
   readonly property string serviceName: Providers.serviceName(accounts.find(function(a) { return a.id === accountId }))
   property bool configured: false
   property string loginAddress: ""
@@ -441,9 +443,9 @@ Item {
   function changeAccount(cmd, args, discard, after, onFailure) {
     if (busy || sending || saving || confirming) return
     function run() {
-      busy = true; signInError = ""
+      busy = true; signInError = ""; switchingTo = cmd === "select" ? args.account : ""
       backend.request(cmd, args, function(ok, data) {
-        busy = false
+        busy = false; switchingTo = ""
         if (!ok) { signInError = data; flash(data); if (onFailure) onFailure(); return }
         if (discard && draft) closeDraft()
         applyAccount(data)
@@ -459,6 +461,18 @@ Item {
           + (discard && draft ? " The current draft will be discarded." : ""), "Remove", run)
     } else if (discard) afterDraft("Save this draft and change account?", run, true)
     else run()
+  }
+
+  function openAccount(id) {
+    if (id === accountId || !accounts.some(function(a) { return a.id === id })) return
+    if (sending) return flash("Wait for sending to finish")
+    changeAccount("select", {account: id}, true)
+  }
+
+  // Round and round, in the order of the list.
+  function openAccountBy(step) {
+    var at = accounts.findIndex(function(a) { return a.id === accountId })
+    if (at >= 0) openAccount(accounts[(at + step + accounts.length) % accounts.length].id)
   }
 
   function signIn(address, password, server) {
@@ -1395,7 +1409,8 @@ Item {
 
   // ---- choosing a folder ---------------------------------------------------
   function openPicker(mode) {
-    if (phase !== "mail" || draft || busy || confirming || folders.length === 0) return
+    if (phase !== "mail" || draft || busy || confirming) return
+    if (folders.length === 0 && (mode === "move" || accounts.length < 2)) return
     if (mode === "move") {
       var t = marked.length > 0 ? { folder: folder } : target()
       if (!t || roleOf(t.folder) === "drafts" || refuseStaleRow(marked.length > 0)) return
@@ -1406,8 +1421,14 @@ Item {
   }
 
   function pickerFolders(query) {
+    if (pickerMode !== "move") {
+      var others = accounts.filter(function(a) { return a.id !== accountId })
+      return Fmt.matchFolders(folders.concat(others.map(function(a) {
+        return { path: "account/" + a.id, name: a.email, role: "account", account: a.id }
+      })), query)
+    }
     var t = marked.length > 0 ? { folder: folder } : target()
-    return Fmt.matchFolders(pickerMode === "move" ? Fmt.labels(folders, t ? t.folder : folder) : folders, query)
+    return Fmt.matchFolders(Fmt.labels(folders, t ? t.folder : folder), query)
   }
 
   function closePicker() {
@@ -1425,6 +1446,7 @@ Item {
       if (!same) return flash("What you chose is no longer there")
       moveCurrent("", f)
     }
+    else if (mode === "go" && f.account) openAccount(f.account)
     else if (mode === "go") selectFolder(f.path)
   }
 
@@ -1792,7 +1814,13 @@ Item {
     }
     var name = KeyTable.pressed(settings.keys, event)
     if (name === ",") { openSettings(); return true }
-    return runAction(KeyTable.lookup(settings.keys, name))
+    var id = KeyTable.lookup(settings.keys, name)
+    var toAccount = !id && accounts.length > 1 && /^[1-9]$/.test(name)
+    // A key held down must not run through the accounts.
+    if (event.isAutoRepeat && (toAccount || id === "nextAccount" || id === "prevAccount")) return true
+    if (!toAccount) return runAction(id)
+    if (accounts.length >= Number(name)) openAccount(accounts[Number(name) - 1].id)
+    return true
   }
 
   // An action from Keys.js; false for none.
@@ -1802,6 +1830,8 @@ Item {
     case "prev": moveCursor(-1); break
     case "nextFolder": selectFolderBy(1); break
     case "prevFolder": selectFolderBy(-1); break
+    case "nextAccount": openAccountBy(1); break
+    case "prevAccount": openAccountBy(-1); break
     case "scrollDown":
     case "pageDown":
       if (readerLoader.item) readerLoader.item.scrollBy(300)
@@ -2091,7 +2121,7 @@ Item {
           font.pixelSize: Style.font.caption
           text: mailApp.phase === "settings" ? (settingsLoader.item ? settingsLoader.item.hint : "")
             : mailApp.draft ? "Ctrl+Enter send · Ctrl+S save draft · Tab next field · Esc save and close"
-            : KeyTable.hint(mailApp.settings.keys)
+            : KeyTable.hint(mailApp.settings.keys, mailApp.accounts.length)
         }
 
         Text {

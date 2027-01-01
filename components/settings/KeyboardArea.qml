@@ -384,7 +384,7 @@ Item {
         width: parent.width
         wrapMode: Text.WordWrap
         // A line break between two entries, never inside one.
-        text: KeyTable.hint(root.keys).split(" · ").map(function(part) { return part.replace(/ /g, "\u00a0") }).join(" · ")
+        text: KeyTable.hint(root.keys, root.app.accounts.length).split(" · ").map(function(part) { return part.replace(/ /g, "\u00a0") }).join(" · ")
         color: Commons.Color.foreground
         font.family: Style.font.family
         renderType: Text.NativeRendering

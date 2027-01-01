@@ -75,6 +75,7 @@ and uses about 7 MB of memory.
   A click opens Omamail. It reads a small file the watch service keeps up to
   date (addresses and counts only), so it needs no polling of its own.
 - **Keyboard first.** Move with `j`/`k`, search with `/`, compose with `c`.
+  The keys work while you type in Russian, Greek or another script too.
   See [Usage](#usage).
 - **Drafts.** `Ctrl+S` keeps a mail in your account's Drafts, and `Esc` or closing
   the window saves it for you. Open one in the Drafts folder to go on with it
@@ -180,8 +181,14 @@ Outside Gmail a few things differ:
 
 ### Accounts
 
-Click the address in the sidebar to **add**, **switch**, **sign in again** or
-**remove** an account. The last selection is restored when Omamail opens.
+With two or more accounts the sidebar lists them with their unread mail. Press
+an account's number, or `H` and `L` for the previous and the next one. `g` finds
+accounts by their address too. Going back to an account you left in the last five
+minutes is quicker, as its connection is kept open that long. The counts of the
+accounts you are not in are the watch service's last ones, as in the bar.
+
+*Manage accounts* at the bottom of the sidebar **adds**, **opens**, **signs in
+again** to or **removes** an account. The last selection is restored when Omamail opens.
 Choose *Saved accounts* on the sign-in screen if one password is missing or
 rejected. Adding an address again (regardless of case) updates that account.
 An existing single-account installation keeps its server settings and keyring entry.
@@ -214,10 +221,12 @@ These are the default keys. Every one of them can be changed in Settings (`,`).
 |---|---|
 | `j` / `k`, arrows | Next / previous message (opens it) |
 | `J` / `K` | Next / previous folder |
+| `1` to `9` | Open that account in the sidebar's list |
+| `H` / `L` | Previous / next account |
 | `Enter` | Open the selected message |
 | `Space` / `Shift+Space` | Scroll the message |
 | `/` | Search, such as `from:x has:attachment` |
-| `g` | Go to a folder: type part of its name, then `Enter` |
+| `g` | Go to a folder or another account: type part of its name, then `Enter` |
 | `n` / `p` | Next / previous message in the conversation |
 | `c` | Compose |
 | `r` / `a` / `f` | Reply / reply all / forward |
@@ -238,6 +247,11 @@ These are the default keys. Every one of them can be changed in Settings (`,`).
 | `Ctrl+Enter` | Send (composer) |
 | `Ctrl+S` | Save the draft (composer) |
 | `Esc` | Save the draft and close (composer) |
+
+Letters of another script (Cyrillic, Greek, Hebrew, Arabic and others) count by
+their place on a US keyboard: in Russian, `о` is `j`. Anything else goes by the
+character you type: where `#` is not on the keyboard, use `Delete`. On layouts that type a dot with the slash key, that
+key searches as well.
 
 In the Drafts folder `Enter` or a double click goes on writing the draft. Omamail
 writes plain text: a formatted draft from another program opens as text, and
@@ -260,8 +274,9 @@ Omamail.
 Press `,` or click the gear at the bottom of the sidebar. Changes apply as you
 make them. Settings are grouped into six areas.
 
-- **Keyboard.** Every mail key can be changed. Press Backspace on a row to put
-  its default back, or use *Reset all keys*.
+- **Keyboard.** Every mail key can be changed: `Enter` on a row replaces its
+  key, `a` adds another, up to three. Press Backspace on a row to put its
+  default back, or use *Reset all keys*.
 - **Reading.** The typeface, text size, line spacing and list density, with a
   live sample.
 - **Behaviour.** Whether moving through the list opens the message, when a
