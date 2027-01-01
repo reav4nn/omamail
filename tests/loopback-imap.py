@@ -8,6 +8,7 @@ from collections import Counter
 import os
 from pathlib import Path
 import shlex
+import socket
 import socketserver
 import ssl
 import subprocess
@@ -37,6 +38,9 @@ class Imap(socketserver.StreamRequestHandler):
                         self.server.rejected.set()
                         reply(tag + ' NO [AUTHENTICATIONFAILED] Invalid credentials'); continue
                     email = args[2]
+                    with self.server.idle_changed:
+                        self.server.logins[email] += 1
+                        self.server.open.setdefault(email, []).append(self.connection)
                 elif cmd == 'CAPABILITY':
                     reply('* CAPABILITY IMAP4rev1 IDLE')
                 elif cmd in ('SELECT', 'EXAMINE'):
@@ -70,7 +74,7 @@ def run(root, binary):
     tls = server_context(root)
     with TlsServer(('127.0.0.1', 0), Imap) as server:
         server.rejected = threading.Event()
-        server.idling = Counter()
+        server.idling, server.logins, server.open = Counter(), Counter(), {}
         server.idle_changed = threading.Condition()
 
         def expect_idle(home_count, work_count):
@@ -99,6 +103,7 @@ elif sys.argv[1] == 'store':
     assert account == 'Work@example.test' and sys.stdin.read() == 'second'
     if (home/'locked').exists(): sys.exit(2)
     (home/'updated').touch()
+elif sys.argv[1] == 'clear': assert account == 'Work@example.test'
 else: sys.exit(2)
 ''')
             secret.chmod(0o700)
@@ -145,10 +150,45 @@ else: sys.exit(2)
                 assert selected['email'] == WORK and selected['account'] == B and len(selected['accounts']) == 2
                 expect_idle(0, 1)
                 assert request('cached', session=selected['session'], folder='INBOX')['data']['messages'][0]['subject'] == WORK
-                for ident, email, counts in [(A, HOME, (1, 0)), (B, WORK, (0, 1)), (A, HOME, (1, 0))]:
+                def switch(ident, email, counts, logins):
+                    nonlocal selected
+                    before = server.logins[email]
                     selected = request('select', session=selected['session'], account=ident)['data']
                     assert selected['email'] == email
                     expect_idle(*counts)
+                    assert request('list', session=selected['session'], folder='INBOX')['ok']
+                    made = server.logins[email] - before
+                    assert made == logins, (email, made, logins)
+                # A switch signs in once for the mail and once for IDLE. Back
+                # to an account left a moment ago, only for IDLE.
+                switch(A, HOME, (1, 0), 2)
+                switch(B, WORK, (0, 1), 2)
+                switch(A, HOME, (1, 0), 1)
+                switch(B, WORK, (0, 1), 1)
+                # The server dropped what was kept open: signed in again.
+                for connection in server.open[HOME]:
+                    try: connection.shutdown(socket.SHUT_RDWR)
+                    except OSError: pass
+                switch(A, HOME, (1, 0), 2)
+                # So is an account with a new sign-in, and one that is gone.
+                selected = request('login', session=selected['session'], email=WORK, password='second')['data']
+                expect_idle(0, 1)
+                switch(A, HOME, (1, 0), 1)
+                def logged_in(email):
+                    return sum(c.fileno() >= 0 for c in server.open[email])
+                # It never read mail, so there was nothing to keep.
+                switch(B, WORK, (0, 1), 2)
+                # The account that opens instead was kept open too.
+                before = server.logins[HOME]
+                selected = request('remove', session=selected['session'], account=B)['data']
+                expect_idle(1, 0)
+                assert request('list', session=selected['session'], folder='INBOX')['ok']
+                assert server.logins[HOME] - before == 1, 'the kept connection was not used'
+                assert [a['id'] for a in selected['accounts']] == [A] and selected['account'] == A
+                for _ in range(60):
+                    if logged_in(WORK) == 0: break
+                    time.sleep(0.05)
+                assert logged_in(WORK) == 0, 'a removed account is still signed in'
                 p.stdin.close()
             with panel() as p:
                 resumed = request('status')['data']; assert resumed['account'] == A and resumed['session'] != token
@@ -177,4 +217,4 @@ else: sys.exit(2)
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='omamail-tls-') as directory:
         run(Path(directory), str(Path(sys.argv[1]).resolve()))
-    print('Passed: real TLS login, rejected switch and keyring write, IDLE retirement, reauthentication, restart and independent watcher.')
+    print('Passed: real TLS login, rejected switch and keyring write, IDLE retirement, connections kept for a switch back, reauthentication, restart and independent watcher.')

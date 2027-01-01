@@ -59,6 +59,13 @@ impl Servers {
     }
 }
 
+/// A connection that is signed in.
+fn sign_in(account: &Account, password: &str) -> Result<Mailbox, MailError> {
+    let mut mailbox = Mailbox::new(account.clone(), password.into());
+    mailbox.connect()?;
+    Ok(mailbox)
+}
+
 /// Whether the server knows TLS 1.3, once signed in.
 fn connect(account: &Account, password: &str) -> Result<bool, MailError> {
     let mut probe = Mailbox::new(account.clone(), password.into());
@@ -146,9 +153,12 @@ impl Server {
     }
     pub(super) fn restore(&mut self) {
         self.credential_error.clear();
-        if let Some(e) = self.accounts.selected() {
+        if let Some(e) = self.accounts.selected().cloned() {
             match signin::credential(&e.account) {
-                Ok(Some(p)) => self.start_session(e.account.clone(), p),
+                Ok(Some(p)) => {
+                    let mailbox = self.parked_mailbox(&e, &p);
+                    self.start_session(e.account, p, mailbox);
+                }
                 Ok(None) => {
                     self.credential_error =
                         "No password in the keyring. Sign in again or choose another account."
@@ -266,6 +276,21 @@ impl Server {
         Ok(Proven { entry, secret })
     }
 
+    /// The parked connection of this account, if it still answers and was
+    /// made with what the account signs in with now.
+    fn parked_mailbox(&mut self, entry: &Entry, password: &str) -> Option<Mailbox> {
+        let at = self.parked.iter().position(|p| p.id == entry.id)?;
+        let mut parked = self.parked.remove(at);
+        // Microsoft's token changes by itself; the connection stays good.
+        let same = parked.account == entry.account
+            && (entry.account.sign_in == SignIn::Microsoft || parked.password == password);
+        if same && parked.mailbox.answers() {
+            return Some(parked.mailbox);
+        }
+        hang_up(parked.mailbox);
+        None
+    }
+
     pub(super) fn change_account(&mut self, cmd: &str, req: &Value) -> Reply {
         let mut next = self.accounts.clone();
         if cmd == "remove" {
@@ -302,6 +327,7 @@ impl Server {
             self.accounts = next;
             drop(lock);
             self.inbox.forget(id);
+            self.unpark(|p| p.id == id);
             signin::forget(&entry.account.email);
             // Best effort: what is left behind only names an address.
             let mut settings = Settings::load();
@@ -334,9 +360,14 @@ impl Server {
                 }
                 (e, secret)
             };
-            if cmd == "select" {
-                connect(&entry.account, &password)?;
-            }
+            let mailbox = if cmd == "select" {
+                Some(match self.parked_mailbox(&entry, &password) {
+                    Some(mailbox) => mailbox,
+                    None => sign_in(&entry.account, &password)?,
+                })
+            } else {
+                None
+            };
             next.active = Some(entry.id.clone());
             let had_secret = self.accounts.by_id(&entry.id).is_some_and(|e| !matches!(e.account.sign_in, SignIn::Online(_)));
             let lock = accounts::lock().map_err(fail_io)?;
@@ -349,13 +380,18 @@ impl Server {
                     _ => Ok(()),
                 })
                 .map_err(fail)?;
-            self.accounts = next;
+            let left = std::mem::replace(&mut self.accounts, next).active;
             drop(lock);
             self.stop_browsing();
-            self.end_session();
+            match left {
+                Some(left) if left != entry.id => self.park_session(left),
+                _ => self.end_session(),
+            }
+            // A new sign-in is not served by a connection from before it.
+            self.unpark(|p| p.id == entry.id);
             self.epoch += 1;
             self.credential_error.clear();
-            self.start_session(entry.account, password);
+            self.start_session(entry.account, password, mailbox);
         }
         if cmd != "select" {
             watcher(if self.accounts.accounts.is_empty() {

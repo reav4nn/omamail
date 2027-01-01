@@ -46,6 +46,10 @@ const PREFETCH_MAX: usize = 2;
 /// hold the one connection while the user waits for something else.
 const PREFETCH_BYTES: u32 = 1024 * 1024;
 const PREFETCH_TIMEOUT: Duration = Duration::from_secs(4);
+/// Accounts just left whose connection stays open, and for how long: going
+/// back and forth between accounts then needs no new login.
+const PARKED_MAX: usize = 3;
+const PARKED_FOR: Duration = Duration::from_secs(5 * 60);
 /// Limit the number of bodies being parsed in parallel. Downloading images
 /// is mostly waiting on other servers, so it doesn't take one of these.
 const MAX_RENDER_JOBS: usize = 4;
@@ -208,6 +212,16 @@ struct Session {
     idle_stop: Arc<liveness::SocketCancel>,
 }
 
+/// The connection of an account that was left a moment ago. No IDLE runs on
+/// it, and nothing of it reaches the window.
+struct Parked {
+    id: String,
+    account: Account,
+    password: String,
+    mailbox: Mailbox,
+    until: Instant,
+}
+
 struct Render {
     owner: String,
     images: bool,
@@ -217,6 +231,7 @@ struct Render {
 struct Server {
     out: Out,
     session: Option<Session>,
+    parked: Vec<Parked>,
     accounts: Accounts,
     boot: String,
     epoch: u64,
@@ -257,7 +272,8 @@ struct Undo {
 }
 
 impl Server {
-    fn start_session(&mut self, account: Account, password: String) {
+    /// mailbox: one that is signed in already, if there is.
+    fn start_session(&mut self, account: Account, password: String, mailbox: Option<Mailbox>) {
         let idle_stop = Arc::new(liveness::SocketCancel::default());
         spawn_idle(
             account.clone(),
@@ -267,7 +283,7 @@ impl Server {
             self.token(),
         );
         self.session = Some(Session {
-            mailbox: Mailbox::new(account.clone(), password.clone()),
+            mailbox: mailbox.unwrap_or_else(|| Mailbox::new(account.clone(), password.clone())),
             account,
             password,
             idle_stop,
@@ -279,6 +295,32 @@ impl Server {
             s.idle_stop.stop();
             s.mailbox.close();
         }
+        self.forget_mail();
+    }
+
+    /// Ends the session of account `id` but keeps its connection for a while.
+    fn park_session(&mut self, id: String) {
+        if let Some(s) = self.session.take() {
+            s.idle_stop.stop();
+            if s.mailbox.is_connected() {
+                self.unpark(|p| p.id == id);
+                if self.parked.len() >= PARKED_MAX {
+                    hang_up(self.parked.remove(0).mailbox);
+                }
+                let Session { account, password, mailbox, .. } = s;
+                self.parked.push(Parked { id, account, password, mailbox, until: Instant::now() + PARKED_FOR });
+            }
+        }
+        self.forget_mail();
+    }
+
+    fn unpark(&mut self, which: impl Fn(&Parked) -> bool) {
+        for p in self.parked.extract_if(.., |p| which(p)) {
+            hang_up(p.mailbox);
+        }
+    }
+
+    fn forget_mail(&mut self) {
         self.raw_cache.clear();
         self.deferred_seen = None;
         self.undo = None;
@@ -1061,6 +1103,11 @@ fn spawn_idle(account: Account, password: String, out: Out, stop: Arc<liveness::
     });
 }
 
+/// Closes a connection without waiting for the server's goodbye.
+fn hang_up(mut mailbox: Mailbox) {
+    std::thread::spawn(move || mailbox.close());
+}
+
 fn cmd_of(req: &Value) -> &str {
     req.get("cmd").and_then(Value::as_str).unwrap_or_default()
 }
@@ -1315,7 +1362,7 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
                 let _lock = accounts::lock()?;
                 (Some(panel), Accounts::load()?)
             };
-            Ok((panel, Server { out: worker_out.clone(), session: None, accounts, boot, epoch: 0,
+            Ok((panel, Server { out: worker_out.clone(), session: None, parked: vec![], accounts, boot, epoch: 0,
                 credential_error: String::new(), sending, renders: vec![],
                 raw_cache: VecDeque::new(), pending: Arc::clone(&queued), deferred_seen: None, undo: None, undo_seq: 0, contacts: Arc::new(Mutex::new(None)), inbox: worker_inbox, visiting: None }))
         });
@@ -1338,9 +1385,17 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
         let mut queue: VecDeque<Value> = VecDeque::new();
         loop {
             if queue.is_empty() {
-                match rx.recv() {
+                // With connections parked, wake up to close them in time.
+                let next = match server.parked.iter().map(|p| p.until).min() {
+                    Some(until) => rx.recv_timeout(until.saturating_duration_since(Instant::now())),
+                    None => rx.recv().map_err(mpsc::RecvTimeoutError::from),
+                };
+                let now = Instant::now();
+                server.unpark(|p| p.until <= now);
+                match next {
                     Ok(req) => queue.push_back(req),
-                    Err(_) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
             for req in rx.try_iter() {

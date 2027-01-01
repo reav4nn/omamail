@@ -986,6 +986,26 @@ impl Mailbox {
         self.session.is_some()
     }
 
+    /// Whether a connection nobody used for a while still answers. One that
+    /// does not is dropped.
+    pub fn answers(&mut self) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        if let Some(t) = &self.tracked {
+            t.set_read_timeout(DONE_TIMEOUT);
+        }
+        if session.noop().is_err() {
+            self.poison();
+            return false;
+        }
+        if let Some(t) = &self.tracked {
+            t.set_read_timeout(NETWORK_TIMEOUT);
+        }
+        self.drain_unsolicited();
+        true
+    }
+
     pub fn close(&mut self) {
         if let Ok(mut guard) = self.read_budget.lock() {
             *guard = BudgetState::default();
