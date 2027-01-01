@@ -24,7 +24,7 @@ Item {
   required property var app
 
   readonly property var areas: [
-    { title: "Keyboard", about: "The keys of the mail view. Enter on a row, then press the new key. Backspace gives an action its default key back." },
+    { title: "Keyboard", about: "The keys of the mail view. Enter on a row, then press the new key; a adds one more. Backspace gives an action its default key back. Letters of Cyrillic, Greek and other scripts count by their place, so no layout switch is needed." },
     { title: "Reading", about: "How mail reads: the typeface, size and spacing of the text, and the height of the list's rows." },
     { title: "Behaviour", about: "What moving through the list does, when mail counts as read, and remote images." },
     { title: "Notifications", about: "Which accounts tell you about new mail, the hours they keep quiet, and verification codes." },
@@ -47,7 +47,7 @@ Item {
     }
     if (inArea && area && area.take(event)) return true
     if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return false
-    var name = KeyTable.keyName(event.key, event.text, event.modifiers)
+    var name = KeyTable.pressed({}, event)
     switch (event.key) {
     case Qt.Key_Down: name = "j"; break
     case Qt.Key_Up: name = "k"; break

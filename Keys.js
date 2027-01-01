@@ -39,6 +39,9 @@ var actions = [
   { id: "about", label: "About", keys: ["?"], group: "Window" }
 ]
 
+// As many as the backend stores (settings.rs).
+var maxKeys = 3
+
 var fixed = ["Escape", "Return", "Enter", "Up", "Down", "Left", "Right", ","]
 
 // What the backend returns when there is no settings file.
@@ -92,6 +95,45 @@ function keyName(key, text, modifiers) {
   return chars[0]
 }
 
+// What a US keyboard types with each key, by the number Wayland gives the
+// key (evdev's plus 8): a letter, or the characters without and with Shift.
+var usKeys = {
+  10: "1!", 11: "2@", 12: "3#", 13: "4$", 14: "5%", 15: "6^", 16: "7&", 17: "8*", 18: "9(", 19: "0)", 20: "-_", 21: "=+",
+  24: "q", 25: "w", 26: "e", 27: "r", 28: "t", 29: "y", 30: "u", 31: "i", 32: "o", 33: "p", 34: "[{", 35: "]}",
+  38: "a", 39: "s", 40: "d", 41: "f", 42: "g", 43: "h", 44: "j", 45: "k", 46: "l", 47: ";:", 48: "'\"", 49: "`~", 51: "\\|",
+  52: "z", 53: "x", 54: "c", 55: "v", 56: "b", 57: "n", 58: "m", 59: ",<", 60: ".>", 61: "/?"
+}
+var slashKey = 61
+
+// Greek, Cyrillic, Hebrew, Arabic and everything after them. Not Latin
+// letters with marks, nor the signs Latin layouts have too (№ € “): on
+// those layouts the character typed is the only thing to go by.
+function isForeign(text) {
+  var c = String(text || "").charCodeAt(0)
+  return c >= 0x370 && (c < 0x1e00 || c > 0x2bff)
+}
+
+// The name a key has on a US keyboard, when what it typed is in another
+// script; null otherwise.
+function positionName(event) {
+  if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return null
+  var on = usKeys[event.nativeScanCode]
+  if (!on || !isForeign(event.text)) return null
+  var shift = (event.modifiers & Qt.ShiftModifier) !== 0
+  return on.length === 1 ? (shift ? "Shift+" : "") + on : on.charAt(shift ? 1 : 0)
+}
+
+// The name of a pressed key on any layout. What was typed comes first, if it
+// does something; else the key's place counts, so j is the same key in
+// Russian. Many layouts type a dot with the slash key: unless the dot has an
+// action, it searches.
+function pressed(overrides, event) {
+  var name = keyName(event.key, event.text, event.modifiers)
+  if (name && (isFixed(name) || lookup(overrides, name))) return name
+  if (name === "." && event.nativeScanCode === slashKey) return "/"
+  return positionName(event) || name
+}
+
 // Keys the panel keeps for itself (and keys with no name).
 function isFixed(name) {
   if (!name) return true
@@ -142,16 +184,15 @@ function defaultOwner(name) {
 
 // The action a pressed key runs, or "". Shift with a key that has no binding
 // of its own does what the key does alone (Shift+E archives, as it always
-// has), but only while that key is still with its default action and the
-// action keeps its default keys: once either is changed, Shift+key does
-// nothing until it is bound itself.
+// has), but only while that key is still with its default action: once it is
+// not, Shift+key does nothing until it is bound itself.
 function lookup(overrides, name) {
   if (!name) return ""
   var map = effectiveMap(overrides)
   if (Object.prototype.hasOwnProperty.call(map, name)) return map[name]
   if (name.indexOf("Shift+") !== 0 || defaultOwner(name)) return ""
   var owner = defaultOwner(name.slice(6))
-  if (!owner || isOverride(overrides, owner.id) || map[name.slice(6)] !== owner.id) return ""
+  if (!owner || map[name.slice(6)] !== owner.id) return ""
   return owner.id
 }
 
@@ -240,6 +281,16 @@ function assign(overrides, id, name) {
   if (!action(id) || isFixed(name)) return overrides
   var out = release(overrides, [name], id)
   out[id] = [name]
+  return tidy(out)
+}
+
+// Gives the action one more key, taking it from any other action.
+function add(overrides, id, name) {
+  if (!action(id) || isFixed(name)) return overrides
+  var own = keysFor(overrides, id)
+  if (own.length >= maxKeys || own.indexOf(name) >= 0) return overrides
+  var out = release(overrides, [name], id)
+  out[id] = own.concat([name])
   return tidy(out)
 }
 

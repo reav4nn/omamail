@@ -105,7 +105,8 @@ test('lookup lets Shift with an unbound key act as the key alone', () => {
   assert.equal(K.lookup({archive:['Shift+e']}, 'e'), '');
   assert.equal(K.lookup({archive:['Shift+e']}, 'Shift+e'), 'archive');
   assert.equal(K.lookup({}, null), ''); assert.equal(K.lookup({}, 'w'), '');
-  // Other actions' keys don't matter.
+  // Other actions' keys don't matter, nor one more key of its own.
+  assert.equal(K.lookup({archive:['e', 'q']}, 'Shift+e'), 'archive');
   assert.equal(K.lookup({star:['q']}, 'Shift+e'), 'archive');
 });
 
@@ -162,6 +163,57 @@ test('default settings match the backend with no file', () => {
     notify:{off:[],quiet:{on:false,from:'22:00',to:'08:00'},showCode:true,copyCode:false},
     signatures:{},downloads:'',linger:10,bar:{hidden:[]}});
   s.keys.x = 1; assert.deepEqual(plain(K.defaultSettings().keys), {});
+});
+
+// ---- other layouts --------------------------------------------------------
+// A key as Wayland sends it: the character, and the number of the key.
+const typed = (nativeScanCode, text, modifiers = 0, key = 0) => ({key, text, modifiers, nativeScanCode});
+const acts = (e, keys = {}) => K.lookup(keys, K.pressed(keys, e));
+
+test('a layout in another script uses the place of the key', () => {
+  const S = Qt.ShiftModifier;
+  for (const [e, id] of [
+    [typed(44, 'о', 0, 0x41e), 'next'], [typed(45, 'л'), 'prev'], [typed(44, 'О', S), 'nextFolder'], [typed(26, 'у'), 'archive'],
+    [typed(54, 'с'), 'compose'], [typed(27, 'К', S), 'refresh'], [typed(26, 'У', S), 'archive'],   // Russian
+    [typed(44, 'ξ'), 'next'], [typed(44, 'ח'), 'next'], [typed(44, 'ت'), 'next'], [typed(44, 'ㅓ'), 'next'],
+    [typed(10, '۱'), ''], [typed(61, 'ظ'), 'search'],
+  ]) assert.equal(acts(e), id, e.text);
+  assert.equal(K.pressed({}, typed(10, '۱')), '1'); assert.equal(K.pressed({}, typed(59, 'б')), ',');
+  assert.equal(K.pressed({}, typed(26, 'У', S)), 'Shift+e');
+  // Without a place (an event some tool made up) there is nothing to go by.
+  assert.equal(K.pressed({}, typed(undefined, 'о')), 'о');
+  assert.equal(K.pressed({}, typed(44, 'о', Qt.ControlModifier)), null);
+});
+
+test('the place follows the keys the user chose, and what was typed goes before it', () => {
+  assert.equal(acts(typed(24, 'й'), {archive:['q']}), 'archive'); assert.equal(acts(typed(26, 'у'), {archive:['q']}), '');
+  // Someone gave the Cyrillic letter itself to another action.
+  assert.equal(acts(typed(44, 'о'), {star:['о']}), 'star');
+});
+
+test('Latin layouts go by the character alone', () => {
+  // Azerbaijani and Russian type № with Shift+3: it must not delete.
+  for (const e of [typed(12, '№', Qt.ShiftModifier), typed(12, '§', Qt.ShiftModifier), typed(26, '€'), typed(47, 'ç'), typed(34, 'ö'), typed(48, 'ə')])
+    assert.equal(acts(e), '', e.text);
+  // AZERTY: the letter typed, not the place.
+  assert.equal(acts(typed(24, 'a', 0, Qt.Key_A)), 'replyAll'); assert.equal(acts(typed(47, 'm', 0, 0x4d)), '');
+});
+
+test('the dot of the slash key searches unless it has an action', () => {
+  assert.equal(acts(typed(61, '.')), 'search'); assert.equal(acts(typed(60, '.')), '');
+  assert.equal(acts(typed(61, '.'), {star:['.']}), 'star'); assert.equal(acts(typed(61, '.'), {search:['w']}), '');
+});
+
+test('add gives an action one more key, three at most', () => {
+  const two = K.add({}, 'archive', 'q');
+  assert.deepEqual(plain(two), {archive:['e', 'q']});
+  assert.equal(K.lookup(two, 'e'), 'archive'); assert.equal(K.lookup(two, 'q'), 'archive');
+  const taken = K.add(two, 'archive', 's');
+  assert.deepEqual(plain(taken), {archive:['e', 'q', 's'], star:[]});
+  for (const same of [K.add(taken, 'archive', 'w'), K.add(taken, 'archive', 'q'), K.add(taken, 'star', 'Escape'), K.add(taken, 'nope', 'w')]) assert.equal(same, taken);
+  // Back to the defaults leaves nothing to store.
+  assert.deepEqual(plain(K.add(K.assign({}, 'trash', '#'), 'trash', 'Delete')), {});
+  assert.deepEqual(plain(K.add({archive:[]}, 'archive', 'e')), {});
 });
 
 // ---- the panel ------------------------------------------------------------
@@ -222,6 +274,16 @@ test('with no settings every key does what it did before', () => {
   const {p, calls} = panel();
   assert.equal(press(p, 0x57, 'w', 0), false); assert.equal(press(p, Qt.Key_E, '\u0005', Qt.ControlModifier), false);
   assert.deepEqual(calls, []);
+});
+
+test('keys work in Russian, in About too', () => {
+  const {p, calls} = panel();
+  p.updates = {activate:() => calls.push(['update'])};
+  assert.equal(p.handleKey(typed(44, 'о')), true); assert.equal(p.handleKey(typed(61, '.')), true);
+  assert.deepEqual(calls, [['moveCursor', 1], ['search']]); calls.length = 0;
+  p.aboutOpen = true; p.handleKey(typed(30, 'г')); assert.deepEqual(calls, [['update']]);
+  p.handleKey(typed(16, '?', Qt.ShiftModifier)); assert.equal(p.aboutOpen, false);
+  p.handleKey(typed(59, 'б')); assert.equal(p.phase, 'settings');
 });
 
 test('u in About checks for updates, once for each press', () => {

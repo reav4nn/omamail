@@ -10,7 +10,7 @@ import "../../Keys.js" as KeyTable
 
 // Every mail-view action with the keys that run it. Enter on a row waits
 // for a key and makes it the action's only key, taking it from whichever
-// action had it; Backspace or Delete gives the action its default keys
+// action had it; a waits for one more key beside those it has; Backspace or Delete gives the action its default keys
 // back; the last row puts every key back.
 Item {
   id: root
@@ -20,11 +20,13 @@ Item {
   property int current: 0
   // Waiting for the key to give the current row.
   property bool capturing: false
+  // That key joins the ones the action has, instead of replacing them.
+  property bool adding: false
   readonly property int count: KeyTable.actions.length + 1
   readonly property var keys: app.settings.keys
-  readonly property string hint: capturing ? "Press the new key · Esc cancel"
+  readonly property string hint: capturing ? adding ? "Press the key to add · Esc cancel" : "Press the new key · Esc cancel"
     : current >= KeyTable.actions.length ? "j/k move · Enter reset every key · h areas · Esc back to mail"
-    : "j/k move · Enter change key · Backspace default · h areas · Esc back to mail"
+    : "j/k move · Enter change key · a add key · Backspace default · h areas · Esc back to mail"
 
   signal picked()
 
@@ -38,6 +40,16 @@ Item {
 
   function activate() {
     if (current >= KeyTable.actions.length) return resetAll()
+    adding = false
+    capturing = true
+  }
+
+  function addKey() {
+    if (current >= KeyTable.actions.length) return
+    var action = KeyTable.actions[current]
+    if (KeyTable.keysFor(storedKeys(), action.id).length >= KeyTable.maxKeys)
+      return app.flash(action.label + " already has " + KeyTable.maxKeys + " keys")
+    adding = true
     capturing = true
   }
 
@@ -54,6 +66,10 @@ Item {
       resetCurrent()
       return true
     }
+    if (["a", "+"].indexOf(KeyTable.pressed({}, event)) >= 0) {
+      if (!event.isAutoRepeat) addKey()
+      return true
+    }
     return false
   }
 
@@ -62,15 +78,17 @@ Item {
       Qt.Key_AltGr, Qt.Key_CapsLock, Qt.Key_NumLock].indexOf(key) >= 0
   }
 
-  // The key pressed while capturing. A key that cannot be bound keeps the
+  // The key pressed while capturing, saved as a US keyboard has it where the
+  // layout is in another script, so it works on every layout. A key that cannot be bound keeps the
   // capture open, so the next try needs no second Enter.
   function capture(event) {
-    if (isModifier(event.key)) return true
+    // The a that asked for a key, held down, is not the answer.
+    if (isModifier(event.key) || event.isAutoRepeat) return true
     if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) {
       app.flash("Ctrl, Alt and Super keys cannot be used here")
       return true
     }
-    var name = KeyTable.keyName(event.key, event.text, event.modifiers)
+    var name = KeyTable.positionName(event) || KeyTable.keyName(event.key, event.text, event.modifiers)
     var reserved = name ? KeyTable.isFixed(name) : (event.key === Qt.Key_Left || event.key === Qt.Key_Right)
     if (reserved || !name) {
       app.flash(reserved ? "That key is reserved" : "That key cannot be used here")
@@ -80,7 +98,7 @@ Item {
     var keys = storedKeys()
     var id = KeyTable.actions[current].id
     var holder = KeyTable.effectiveMap(keys)[name]
-    var next = KeyTable.assign(keys, id, name)
+    var next = adding ? KeyTable.add(keys, id, name) : KeyTable.assign(keys, id, name)
     if (sameKeys(next, keys)) return true
     app.saveSetting("keys", next, function(ok) {
       if (!ok || !holder || holder === id) return
@@ -163,6 +181,8 @@ Item {
           readonly property var lost: KeyTable.taken(root.keys, entry.action.id)
           readonly property bool changed: Object.prototype.hasOwnProperty.call(KeyTable.copy(root.keys), entry.action.id)
           readonly property bool waiting: root.capturing && root.current === entry.index
+          // The keys it has stay in view while one more is asked for.
+          readonly property bool replacing: waiting && !root.adding
           height: Style.space(32)
           selected: entry.onCursor
           onClicked: {
@@ -241,7 +261,7 @@ Item {
             }
 
             Repeater {
-              model: row.waiting ? [] : row.own
+              model: row.replacing ? [] : row.own
 
               Rectangle {
                 id: chip
@@ -264,7 +284,46 @@ Item {
                 }
               }
             }
+
+            // The a key for the mouse. Its place is kept on every row, so the
+            // keys do not move about under the pointer.
+            Rectangle {
+              id: plus
+              readonly property bool offered: (entry.onCursor || rowHover.hovered) && !row.waiting && row.own.length < KeyTable.maxKeys
+              anchors.verticalCenter: parent.verticalCenter
+              width: height
+              height: Style.space(20)
+              radius: Style.cornerRadius
+              opacity: offered ? 1 : 0
+              color: plusMouse.containsMouse ? Style.hoverFill : "transparent"
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                text: "+"
+                color: Qt.darker(Commons.Color.foreground, 1.3)
+                font.family: Style.font.family
+                renderType: Text.NativeRendering
+                font.pixelSize: Style.font.bodySmall
+              }
+
+              MouseArea {
+                id: plusMouse
+                anchors.fill: parent
+                enabled: plus.offered
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  root.capturing = false
+                  root.current = entry.index
+                  root.picked()
+                  root.addKey()
+                }
+              }
+            }
           }
+
+          HoverHandler { id: rowHover }
         }
       }
 

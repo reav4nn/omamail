@@ -144,7 +144,7 @@ function keyboard(keys = {}) {
     flash(text) { this.flashes.push(text); },
     askConfirm(message, confirmText, action) { this.confirms.push({message, confirmText, action}); },
   };
-  const k = controller('components/settings/KeyboardArea.qml', {Qt, KeyTable: K, app, current: 0, capturing: false,
+  const k = controller('components/settings/KeyboardArea.qml', {Qt, KeyTable: K, app, current: 0, capturing: false, adding: false,
     count: K.actions.length + 1});
   return {k, app};
 }
@@ -163,6 +163,30 @@ test('Enter starts capture and the next key becomes the action\'s only key', () 
   assert.deepEqual(app.saves[1].value, plain(K.assign({}, 'undo', 'Delete')));
   k.current = row('refresh'); k.activate(); k.take(ev(Qt.Key_Q, 'Q', Qt.ShiftModifier));
   assert.deepEqual(app.saves[2].value, {refresh:['Shift+q']});
+});
+
+test('a adds a key beside the ones the action has', () => {
+  const {k, app} = keyboard();
+  k.current = row('archive');
+  assert.equal(k.take(ev(Qt.Key_A, 'a')), true); assert.equal(k.capturing, true);
+  k.take({...ev(Qt.Key_A, 'a'), isAutoRepeat:true}); assert.equal(k.capturing, true); assert.deepEqual(app.saves, []);
+  k.take(ev(Qt.Key_Q, 'q')); assert.equal(k.capturing, false);
+  assert.deepEqual(app.saves.map(s => s.value), [{archive:['e', 'q']}]);
+  // Enter after that replaces again.
+  k.activate(); k.take(ev(Qt.Key_Q, 'q')); assert.deepEqual(app.saves[1].value, {archive:['q']});
+  const full = keyboard({archive:['e', 'q', 'w']});
+  full.k.current = row('archive'); full.k.take(ev(0x2b, '+')); assert.equal(full.k.capturing, false);
+  assert.deepEqual(full.app.flashes, ['Archive already has 3 keys']);
+  full.k.current = full.k.count - 1; full.k.take(ev(Qt.Key_A, 'a')); assert.equal(full.k.capturing, false);
+});
+
+test('a key pressed in another script is saved by its place', () => {
+  const {k, app} = keyboard(); const at = (nativeScanCode, text) => ({...ev(0, text), nativeScanCode});
+  k.current = row('archive'); k.activate(); k.take(at(24, 'й'));
+  assert.deepEqual(app.saves[0].value, {archive:['q']});
+  k.take(at(38, 'ф')); assert.equal(k.capturing, true); assert.equal(k.adding, true);
+  const {s, area} = screen(); s.route(at(46, 'д')); s.route(at(44, 'о'));
+  assert.deepEqual(area.log, [['move', 1]]);
 });
 
 test('a reserved key keeps the capture open and says so', () => {
@@ -277,7 +301,7 @@ function panel(settings = K.defaultSettings()) {
 
 test('a second key chosen before the first is saved keeps the first', () => {
   const {p, saves, answer} = panel();
-  const k = controller('components/settings/KeyboardArea.qml', {Qt, KeyTable: K, app: p, current: 0, capturing: false,
+  const k = controller('components/settings/KeyboardArea.qml', {Qt, KeyTable: K, app: p, current: 0, capturing: false, adding: false,
     count: K.actions.length + 1});
   k.current = row('star'); k.activate(); k.take(ev(Qt.Key_Q, 'q'));
   k.current = row('refresh'); k.activate(); k.take(ev(Qt.Key_Z, 'Z', Qt.ShiftModifier));

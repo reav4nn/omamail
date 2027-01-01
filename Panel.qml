@@ -1761,8 +1761,9 @@ Item {
       return true
     }
     if (aboutOpen && phase === "mail") {
-      if (event.key === Qt.Key_U && !event.isAutoRepeat && !(event.modifiers & ~Qt.ShiftModifier)) updates.activate()
-      if (event.key === Qt.Key_Escape || event.key === Qt.Key_Question || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) aboutOpen = false
+      var key = KeyTable.pressed({}, event)
+      if ((key === "u" || key === "Shift+u") && !event.isAutoRepeat) updates.activate()
+      if (["Escape", "?", "Return", "Enter"].indexOf(key) >= 0) aboutOpen = false
       return true
     }
     if (phase !== "mail" || draft) {
@@ -1789,7 +1790,7 @@ Item {
       else requestClose()
       return true
     }
-    var name = KeyTable.keyName(event.key, event.text, event.modifiers)
+    var name = KeyTable.pressed(settings.keys, event)
     if (name === ",") { openSettings(); return true }
     return runAction(KeyTable.lookup(settings.keys, name))
   }
