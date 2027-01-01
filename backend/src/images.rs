@@ -232,6 +232,9 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 || (s[0] & 0xffc0) == 0xfec0 // site local
                 || s[0] == 0x2002 // 6to4, can wrap any IPv4
                 || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64, can wrap any IPv4
+                || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo, can wrap any IPv4
+                || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0) // benchmarking
+                || (s[0] == 0x0100 && s[1..4] == [0, 0, 0]) // discard-only
                 || (s[0] == 0x2001 && s[1] == 0x0db8))
         }
     }
@@ -278,6 +281,22 @@ mod tests {
         }
         // Just outside those ranges.
         for ip in ["198.17.255.255", "198.20.0.1", "100.63.255.255", "100.128.0.1", "223.255.255.255", "2001:db9::1"] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn rejects_ipv6_ranges_that_are_not_globally_reachable() {
+        for ip in [
+            // Teredo wraps an IPv4 address (here 192.168.1.1, inverted), as 6to4 does.
+            "2001:0:4136:e378:8000:63bf:3f57:fefe", "2001::1",
+            // Benchmarking and discard-only, like 198.18.0.0/15 for IPv4.
+            "2001:2::1", "2001:2:0:ffff::1", "100::1", "100::ffff:ffff:ffff:ffff",
+        ] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        // Just outside those ranges.
+        for ip in ["2001:1::1", "2001:3::1", "2001:2:1::1", "100:0:0:1::1", "2001:4860:4860::8888"] {
             assert!(is_public_ip(ip.parse().unwrap()), "{ip}");
         }
     }
