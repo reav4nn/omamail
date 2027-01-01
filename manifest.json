@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "reavann.omamail",
   "name": "Omamail",
-  "version": "1.7.2",
+  "version": "1.8.0",
   "author": "Ravan Hajizada",
   "license": "MIT",
   "description": "A light mail client in the Omarchy shell, for Gmail and other IMAP services. Open with: omarchy-shell shell toggle reavann.omamail '{}'",
