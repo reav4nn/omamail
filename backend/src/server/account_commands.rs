@@ -284,7 +284,7 @@ impl Server {
         // Microsoft's token changes by itself; the connection stays good.
         let same = parked.account == entry.account
             && (entry.account.sign_in == SignIn::Microsoft || parked.password == password);
-        if same && parked.mailbox.answers() {
+        if parked.until > Instant::now() && same && parked.mailbox.answers() {
             return Some(parked.mailbox);
         }
         hang_up(parked.mailbox);

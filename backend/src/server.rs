@@ -51,8 +51,10 @@ const PREFETCH_TIMEOUT: Duration = Duration::from_secs(4);
 const PARKED_MAX: usize = 3;
 const PARKED_FOR: Duration = Duration::from_secs(5 * 60);
 /// Limit the number of bodies being parsed in parallel. Downloading images
-/// is mostly waiting on other servers, so it doesn't take one of these.
+/// is mostly waiting on other servers, so it has its own cap and doesn't
+/// block plain message opens.
 const MAX_RENDER_JOBS: usize = 4;
+const MAX_IMAGE_RENDER_JOBS: usize = 8;
 /// Local request line and backlog caps between the window and the worker.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_PENDING: usize = 64;
@@ -1127,7 +1129,12 @@ const AHEAD: [&str; 2] = ["thread", "prefetch"];
 /// `open` goes first when only reads are ahead of it, and what is only read
 /// ahead (`AHEAD`) waits for everything else; a newer one replaces it. Those
 /// replaced are put in `dropped`, to be answered with nothing found.
-fn next_request(queue: &mut VecDeque<Value>, dropped: &mut Vec<Value>, can_open: bool) -> Option<Value> {
+fn next_request(
+    queue: &mut VecDeque<Value>,
+    dropped: &mut Vec<Value>,
+    can_open: bool,
+    can_open_images: bool,
+) -> Option<Value> {
     for cmd in AHEAD {
         let asked: Vec<usize> = (0..queue.len()).filter(|&i| cmd_of(&queue[i]) == cmd).collect();
         if let Some((_, older)) = asked.split_last() {
@@ -1139,7 +1146,8 @@ fn next_request(queue: &mut VecDeque<Value>, dropped: &mut Vec<Value>, can_open:
     let mut pick = None;
     for (i, req) in queue.iter().enumerate() {
         if cmd_of(req) == "open" {
-            if !can_open && req["images"] != true {
+            let busy = if req["images"] == true { !can_open_images } else { !can_open };
+            if busy {
                 // Leave opens in the bounded request queue, before fetching
                 // any bodies. Reads can still run up to the next change.
                 let at = queue.iter()
@@ -1401,10 +1409,18 @@ fn start_worker(out: Out, sending: Arc<AtomicBool>, exit_on_fail: bool) -> Inbox
             for req in rx.try_iter() {
                 queue.push_back(req);
             }
+            let now = Instant::now();
+            server.unpark(|p| p.until <= now);
             let mut dropped = Vec::new();
             server.renders.retain(|r| !r.job.is_finished());
             let parsing = server.renders.iter().filter(|r| !r.images).count();
-            let next = next_request(&mut queue, &mut dropped, parsing < MAX_RENDER_JOBS);
+            let imaging = server.renders.iter().filter(|r| r.images).count();
+            let next = next_request(
+                &mut queue,
+                &mut dropped,
+                parsing < MAX_RENDER_JOBS,
+                imaging < MAX_IMAGE_RENDER_JOBS,
+            );
             let taken = dropped.len() + usize::from(next.is_some());
             if taken > 0 {
                 server.pending.fetch_sub(taken, Ordering::AcqRel);
@@ -1532,7 +1548,7 @@ mod tests {
     fn open_runs_ahead_of_queued_reads() {
         let mut q = queue_of(&["list", "folders", "open"]);
         let mut dropped = vec![];
-        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true).unwrap()), "open");
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true, true).unwrap()), "open");
         assert_eq!(cmds(&q), ["list", "folders"]);
     }
 
@@ -1540,37 +1556,45 @@ mod tests {
     fn busy_renderers_leave_opens_queued_but_let_reads_through() {
         let mut q = queue_of(&["open", "open", "folders", "move", "list"]);
         let mut dropped = vec![];
-        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, false).unwrap()), "folders");
-        assert!(next_request(&mut q, &mut dropped, false).is_none());
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, false, true).unwrap()), "folders");
+        assert!(next_request(&mut q, &mut dropped, false, true).is_none());
         assert_eq!(cmds(&q), ["open", "open", "move", "list"]);
-        assert_eq!(next_request(&mut q, &mut dropped, true).unwrap()["id"], 0);
+        assert_eq!(next_request(&mut q, &mut dropped, true, true).unwrap()["id"], 0);
         assert!(dropped.is_empty());
     }
 
     #[test]
     fn slow_image_downloads_hold_nothing_back() {
         let mut q: VecDeque<Value> = [json!({"id": 0, "cmd": "open", "images": true}), json!({"id": 1, "cmd": "move"})].into();
-        assert_eq!(next_request(&mut q, &mut vec![], false).unwrap()["id"], 0);
-        assert_eq!(next_request(&mut q, &mut vec![], false).unwrap()["id"], 1);
+        assert_eq!(next_request(&mut q, &mut vec![], false, true).unwrap()["id"], 0);
+        assert_eq!(next_request(&mut q, &mut vec![], false, true).unwrap()["id"], 1);
+    }
+
+    #[test]
+    fn image_renders_have_their_own_cap() {
+        let mut q: VecDeque<Value> = [json!({"id": 0, "cmd": "open", "images": true}), json!({"id": 1, "cmd": "folders"})].into();
+        assert_eq!(cmd_of(&next_request(&mut q, &mut vec![], true, false).unwrap()), "folders");
+        assert!(next_request(&mut q, &mut vec![], true, false).is_none());
+        assert_eq!(next_request(&mut q, &mut vec![], true, true).unwrap()["id"], 0);
     }
 
     #[test]
     fn open_never_passes_a_change() {
         let mut q = queue_of(&["folders", "move", "open"]);
         let mut dropped = vec![];
-        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true).unwrap()), "folders");
-        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true).unwrap()), "move");
-        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true).unwrap()), "open");
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true, true).unwrap()), "folders");
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true, true).unwrap()), "move");
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true, true).unwrap()), "open");
     }
 
     #[test]
     fn read_ahead_waits_and_only_the_newest_is_kept() {
         let mut q = queue_of(&["prefetch", "unread", "prefetch"]);
         let mut dropped = vec![];
-        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true).unwrap()), "unread");
+        assert_eq!(cmd_of(&next_request(&mut q, &mut dropped, true, true).unwrap()), "unread");
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0]["id"], 0);
-        let last = next_request(&mut q, &mut dropped, true).unwrap();
+        let last = next_request(&mut q, &mut dropped, true, true).unwrap();
         assert_eq!(last["id"], 2);
         assert!(q.is_empty());
     }
@@ -1579,7 +1603,7 @@ mod tests {
     fn a_conversation_waits_like_the_read_ahead_does() {
         let mut q = queue_of(&["thread", "prefetch", "thread", "folders", "open"]);
         let mut dropped = vec![];
-        let order: Vec<String> = std::iter::from_fn(|| next_request(&mut q, &mut dropped, true))
+        let order: Vec<String> = std::iter::from_fn(|| next_request(&mut q, &mut dropped, true, true))
             .map(|r| format!("{}{}", cmd_of(&r), r["id"]))
             .collect();
         assert_eq!(order, ["open4", "folders3", "prefetch1", "thread2"]);
@@ -1806,7 +1830,7 @@ mod tests {
         ));
 
         let mut dropped = Vec::new();
-        let next = next_request(&mut queue, &mut dropped, true).unwrap();
+        let next = next_request(&mut queue, &mut dropped, true, true).unwrap();
         assert_eq!(next["id"], 2);
         queued.fetch_sub(1 + dropped.len(), Ordering::AcqRel);
 
